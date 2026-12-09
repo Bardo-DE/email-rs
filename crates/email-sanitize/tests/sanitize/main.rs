@@ -1,7 +1,7 @@
-//! Every integration test of `mail-sanitize`, in one binary.
+//! Every integration test of `email-sanitize`, in one binary.
 //!
 //! Each file here is a module, so a test's name gains its file's name as a prefix:
-//! `cargo test -p mailo-sanitize --test sanitize -- <file>::`.
+//! `cargo test -p email-sanitize --test sanitize -- <file>::`.
 
 mod support;
 

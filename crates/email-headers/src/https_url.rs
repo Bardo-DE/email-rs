@@ -10,7 +10,7 @@ use std::str::FromStr;
 /// would make an HTTP client send them.
 ///
 /// ```
-/// use mail_headers::HttpsUrl;
+/// use email_headers::HttpsUrl;
 ///
 /// let url: HttpsUrl = "https://example.test/u/abc".parse().unwrap();
 /// assert_eq!(url.as_str(), "https://example.test/u/abc");

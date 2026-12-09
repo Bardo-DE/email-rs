@@ -1,5 +1,5 @@
 [package]
-name = "mailo-quote"
+name = "email-quote"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -11,10 +11,6 @@ readme = "README.md"
 include = ["src/**", "tests/**", "build.rs", "attribution.toml", "LICENSE-*", "README.md", "Cargo.toml"]
 keywords = ["email", "reply", "quote", "attribution", "thread"]
 categories = ["email", "text-processing"]
-
-# Published as mailo-quote; used in code as `mail_quote`, as the workspace always has.
-[lib]
-name = "mail_quote"
 
 # No runtime dependency: `attribution.toml` is read when this crate is built, and written out as
 # a table (`build.rs`).

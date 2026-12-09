@@ -5,7 +5,7 @@
 //! as their authserv-id. Every field a sender could have written sits below the provider's, the
 //! way a receiving server's prepended fields sit above the ones that arrived.
 
-use mail_headers::{AuthResult, AuthenticationResults, Resinfo, Trusted};
+use email_headers::{AuthResult, AuthenticationResults, Resinfo, Trusted};
 
 fn message(headers: &str) -> Vec<u8> {
     format!(

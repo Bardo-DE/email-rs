@@ -12,7 +12,7 @@ use crate::{Error, ErrorKind, Limit, Limits};
 /// What a `mailto:` URI asks for.
 ///
 /// ```
-/// let uri: mail_headers::MailtoUri =
+/// let uri: email_headers::MailtoUri =
 ///     "mailto:ada@example.test?subject=Hello%20there".parse().unwrap();
 /// assert_eq!(uri.to, ["ada@example.test"]);
 /// assert_eq!(uri.subject, "Hello there");

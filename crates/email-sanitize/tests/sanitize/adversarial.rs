@@ -235,7 +235,7 @@ fn hostile_shapes_do_not_panic() {
             Ok(out) => out,
             Err(error) => {
                 assert!(
-                    matches!(error.kind(), mail_sanitize::ErrorKind::LimitExceeded(_)),
+                    matches!(error.kind(), email_sanitize::ErrorKind::LimitExceeded(_)),
                     "{error}"
                 );
                 continue;

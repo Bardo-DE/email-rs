@@ -8,7 +8,7 @@
 //! sp=…; pct=…`.
 
 use crate::{Error, ErrorKind};
-use mail_headers::HttpsUrl;
+use email_headers::HttpsUrl;
 
 /// The longest TXT string read, in bytes. A BIMI or DMARC record is a short tag list; a DNS TXT
 /// answer is at most 64 KiB, and anything past this is refused unread.

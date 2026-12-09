@@ -3,7 +3,7 @@
 //!
 //! Only the content entity is signed or encrypted — its `Content-*` fields and body — never the
 //! message's own header. That is RFC 3156's design, and it is what lets a sender rewrite
-//! `Date` as the message leaves (`mail_headers::date::replace`) without breaking the signature made when
+//! `Date` as the message leaves (`email_headers::date::replace`) without breaking the signature made when
 //! the user pressed Send.
 //!
 //! An encrypted message's subject would otherwise travel in the clear, so it is carried inside
@@ -17,7 +17,7 @@ use super::keys::{PublicKey, live, newest, timestamp};
 use super::{Unlocking, pgp_error};
 use crate::entity::{Entity, crlf, is_content_field};
 use crate::{Error, ErrorKind, Result, Rng, Timestamp};
-use mail_headers::header::{field_name, fields};
+use email_headers::header::{field_name, fields};
 use pgp::composed::{
     ArmorOptions, DetachedSignature, MessageBuilder, SignedPublicKey, SignedPublicSubKey,
     SignedSecretKey, SubpacketConfig,

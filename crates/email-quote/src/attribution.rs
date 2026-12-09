@@ -33,7 +33,7 @@ include!(concat!(env!("OUT_DIR"), "/languages.rs"));
 /// The languages this crate knows an introduction in.
 ///
 /// ```
-/// assert!(mail_quote::languages().iter().any(|language| language.name == "English"));
+/// assert!(email_quote::languages().iter().any(|language| language.name == "English"));
 /// ```
 #[must_use]
 pub fn languages() -> &'static [Language] {
@@ -43,9 +43,9 @@ pub fn languages() -> &'static [Language] {
 /// Whether `line` is the "so-and-so wrote:" line in front of a quote.
 ///
 /// ```
-/// assert!(mail_quote::is_attribution("On Mon, 3 Jun 2026, Ada <ada@example.test> wrote:"));
-/// assert!(mail_quote::is_attribution("Am 3. Juni 2026 schrieb Ada:"));
-/// assert!(!mail_quote::is_attribution("I rewrote the parser:"));
+/// assert!(email_quote::is_attribution("On Mon, 3 Jun 2026, Ada <ada@example.test> wrote:"));
+/// assert!(email_quote::is_attribution("Am 3. Juni 2026 schrieb Ada:"));
+/// assert!(!email_quote::is_attribution("I rewrote the parser:"));
 /// ```
 #[must_use]
 pub fn is_attribution(line: &str) -> bool {

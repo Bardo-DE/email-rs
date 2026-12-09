@@ -20,7 +20,7 @@ pub struct Mailbox {
 /// A message's request for a read receipt.
 ///
 /// ```
-/// use mail_headers::{ReceiptRequest, ReturnPathCheck};
+/// use email_headers::{ReceiptRequest, ReturnPathCheck};
 ///
 /// let raw = b"Return-Path: <bounce@example.test>\r\n\
 ///             Disposition-Notification-To: Ada <ada@example.test>\r\n\r\nbody";

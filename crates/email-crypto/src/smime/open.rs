@@ -22,7 +22,7 @@ use crate::{Coverage, Limits, Result, Timestamp};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{EnvelopedData, RecipientIdentifier, RecipientInfo, RecipientInfos};
 use der::{Decode, Encode};
-use mail_headers::header::{field_name, fields};
+use email_headers::header::{field_name, fields};
 
 /// What [`open`] may use.
 #[derive(Debug, Clone, Copy)]
@@ -269,7 +269,7 @@ pub(super) struct Checked {
 
 /// The CMS object in an `application/pkcs7-mime` or `-signature` part.
 fn content_info(entity: Entity<'_>) -> Option<ContentInfo> {
-    let bytes = mail_headers::decode_part(entity.raw, b"");
+    let bytes = email_headers::decode_part(entity.raw, b"");
     ber::decode::<ContentInfo>(&bytes, Implicit::Keep)
 }
 

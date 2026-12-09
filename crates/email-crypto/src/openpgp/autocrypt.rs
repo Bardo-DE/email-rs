@@ -10,7 +10,7 @@ use super::keys::{Key, PublicKey, read_keys};
 use crate::entity::Entity;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mail_headers::header::{field_value, fields, is_named, split_head};
+use email_headers::header::{field_value, fields, is_named, split_head};
 
 /// What an Autocrypt header's `prefer-encrypt` attribute says (Autocrypt Level 1, "The
 /// Autocrypt Header").

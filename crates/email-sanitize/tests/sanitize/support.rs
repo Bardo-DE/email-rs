@@ -1,8 +1,8 @@
 //! What the tests share: the policy they were written against, as a pair of settings, and the
 //! sanitizers built for it once.
 
-use mail_sanitize::Sanitizer;
-pub use mail_sanitize::{Css, RemoteImages, Sanitized};
+use email_sanitize::Sanitizer;
+pub use email_sanitize::{Css, RemoteImages, Sanitized};
 use std::sync::OnceLock;
 
 /// The program's reserved prefix in these tests.

@@ -35,7 +35,7 @@ use std::ops::Range;
 ///
 /// ```
 /// let html = "<p>Yes.</p><blockquote>Ten?</blockquote>";
-/// let tail = mail_quote::html_tail(html).expect("a quoted tail");
+/// let tail = email_quote::html_tail(html).expect("a quoted tail");
 /// assert_eq!(&html[tail], "<blockquote>Ten?</blockquote>");
 /// ```
 #[must_use]
@@ -58,7 +58,7 @@ pub fn html_tail_with(html: &str, limits: &Limits) -> Option<Range<usize>> {
 ///
 /// ```
 /// let text = "Sounds good.\n\nOn Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n";
-/// let tail = mail_quote::text_tail(text).expect("a quoted tail");
+/// let tail = email_quote::text_tail(text).expect("a quoted tail");
 /// assert_eq!(&text[tail], "On Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n");
 /// ```
 #[must_use]

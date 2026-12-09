@@ -3,12 +3,12 @@
 //! authEnveloped data (which OpenSSL streams as BER), and PKCS#12 files.
 //!
 //! `#[ignore]`d: it runs the `openssl` binary, which a test may not assume is installed. Run it
-//! by hand with `cargo test -p mailo-crypto --test crypto -- --ignored smime_openssl::`; each test says so
+//! by hand with `cargo test -p email-crypto --test crypto -- --ignored smime_openssl::`; each test says so
 //! and passes vacuously when there is no `openssl` on the PATH.
 
-use mail_crypto::smime::{self, Identity, Keys, Options};
-use mail_crypto::smime::{Encryption, Verification};
-use mail_crypto::testing::smime::*;
+use email_crypto::smime::{self, Identity, Keys, Options};
+use email_crypto::smime::{Encryption, Verification};
+use email_crypto::testing::smime::*;
 use std::path::Path;
 use std::process::Command;
 

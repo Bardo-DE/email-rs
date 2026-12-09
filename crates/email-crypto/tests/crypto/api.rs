@@ -1,10 +1,10 @@
 //! The shape of the public API: what crosses threads, what prints nothing secret, what is bounded,
 //! and that each of `sign`, `encrypt` and `sign_and_encrypt` makes something `open` reads back.
 
-use mail_crypto::openpgp::{self, autocrypt, wkd};
-use mail_crypto::smime::{self, Identity};
-use mail_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
-use mail_crypto::{Coverage, Error, ErrorKind, Limit, Limits, Passphrase, vmc};
+use email_crypto::openpgp::{self, autocrypt, wkd};
+use email_crypto::smime::{self, Identity};
+use email_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
+use email_crypto::{Coverage, Error, ErrorKind, Limit, Limits, Passphrase, vmc};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -50,7 +50,7 @@ fn the_public_types_cross_threads() {
 #[test]
 fn an_error_is_a_std_error_with_a_kind_to_branch_on() {
     let e = smime::Certificate::from_der(b"not a certificate").unwrap_err();
-    assert_eq!(e.kind(), &ErrorKind::Malformed(mail_crypto::Format::Smime));
+    assert_eq!(e.kind(), &ErrorKind::Malformed(email_crypto::Format::Smime));
     let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
     assert!(boxed.to_string().contains("S/MIME"), "{boxed}");
 }

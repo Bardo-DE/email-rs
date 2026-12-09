@@ -31,7 +31,7 @@ use cms::signed_data::{
 };
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
-use mail_headers::header::{field_name, fields};
+use email_headers::header::{field_name, fields};
 use x509_cert::attr::Attribute;
 
 /// What else shapes a message made by [`sign`] or [`sign_and_encrypt`]. Build one with

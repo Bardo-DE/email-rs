@@ -32,7 +32,7 @@ use std::borrow::Cow;
 /// Borrows `css` back when there was nothing to change.
 ///
 /// ```
-/// let scrubbed = mail_sanitize::scrub_declarations("color:red;background:url(https://t.example/x)");
+/// let scrubbed = email_sanitize::scrub_declarations("color:red;background:url(https://t.example/x)");
 /// assert_eq!(scrubbed, "color:red;background:none");
 /// ```
 #[must_use]
@@ -44,7 +44,7 @@ pub fn scrub_declarations(css: &str) -> Cow<'_, str> {
 /// taken out, and `@import` removed. Borrows `css` back when there was nothing to change.
 ///
 /// ```
-/// let scrubbed = mail_sanitize::scrub_stylesheet("@import url(https://t.example/s.css); p{margin:0}");
+/// let scrubbed = email_sanitize::scrub_stylesheet("@import url(https://t.example/s.css); p{margin:0}");
 /// assert_eq!(scrubbed, " p{margin:0}");
 /// ```
 #[must_use]

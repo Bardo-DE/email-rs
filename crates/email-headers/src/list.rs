@@ -16,7 +16,7 @@ use mail_parser::{HeaderName, MessageParser};
 /// Everything a message's list headers say.
 ///
 /// ```
-/// use mail_headers::{ListHeaders, Unsubscribe};
+/// use email_headers::{ListHeaders, Unsubscribe};
 ///
 /// let raw = b"List-Id: News <news.example.test>\r\n\
 ///             List-Unsubscribe: <https://example.test/u/1>, <mailto:leave@example.test>\r\n\

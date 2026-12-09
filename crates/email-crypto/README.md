@@ -1,4 +1,4 @@
-# mailo-crypto
+# email-crypto
 
 OpenPGP (RFC 9580) with PGP/MIME (RFC 3156), S/MIME 4.0 (RFC 8551), and the Verified Mark
 Certificate check behind BIMI logos, for email. Sans-I/O: bytes in, values out. Nothing here
@@ -6,16 +6,16 @@ opens a socket, reads a file or asks the clock; the random number generator and 
 are arguments.
 
 A message is built and parsed with the mail library of your choice (it reads and writes the
-header block through [`mailo-headers`](https://crates.io/crates/mailo-headers)); this
+header block through [`email-headers`](https://crates.io/crates/email-headers)); this
 crate signs, encrypts, verifies and opens the bytes it made, as PGP/MIME or as S/MIME. It reports
 facts (a good signature names its signer); whom to trust, where a key came from and what to do
 about a failure are the caller's.
 
 ```rust
 # #[cfg(feature = "openpgp")]
-# fn main() -> mail_crypto::Result<()> {
-use mail_crypto::Timestamp;
-use mail_crypto::openpgp::{self, Keys, Options, Unlocking, Verification};
+# fn main() -> email_crypto::Result<()> {
+use email_crypto::Timestamp;
+use email_crypto::openpgp::{self, Keys, Options, Unlocking, Verification};
 use rand::rngs::OsRng;
 
 let now = Timestamp::now();

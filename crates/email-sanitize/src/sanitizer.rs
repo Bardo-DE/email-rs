@@ -41,9 +41,9 @@ type StyleHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// How a [`Sanitizer`] is made.
 ///
 /// ```
-/// use mail_sanitize::{Css, Limits, RemoteImages, Sanitizer};
+/// use email_sanitize::{Css, Limits, RemoteImages, Sanitizer};
 ///
-/// # fn main() -> Result<(), mail_sanitize::Error> {
+/// # fn main() -> Result<(), email_sanitize::Error> {
 /// let sanitizer = Sanitizer::builder()
 ///     .remote_images(RemoteImages::Blocked)
 ///     .css(Css::Scrubbed)
@@ -214,9 +214,9 @@ impl Sanitizer {
     /// [`ErrorKind::Reentrant`] when called from inside a [`Builder::style_attribute`] hook.
     ///
     /// ```
-    /// use mail_sanitize::Sanitizer;
+    /// use email_sanitize::Sanitizer;
     ///
-    /// # fn main() -> Result<(), mail_sanitize::Error> {
+    /// # fn main() -> Result<(), email_sanitize::Error> {
     /// let safe = Sanitizer::default().sanitize(
     ///     r#"<p>hi</p><script>alert(1)</script><img src="https://tracker.example/p.gif">"#,
     /// )?;

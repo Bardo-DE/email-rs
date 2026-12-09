@@ -10,7 +10,7 @@ use mail_parser::MessageParser;
 /// cannot be read as a part it is returned as it was.
 ///
 /// ```
-/// let decoded = mail_headers::decode_part(b"Content-Transfer-Encoding: base64\r\n\r\n", b"aGk=");
+/// let decoded = email_headers::decode_part(b"Content-Transfer-Encoding: base64\r\n\r\n", b"aGk=");
 /// assert_eq!(decoded, b"hi");
 /// ```
 #[must_use]

@@ -1,4 +1,4 @@
-# mailo-bimi
+# bimi
 
 Brand Indicators for Message Identification, with no I/O: the BIMI assertion record a domain
 publishes at `default._bimi.<domain>`, and the rule that says whether the DMARC policy behind a
@@ -6,7 +6,7 @@ message is strict enough to show its sender's logo. The DNS lookups, the fetch o
 the check of its certificate are yours; this reads the TXT strings you give it.
 
 ```rust
-use mail_bimi::{BimiRecord, DmarcPolicy, DmarcRecord, enforced};
+use bimi::{BimiRecord, DmarcPolicy, DmarcRecord, enforced};
 
 let txts = ["v=BIMI1; l=https://brand.example/logo.svg; a=https://brand.example/vmc.pem".to_owned()];
 let record = BimiRecord::select(&txts).expect("one BIMI record").expect("a usable one");
@@ -27,7 +27,7 @@ assert!(enforced(Some(&dmarc), Some(&dmarc), true));
 - A logo needs a DMARC policy at enforcement: `reject`, or `quarantine` applied to all mail
   (`pct=100`), for the author domain and the organisational domain ([`enforced`]). Whether the
   message passed DMARC for that domain is
-  [`AuthenticationResults::dmarc_passed_for`](https://docs.rs/mailo-headers) in `mailo-headers`.
+  [`AuthenticationResults::dmarc_passed_for`](https://docs.rs/email-headers) in `email-headers`.
 - A TXT string longer than [`MAX_RECORD_LEN`] is refused unread, and a name with more than
   [`MAX_RECORDS`] strings is read as having no record.
 

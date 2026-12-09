@@ -1,9 +1,9 @@
 //! A Verified Mark Certificate vouches for a logo only when every part of it holds: the chain,
 //! the dates, the purpose, the domain and the logo's hash. Against a throwaway authority made in
-//! `mail_crypto::testing::bimi`.
+//! `email_crypto::testing::bimi`.
 
-use mail_crypto::testing::bimi::*;
-use mail_crypto::vmc::{Error, same_logo, verify};
+use email_crypto::testing::bimi::*;
+use email_crypto::vmc::{Error, same_logo, verify};
 
 #[test]
 fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {

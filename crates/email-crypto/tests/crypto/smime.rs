@@ -1,6 +1,6 @@
 //! S/MIME on bytes: messages sealed and opened again, and messages built by
 //! hand the way other clients write them — BER, opaque signed-data, triple DES, AES-GCM, SHA-1 —
-//! against a throwaway certificate authority made in `mail_crypto::testing::smime`.
+//! against a throwaway certificate authority made in `email_crypto::testing::smime`.
 
 use cms::content_info::{CmsVersion, ContentInfo};
 use cms::enveloped_data::{
@@ -12,11 +12,11 @@ use cms::signed_data::{
 };
 use der::asn1::SetOfVec;
 use der::{Any, Decode, Encode};
+use email_crypto::smime::{self, Certificate, Identity, Keys, Options};
+use email_crypto::smime::{BadSignature, CertProblem, Encryption, Verification};
+use email_crypto::testing::smime::*;
+use email_crypto::{Coverage, ErrorKind};
 use jiff::Timestamp;
-use mail_crypto::smime::{self, Certificate, Identity, Keys, Options};
-use mail_crypto::smime::{BadSignature, CertProblem, Encryption, Verification};
-use mail_crypto::testing::smime::*;
-use mail_crypto::{Coverage, ErrorKind};
 use spki::AlgorithmIdentifierOwned;
 
 const ALICE: &str = "alice@example.test";

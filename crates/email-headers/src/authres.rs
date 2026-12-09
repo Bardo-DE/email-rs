@@ -103,7 +103,7 @@ impl Resinfo {
 /// The trusted field's results. A method it does not mention is `None`.
 ///
 /// ```
-/// use mail_headers::{AuthResult, AuthenticationResults, Trusted};
+/// use email_headers::{AuthResult, AuthenticationResults, Trusted};
 ///
 /// let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=sender.test;\r\n \
 ///             dmarc=pass header.from=sender.test\r\nFrom: a@sender.test\r\n\r\n";

@@ -1,6 +1,6 @@
 //! A request for a read receipt (RFC 8098 §2), read from whole messages.
 
-use mail_headers::{Limits, Mailbox, ReceiptRequest, ReturnPathCheck};
+use email_headers::{Limits, Mailbox, ReceiptRequest, ReturnPathCheck};
 
 /// A message asking for a receipt, with a `Received` trail.
 const ASKING: &[u8] = b"\

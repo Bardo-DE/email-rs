@@ -1,4 +1,4 @@
-# mailo-headers
+# email-headers
 
 What an email's header block says, with no I/O: the fields as bytes (so a message can be given
 back byte for byte), header fields written in a legacy 8-bit charset, `List-Unsubscribe` and
@@ -7,7 +7,7 @@ back byte for byte), header fields written in a legacy 8-bit charset, `List-Unsu
 values; nothing here opens a socket, reads a file or sends anything.
 
 ```rust
-use mail_headers::{AuthResult, AuthenticationResults, ListHeaders, Trusted, Unsubscribe};
+use email_headers::{AuthResult, AuthenticationResults, ListHeaders, Trusted, Unsubscribe};
 
 let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=news.test;\r\n \
             dmarc=pass header.from=news.test\r\n\

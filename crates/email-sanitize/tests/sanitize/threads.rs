@@ -1,6 +1,6 @@
 //! A sanitizer is shared by every thread of a program, and what it counts is each call's own.
 
-use mail_sanitize::{Builder, Css, Error, ErrorKind, Limits, RemoteImages, Sanitized, Sanitizer};
+use email_sanitize::{Builder, Css, Error, ErrorKind, Limits, RemoteImages, Sanitized, Sanitizer};
 
 fn send_sync<T: Send + Sync>() {}
 

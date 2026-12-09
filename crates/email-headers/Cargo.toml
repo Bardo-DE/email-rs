@@ -1,5 +1,5 @@
 [package]
-name = "mailo-headers"
+name = "email-headers"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -11,10 +11,6 @@ readme = "README.md"
 include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
 keywords = ["email", "headers", "rfc5322", "unsubscribe", "mailto"]
 categories = ["email", "parser-implementations"]
-
-# Published as mailo-headers; used in code as `mail_headers`, as the workspace always has.
-[lib]
-name = "mail_headers"
 
 [dependencies]
 jiff.workspace = true

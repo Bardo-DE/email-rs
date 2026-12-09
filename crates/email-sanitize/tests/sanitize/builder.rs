@@ -1,7 +1,7 @@
 //! What a caller can choose, and what the sanitizer decides on its own.
 
 use crate::support::{self, Css, PREFIX, RemoteImages, SanitizePolicy};
-use mail_sanitize::{ErrorKind, Sanitizer};
+use email_sanitize::{ErrorKind, Sanitizer};
 
 #[test]
 fn a_reserved_prefix_is_ascii_words_ending_in_punctuation() {

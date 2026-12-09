@@ -11,7 +11,7 @@ use super::keys::find;
 use super::{Fingerprint, KeyId, Keys, PublicKey, Unlocking, convert_fingerprint, convert_key_id};
 use crate::entity::{Entity, MAX_DEPTH, crlf, is_content_field};
 use crate::{Coverage, Limits, Result};
-use mail_headers::header::{field_name, fields, is_named};
+use email_headers::header::{field_name, fields, is_named};
 use pgp::composed::SignedPublicSubKey;
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message, TheRing};
 use pgp::packet::Signature;
@@ -191,10 +191,10 @@ fn encrypted_payload(raw: &[u8]) -> Option<Vec<u8>> {
     if kind.is("multipart/encrypted", PGP_ENCRYPTED) {
         let children = top.children();
         let payload = children.get(1)?;
-        return Some(mail_headers::decode_part(payload.raw, b""));
+        return Some(email_headers::decode_part(payload.raw, b""));
     }
     if kind.mime == "text/plain" {
-        let text = mail_headers::decode_part(raw, b"");
+        let text = email_headers::decode_part(raw, b"");
         return armored_block(&text, BEGIN_MESSAGE).map(|(_, block, _)| block.to_vec());
     }
     None
@@ -347,7 +347,7 @@ fn verify_signed(
     let children = entity.children();
     let (signed, signature) = (children.first()?, children.get(1)?);
     let data = crlf(signed.raw);
-    let armored = mail_headers::decode_part(signature.raw, b"");
+    let armored = email_headers::decode_part(signature.raw, b"");
     let signatures: Vec<(usize, Signature)> =
         match DetachedSignature::from_reader_many(armored.as_slice()) {
             Ok((found, _)) => found
@@ -449,7 +449,7 @@ fn judge(
 /// Inline PGP in a plain-text body: an armored `PGP MESSAGE` decrypted in place, or a
 /// cleartext-signed block checked. Text outside the block makes the coverage partial.
 fn inline(raw: &[u8], top: Entity<'_>, keys: &Keys) -> Option<Opened> {
-    let text = mail_headers::decode_part(raw, b"");
+    let text = email_headers::decode_part(raw, b"");
     if let Some((before, block, after)) = armored_block(&text, BEGIN_MESSAGE) {
         let coverage = coverage_of(before, after);
         return Some(match decrypt(block, keys) {

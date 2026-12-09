@@ -3,7 +3,7 @@
 //! Each case is the header block of a message and the methods it should offer. The message is
 //! otherwise ordinary, because the parser is handed whole messages in the app too.
 
-use mail_headers::{HttpsUrl, Limits, ListHeaders, ListId, MailtoUri, Unsubscribe};
+use email_headers::{HttpsUrl, Limits, ListHeaders, ListId, MailtoUri, Unsubscribe};
 
 fn message(headers: &str) -> Vec<u8> {
     format!(

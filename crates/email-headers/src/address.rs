@@ -8,9 +8,9 @@
 /// name exists.
 ///
 /// ```
-/// assert!(mail_headers::is_domain("mail.example.com"));
-/// assert!(!mail_headers::is_domain("a..b"));
-/// assert!(!mail_headers::is_domain("münchen.de"));
+/// assert!(email_headers::is_domain("mail.example.com"));
+/// assert!(!email_headers::is_domain("a..b"));
+/// assert!(!email_headers::is_domain("münchen.de"));
 /// ```
 #[must_use]
 pub fn is_domain(domain: &str) -> bool {

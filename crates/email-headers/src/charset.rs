@@ -37,9 +37,9 @@ use mail_parser::{MessageParser, MimeHeaders};
 ///
 /// ```
 /// let raw = b"Subject: caf\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nbody";
-/// let utf8 = mail_headers::decode_headers(raw).expect("one field was Latin-1");
+/// let utf8 = email_headers::decode_headers(raw).expect("one field was Latin-1");
 /// assert!(utf8.starts_with("Subject: café".as_bytes()));
-/// assert!(mail_headers::decode_headers(b"Subject: plain\r\n\r\nbody").is_none());
+/// assert!(email_headers::decode_headers(b"Subject: plain\r\n\r\nbody").is_none());
 /// ```
 #[must_use]
 pub fn decode_headers(raw: &[u8]) -> Option<Vec<u8>> {

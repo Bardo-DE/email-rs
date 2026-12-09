@@ -4,7 +4,7 @@
 //! parsed tree that has already decoded, re-folded or normalized them away.
 
 use crate::{Error, Limit, Result};
-use mail_headers::header::{field_name, field_value, fields, is_named, split_head};
+use email_headers::header::{field_name, field_value, fields, is_named, split_head};
 
 /// Deepest nesting walked when looking for a signed or encrypted part. Real mail nests a few
 /// levels; a message nested thousands deep is an attack on the stack, not a message.

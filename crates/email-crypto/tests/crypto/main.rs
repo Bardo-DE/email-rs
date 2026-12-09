@@ -1,7 +1,7 @@
-//! Every integration test of `mail-crypto`, in one binary.
+//! Every integration test of `email-crypto`, in one binary.
 //!
 //! A file here is a module, so a test's name gains its file's name as a prefix:
-//! `cargo test -p mailo-crypto --test crypto -- <file>::`.
+//! `cargo test -p email-crypto --test crypto -- <file>::`.
 
 mod api;
 mod openpgp;

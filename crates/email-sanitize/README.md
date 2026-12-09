@@ -1,4 +1,4 @@
-# mailo-sanitize
+# email-sanitize
 
 Untrusted email HTML made safe to show, with no I/O: an allowlist sanitizer on
 [ammonia](https://crates.io/crates/ammonia), a CSS scrub that takes out everything that fetches
@@ -10,9 +10,9 @@ handler, no `javascript:` URL and, with remote images blocked, nothing that fetc
 network.
 
 ```rust
-use mail_sanitize::{Css, RemoteImages, Sanitizer};
+use email_sanitize::{Css, RemoteImages, Sanitizer};
 
-# fn main() -> Result<(), mail_sanitize::Error> {
+# fn main() -> Result<(), email_sanitize::Error> {
 let sanitizer = Sanitizer::builder()
     .remote_images(RemoteImages::Blocked)
     .css(Css::Scrubbed)

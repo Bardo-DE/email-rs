@@ -1,4 +1,4 @@
-# mailo-quote
+# email-quote
 
 Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that
 introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in many languages. Pure
@@ -9,13 +9,13 @@ behind a toggle, strip it, count it) is yours.
 let html = "<p>Sounds good.</p>\
             <div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:</div>\
             <blockquote>Ten?</blockquote></div>";
-let tail = mail_quote::html_tail(html).expect("a quoted tail");
+let tail = email_quote::html_tail(html).expect("a quoted tail");
 assert!(html[tail].starts_with("<div class=\"gmail_quote\">"));
 
 let text = "Sounds good.\n\nOn Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n";
-assert_eq!(mail_quote::text_tail(text), Some(14..text.len()));
+assert_eq!(email_quote::text_tail(text), Some(14..text.len()));
 
-assert!(mail_quote::is_attribution("Le 3 mars, Bea a écrit :"));
+assert!(email_quote::is_attribution("Le 3 mars, Bea a écrit :"));
 ```
 
 ## What is a tail
@@ -37,7 +37,7 @@ The range starts and ends at a tag boundary, so wrapping it keeps the markup wel
 ## Input
 
 The HTML is read as [ammonia](https://crates.io/crates/ammonia) serializes it: quoted attributes,
-closed elements, no comments. Run [`mailo-sanitize`](https://crates.io/crates/mailo-sanitize)
+closed elements, no comments. Run [`email-sanitize`](https://crates.io/crates/email-sanitize)
 first, as a program showing mail should anyway. Other markup is read as well as it can be and
 never panics. The reader decodes only the entities that matter to spaces and markup (`&nbsp;`,
 `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&#160;`), so an introduction written with another

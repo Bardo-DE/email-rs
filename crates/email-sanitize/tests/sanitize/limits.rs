@@ -1,12 +1,12 @@
 //! What a stranger's markup may cost: size, nesting, and the CSS inside it.
 
-use mail_sanitize::{Css, ErrorKind, Limit, Limits, RemoteImages, Sanitizer};
+use email_sanitize::{Css, ErrorKind, Limit, Limits, RemoteImages, Sanitizer};
 
 fn sanitizer(css: Css) -> Sanitizer {
     Sanitizer::builder().css(css).build().expect("a sanitizer")
 }
 
-fn limit_of(result: mail_sanitize::Result<mail_sanitize::Sanitized>) -> Option<Limit> {
+fn limit_of(result: email_sanitize::Result<email_sanitize::Sanitized>) -> Option<Limit> {
     match result.err()?.kind() {
         ErrorKind::LimitExceeded(limit) => Some(*limit),
         _ => None,

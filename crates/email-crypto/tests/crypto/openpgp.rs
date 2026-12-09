@@ -5,13 +5,13 @@
 //! are the same on every run and nothing secret sits in the repository pretending to be test data.
 
 use crate::read::parse;
-use jiff::Timestamp;
-use mail_crypto::openpgp::autocrypt::{self, Header, PreferEncrypt};
-use mail_crypto::openpgp::{
+use email_crypto::openpgp::autocrypt::{self, Header, PreferEncrypt};
+use email_crypto::openpgp::{
     self, Encryption, Key, Keys, Options, PublicKey, SecretKey, Unlocking, Verification, wkd,
 };
-use mail_crypto::{Coverage, ErrorKind, Result, Rng};
-use mail_headers::date::replace as restamp;
+use email_crypto::{Coverage, ErrorKind, Result, Rng};
+use email_headers::date::replace as restamp;
+use jiff::Timestamp;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
