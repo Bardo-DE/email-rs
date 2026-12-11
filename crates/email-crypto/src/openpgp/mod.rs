@@ -20,6 +20,8 @@ mod keys;
 #[cfg(feature = "openpgp")]
 mod open;
 #[cfg(feature = "openpgp")]
+mod revokers;
+#[cfg(feature = "openpgp")]
 mod rpgp;
 #[cfg(feature = "openpgp")]
 mod seal;

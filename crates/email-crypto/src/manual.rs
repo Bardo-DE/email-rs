@@ -142,10 +142,22 @@ pub mod features {}
 /// Only the key's own signatures are read. A signature on a user id or subkey that another key
 /// made (a third party's certification, the web of trust's signatures a keyserver collects) is
 /// dropped when the key is read, unread, rather than making the key unreadable; a user id left
-/// with none of its own is dropped with them. A revocation by a designated revoker (a revocation
-/// key subpacket, deprecated by RFC 9580) is such a signature: designated revokers are not
-/// supported, and only the key's own revocation holds, so a key revoked only by its designated
-/// revoker reads as not revoked (this fails open). A signature made with MD5 or RIPEMD-160
+/// with none of its own is dropped with them. A key revocation by a designated revoker (a revocation
+/// key subpacket on the key's own direct-key or user id signature, RFC 4880 section 5.2.3.15,
+/// deprecated by RFC 9580) is set aside rather than dropped, when the key names its issuer:
+/// whether it holds needs the revoker's public key. [`open`](crate::openpgp::open) checks it
+/// against [`Keys::public`](crate::openpgp::Keys::public); for a key to encrypt to, the caller
+/// does it with [`PublicKey::with_revokers`](crate::openpgp::PublicKey::with_revokers) and its
+/// keyring. A revocation that verifies counts as the key's own (hard or soft by its reason); one
+/// that does not verify is dropped; one whose revoker's key is not held leaves the key
+/// [`revocation_unverified`](crate::openpgp::PublicKey::revocation_unverified): encrypting to it
+/// is refused with [`ErrorKind::CannotEncryptTo`](crate::ErrorKind::CannotEncryptTo), and a
+/// signature it made is good with
+/// [`KeyStatus::revocation_unverified`](crate::openpgp::KeyStatus::revocation_unverified) set, for
+/// the caller to decide. A key revocation by a key the key does not name is dropped. A subkey
+/// revocation by a designated revoker is read the same way, and refuses that subkey alone. A
+/// revoker's own standing (expired, revoked) is not checked, and a version 6 key's Revocation Key
+/// subpacket is not read, since RFC 9580 forbids it there. A signature made with MD5 or RIPEMD-160
 /// is not read either; SHA-1 self-signatures are, which is how most old keys are bound. A key is
 /// also bounded in size: at most [`Limits::max_items`](crate::Limits::max_items) user ids, user
 /// attributes, subkeys, and signatures of its own in all.

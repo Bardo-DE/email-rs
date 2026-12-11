@@ -554,10 +554,7 @@ fn signing_key(signer: &Unlocking, now: SystemTime) -> Result<&dyn SigningKey> {
     let secret: &SignedSecretKey = &signer.key().inner;
     let public = signer.key().public();
     let at = unix_secs(now);
-    if standing::primary(&public.inner)
-        .problem_when_signed(at)
-        .is_some()
-    {
+    if public.standing().problem_when_signed(at).is_some() {
         return Err(cannot_sign());
     }
     if standing::primary_signs(&secret.details, secret.primary_key.algorithm().can_sign()) {
@@ -570,7 +567,9 @@ fn signing_key(signer: &Unlocking, now: SystemTime) -> Result<&dyn SigningKey> {
             let bound = sub.signed_public_key();
             standing::subkey_signs(&bound)
                 && standing::backsigned(&public.inner, &bound)
-                && standing::subkey(&bound).problem_when_signed(at).is_none()
+                && standing::subkey(&bound, std::iter::empty())
+                    .problem_when_signed(at)
+                    .is_none()
         })
         .max_by_key(|sub| sub.key.created_at().as_secs())
         .map(|sub| &sub.key as &dyn SigningKey)
@@ -590,16 +589,21 @@ pub(super) enum Target<'a> {
 pub(super) fn encryption_keys(cert: &PublicKey, now: SystemTime) -> Vec<Target<'_>> {
     let key = &cert.inner;
     let now = unix_secs(now);
-    if standing::primary(key)
-        .problem_when_encrypting(now)
-        .is_some()
-    {
+    // A revocation by a designated revoker nobody checked is as good as revoked: the key is not
+    // known to be one its owner still reads mail with.
+    if cert.primary_unverified() || cert.standing().problem_when_encrypting(now).is_some() {
         return Vec::new();
     }
     let newest_sub = key
         .public_subkeys
         .iter()
-        .filter(|sub| standing::subkey(sub).problem_when_encrypting(now).is_none())
+        .filter(|sub| {
+            !cert.subkey_unverified(sub)
+                && cert
+                    .subkey_standing(sub)
+                    .problem_when_encrypting(now)
+                    .is_none()
+        })
         .filter(|sub| {
             let flags = standing::subkey_flags(sub);
             if flags == KeyFlags::default() {

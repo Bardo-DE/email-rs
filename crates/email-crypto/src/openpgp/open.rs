@@ -33,7 +33,7 @@ use crate::wire::{self, CRLF};
 use crate::{Coverage, Error, Format, Limit, Limits, Result};
 use mail_parser::{HeaderName, Headers, MessagePart, MessageRef};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message, TheRing};
-use pgp::composed::{Edata, SignedPublicKey, SignedPublicSubKey};
+use pgp::composed::{Edata, SignedPublicSubKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType};
 use pgp::types::{Password, VerifyingKey};
@@ -53,14 +53,14 @@ const SHA1_CUTOFF: u64 = 1_609_459_200;
 /// A key a signature may have been made by: a certificate's primary key or one of its subkeys.
 #[derive(Clone, Copy)]
 enum Candidate<'a> {
-    Primary(&'a SignedPublicKey),
-    Sub(&'a SignedPublicKey, &'a SignedPublicSubKey),
+    Primary(&'a PublicKey),
+    Sub(&'a PublicKey, &'a SignedPublicSubKey),
 }
 
 impl Candidate<'_> {
     fn key(&self) -> &dyn VerifyingKey {
         match self {
-            Candidate::Primary(cert) => &cert.primary_key,
+            Candidate::Primary(cert) => &cert.inner.primary_key,
             Candidate::Sub(_, sub) => *sub,
         }
     }
@@ -68,7 +68,7 @@ impl Candidate<'_> {
     /// Whether `signature` is this key's over exactly `data`.
     fn signed(&self, signature: &Signature, data: &[u8]) -> bool {
         match self {
-            Candidate::Primary(cert) => signature.verify(&cert.primary_key, data).is_ok(),
+            Candidate::Primary(cert) => signature.verify(&cert.inner.primary_key, data).is_ok(),
             Candidate::Sub(_, sub) => signature.verify(*sub, data).is_ok(),
         }
     }
@@ -78,12 +78,15 @@ impl Candidate<'_> {
         match self {
             Candidate::Primary(cert) => {
                 use pgp::types::KeyDetails as _;
-                standing::primary_signs(&cert.details, cert.primary_key.algorithm().can_sign())
+                standing::primary_signs(
+                    &cert.inner.details,
+                    cert.inner.primary_key.algorithm().can_sign(),
+                )
             }
             // A subkey is a signer only when the primary key has the subkey's own word that it
             // belongs to it (the back-signature), whatever its flags: see `standing::backsigned`.
             Candidate::Sub(cert, sub) => {
-                standing::subkey_signs(sub) && standing::backsigned(cert, sub)
+                standing::subkey_signs(sub) && standing::backsigned(&cert.inner, sub)
             }
         }
     }
@@ -95,6 +98,12 @@ impl Candidate<'_> {
         KeyStatus {
             expired: standings.iter().any(|standing| standing.expired_at(now)),
             revoked: standings.iter().any(standing::Standing::is_revoked),
+            revocation_unverified: match self {
+                Candidate::Primary(cert) => cert.primary_unverified(),
+                Candidate::Sub(cert, sub) => {
+                    cert.primary_unverified() || cert.subkey_unverified(sub)
+                }
+            },
         }
     }
 
@@ -102,8 +111,8 @@ impl Candidate<'_> {
     /// subkey, the subkey too.
     fn standings(&self) -> Vec<standing::Standing> {
         match self {
-            Candidate::Primary(cert) => vec![standing::primary(cert)],
-            Candidate::Sub(cert, sub) => vec![standing::primary(cert), standing::subkey(sub)],
+            Candidate::Primary(cert) => vec![cert.standing()],
+            Candidate::Sub(cert, sub) => vec![cert.standing(), cert.subkey_standing(sub)],
         }
     }
 }
@@ -235,13 +244,18 @@ pub struct KeyStatus {
     pub expired: bool,
     /// A revocation signature on the key holds, soft or hard, made at any time.
     pub revoked: bool,
+    /// A revocation by a key this one names as its designated revoker is there, and the revoker's
+    /// public key was not among [`Keys::public`], so it could not be checked: whether the key is
+    /// revoked is not known. A caller that wants to be sure treats it as revoked.
+    pub revocation_unverified: bool,
 }
 
 impl KeyStatus {
-    /// Whether the key is neither expired nor revoked now.
+    /// Whether the key is neither expired nor revoked now, and no revocation of it is waiting for
+    /// its revoker's key to be checked.
     #[must_use]
     pub fn is_current(self) -> bool {
-        !self.expired && !self.revoked
+        !self.expired && !self.revoked && !self.revocation_unverified
     }
 }
 
@@ -1064,12 +1078,13 @@ fn issuer_ids(signature: &Signature) -> Vec<KeyId> {
 
 /// The keys of `known`, the primary key then each subkey, that one of `ids` names.
 fn candidates<'a>(known: &'a PublicKey, ids: &[KeyId]) -> Vec<Candidate<'a>> {
-    let key = &known.inner;
-    std::iter::once(Candidate::Primary(key))
+    std::iter::once(Candidate::Primary(known))
         .chain(
-            key.public_subkeys
+            known
+                .inner
+                .public_subkeys
                 .iter()
-                .map(|sub| Candidate::Sub(key, sub)),
+                .map(|sub| Candidate::Sub(known, sub)),
         )
         .filter(|k| ids.contains(&convert_key_id(&k.key().legacy_key_id())))
         .collect()
@@ -1079,7 +1094,7 @@ fn candidates<'a>(known: &'a PublicKey, ids: &[KeyId]) -> Vec<Candidate<'a>> {
 fn attempts_for<'a>(
     index: usize,
     signature: &'a Signature,
-    certs: &'a [PublicKey],
+    certs: &'a [Cow<'a, PublicKey>],
 ) -> Vec<Attempt<'a>> {
     let ids = issuer_ids(signature);
     certs
@@ -1107,10 +1122,16 @@ fn judge(
     verifies: impl Fn(usize, Candidate<'_>) -> bool,
 ) -> Verification {
     let now = unix_secs(keys.now);
+    // Each key with its designated revokers' revocations checked against the others given.
+    let public: Vec<Cow<'_, PublicKey>> = keys
+        .public
+        .iter()
+        .map(|key| key.resolved(&keys.public))
+        .collect();
     // The first good one settles it, and the rest are not checked.
     let tally = match signatures
         .iter()
-        .flat_map(|(index, signature)| attempts_for(*index, signature, &keys.public))
+        .flat_map(|(index, signature)| attempts_for(*index, signature, &public))
         .map(|attempt| {
             if !verifies(attempt.index, attempt.candidate) {
                 Outcome::Bad

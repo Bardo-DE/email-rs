@@ -133,17 +133,28 @@ fn expiry(newest: Option<&Signature>, created: u64) -> Option<u64> {
 }
 
 /// The standing of the primary key of `key`.
-pub(super) fn primary(key: &SignedPublicKey) -> Standing {
+///
+/// `designated` are the key revocations of its designated revokers that a held key verified: they
+/// count as its own do.
+pub(super) fn primary<'a>(
+    key: &'a SignedPublicKey,
+    designated: impl Iterator<Item = &'a Signature>,
+) -> Standing {
     let created = u64::from(key.primary_key.created_at().as_secs());
     Standing {
         created,
         expires: expiry(newest(self_signatures(&key.details)), created),
-        revocations: revocations(&key.details.revocation_signatures),
+        revocations: revocations(key.details.revocation_signatures.iter().chain(designated)),
     }
 }
 
 /// The standing of `sub`: its newest binding sets its expiry, and a subkey revocation ends it.
-pub(super) fn subkey(sub: &SignedPublicSubKey) -> Standing {
+///
+/// `designated` are the subkey revocations of its designated revokers that a held key verified.
+pub(super) fn subkey<'a>(
+    sub: &'a SignedPublicSubKey,
+    designated: impl Iterator<Item = &'a Signature>,
+) -> Standing {
     let created = u64::from(sub.key.created_at().as_secs());
     let binding = newest(
         sub.signatures
@@ -156,7 +167,8 @@ pub(super) fn subkey(sub: &SignedPublicSubKey) -> Standing {
         revocations: revocations(
             sub.signatures
                 .iter()
-                .filter(|sig| sig.typ() == Some(SignatureType::SubkeyRevocation)),
+                .filter(|sig| sig.typ() == Some(SignatureType::SubkeyRevocation))
+                .chain(designated),
         ),
     }
 }

@@ -5,6 +5,7 @@
 //! self-signature binding its user ids and subkeys verified when it was read, so nothing past
 //! this module holds a key whose parts were stitched together by someone else.
 
+use super::revokers::{self, Designated};
 use super::rpgp::{convert_fingerprint, convert_key_id, is_refused_hash, pgp_error};
 use super::standing;
 use super::{Fingerprint, KeyId};
@@ -14,17 +15,18 @@ use crate::wire;
 use crate::{Error, Limits, Passphrase, Result, Rng};
 use pgp::composed::{
     ArmorOptions, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder,
-    SignedKeyDetails, SignedPublicKey, SignedSecretKey, SubkeyParamsBuilder,
+    SignedKeyDetails, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SubkeyParamsBuilder,
 };
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::Signature;
+use pgp::packet::{Signature, SignatureType};
 use pgp::ser::Serialize as _;
 use pgp::types::{
     CompressionAlgorithm, KeyDetails, Password, PublicParams, Tag, Timestamp as PgpTimestamp,
     VerifyingKey,
 };
+use std::borrow::Cow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
@@ -42,6 +44,8 @@ pub struct PublicKey {
     pub(super) inner: SignedPublicKey,
     /// Checked to be representable when the key was read or made, so it never has to be guessed.
     fingerprint: Fingerprint,
+    /// Revocations by the keys this one names as its designated revokers (see [`revokers`]).
+    designated: Vec<Designated>,
 }
 
 impl fmt::Debug for PublicKey {
@@ -67,6 +71,7 @@ impl Hash for PublicKey {
 pub struct SecretKey {
     pub(super) inner: SignedSecretKey,
     fingerprint: Fingerprint,
+    designated: Vec<Designated>,
 }
 
 impl fmt::Debug for SecretKey {
@@ -89,9 +94,93 @@ pub enum Transferable {
 }
 
 impl PublicKey {
-    fn new(inner: SignedPublicKey) -> Result<PublicKey> {
+    fn new(inner: SignedPublicKey, designated: Vec<Designated>) -> Result<PublicKey> {
         let fingerprint = fingerprint_of(&inner.primary_key.fingerprint())?;
-        Ok(PublicKey { inner, fingerprint })
+        Ok(PublicKey {
+            inner,
+            fingerprint,
+            designated,
+        })
+    }
+
+    /// What the primary key says about itself: its own revocations, and those of a designated
+    /// revoker whose key checked them (see [`PublicKey::with_revokers`]).
+    pub(super) fn standing(&self) -> standing::Standing {
+        standing::primary(&self.inner, revokers::verified(&self.designated))
+    }
+
+    /// The key as written out: its designated revokers' revocations, checked or not, among its
+    /// own, so a key read back from what a store kept still has them.
+    fn written(&self) -> Cow<'_, SignedPublicKey> {
+        if self.designated.is_empty() {
+            return Cow::Borrowed(&self.inner);
+        }
+        let mut inner = self.inner.clone();
+        revokers::placed(&self.designated).for_each(|(subkey, signature)| match subkey {
+            None => inner.details.revocation_signatures.push(signature.clone()),
+            Some(fingerprint) => inner
+                .public_subkeys
+                .iter_mut()
+                .filter(|sub| sub.key.fingerprint().as_bytes() == fingerprint)
+                .for_each(|sub| sub.signatures.push(signature.clone())),
+        });
+        Cow::Owned(inner)
+    }
+
+    /// The standing of `sub`, one of this key's subkeys: its own revocations, and those of a
+    /// designated revoker whose key checked them.
+    pub(super) fn subkey_standing(&self, sub: &SignedPublicSubKey) -> standing::Standing {
+        let fingerprint = sub.key.fingerprint();
+        standing::subkey(
+            sub,
+            revokers::verified_for(&self.designated, fingerprint.as_bytes()),
+        )
+    }
+
+    /// Whether a revocation of the primary key is waiting for its revoker's key.
+    pub(super) fn primary_unverified(&self) -> bool {
+        revokers::primary_unverified(&self.designated)
+    }
+
+    /// Whether a revocation of `sub`, one of this key's subkeys, is waiting for its revoker's key.
+    pub(super) fn subkey_unverified(&self, sub: &SignedPublicSubKey) -> bool {
+        revokers::subkey_unverified(&self.designated, sub.key.fingerprint().as_bytes())
+    }
+
+    /// Whether a revocation of the key or of one of its subkeys by a key this one names as a
+    /// designated revoker is here and no key held has checked it: the revoker's public key was not
+    /// at hand, so whether it is revoked is not known. The key (or that subkey) is not encrypted
+    /// to, and a signature made with it is good with [`KeyStatus::revocation_unverified`](super::KeyStatus::revocation_unverified)
+    /// set. [`PublicKey::with_revokers`] settles it when the revoker's key is at hand.
+    #[must_use]
+    pub fn revocation_unverified(&self) -> bool {
+        revokers::any_unverified(&self.designated)
+    }
+
+    /// This key with its designated revokers' revocations checked against `held`, the public keys
+    /// the caller has (RFC 4880 section 5.2.3.15, deprecated by RFC 9580 section 5.2.3.23).
+    ///
+    /// A revocation by a key among `held` that the key names and that verifies counts, as the key's
+    /// own does ([`PublicKey::is_revoked`], and encrypting to it is refused); one that does not
+    /// verify is dropped; one whose revoker is not among `held` stays unchecked
+    /// ([`PublicKey::revocation_unverified`]). [`open`](super::open) does this against
+    /// [`Keys::public`](super::Keys::public); a caller of [`encrypt`](super::encrypt) does it to
+    /// each recipient first, with its keyring.
+    #[must_use]
+    pub fn with_revokers(&self, held: &[PublicKey]) -> PublicKey {
+        self.resolved(held).into_owned()
+    }
+
+    /// [`PublicKey::with_revokers`], borrowing the key when there is nothing to check.
+    pub(super) fn resolved<'a>(&'a self, held: &[PublicKey]) -> Cow<'a, PublicKey> {
+        if !revokers::any_unverified(&self.designated) {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(PublicKey {
+            inner: self.inner.clone(),
+            fingerprint: self.fingerprint,
+            designated: revokers::resolve(&self.designated, &self.inner, held),
+        })
     }
 
     /// The key's fingerprint.
@@ -158,7 +247,7 @@ impl PublicKey {
     ///
     /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        self.inner.to_bytes().map_err(pgp_error)
+        self.written().to_bytes().map_err(pgp_error)
     }
 
     /// The key ASCII-armored (RFC 9580 section 6).
@@ -167,7 +256,7 @@ impl PublicKey {
     ///
     /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_armored_string(&self) -> Result<String> {
-        self.inner
+        self.written()
             .to_armored_string(ArmorOptions::default())
             .map_err(pgp_error)
     }
@@ -187,14 +276,14 @@ impl PublicKey {
     /// binding. `None` when it does not.
     #[must_use]
     pub fn expires_at(&self) -> Option<SystemTime> {
-        standing::primary(&self.inner).expires().map(from_unix_secs)
+        self.standing().expires().map(from_unix_secs)
     }
 
     /// Whether a revocation signature on the primary key holds (RFC 9580 section 5.2.1,
     /// signature type 0x20).
     #[must_use]
     pub fn is_revoked(&self) -> bool {
-        standing::primary(&self.inner).is_revoked()
+        self.standing().is_revoked()
     }
 
     /// Whether some part of this key can be encrypted to at `now`: the primary key is neither
@@ -232,9 +321,13 @@ impl TryFrom<&[u8]> for PublicKey {
 }
 
 impl SecretKey {
-    fn new(inner: SignedSecretKey) -> Result<SecretKey> {
+    fn new(inner: SignedSecretKey, designated: Vec<Designated>) -> Result<SecretKey> {
         let fingerprint = fingerprint_of(&inner.primary_key.fingerprint())?;
-        Ok(SecretKey { inner, fingerprint })
+        Ok(SecretKey {
+            inner,
+            fingerprint,
+            designated,
+        })
     }
 
     /// The key's fingerprint.
@@ -254,6 +347,7 @@ impl SecretKey {
         PublicKey {
             inner: self.inner.to_public_key(),
             fingerprint: self.fingerprint,
+            designated: self.designated.clone(),
         }
     }
 
@@ -296,7 +390,30 @@ impl SecretKey {
     ///
     /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_armored_string(&self) -> Result<Zeroizing<String>> {
-        self.inner
+        // The designated revokers' revocations go out with the key, as for a public key; the
+        // secret key is copied only when there are some.
+        let written: Cow<'_, SignedSecretKey> = if self.designated.is_empty() {
+            Cow::Borrowed(&self.inner)
+        } else {
+            let mut inner = self.inner.clone();
+            revokers::placed(&self.designated).for_each(|(subkey, signature)| match subkey {
+                None => inner.details.revocation_signatures.push(signature.clone()),
+                Some(fingerprint) => {
+                    inner
+                        .public_subkeys
+                        .iter_mut()
+                        .filter(|sub| sub.key.fingerprint().as_bytes() == fingerprint)
+                        .for_each(|sub| sub.signatures.push(signature.clone()));
+                    inner
+                        .secret_subkeys
+                        .iter_mut()
+                        .filter(|sub| sub.key.fingerprint().as_bytes() == fingerprint)
+                        .for_each(|sub| sub.signatures.push(signature.clone()));
+                }
+            });
+            Cow::Owned(inner)
+        };
+        written
             .to_armored_string(ArmorOptions::default())
             .map(Zeroizing::new)
             .map_err(pgp_error)
@@ -329,6 +446,7 @@ impl SecretKey {
         Ok(SecretKey {
             inner,
             fingerprint: self.fingerprint,
+            designated: self.designated.clone(),
         })
     }
 
@@ -456,7 +574,16 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
     let (read, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
     read.into_iter().try_fold(keys, |mut keys, key| {
         limits.check_items(keys.len() + 1)?;
-        let key = valid_signatures(own_signatures(key.map_err(pgp_error)?, limits)?);
+        let mut key = key.map_err(pgp_error)?;
+        let foreign = take_foreign_revocations(&mut key);
+        limits.check_items(foreign.len())?;
+        let key = valid_signatures(own_signatures(key, limits)?);
+        let designated = revokers::designate(
+            key_details(&key),
+            &subkey_fingerprints(&key),
+            foreign,
+            |sig| sig.hash_alg().is_some_and(is_refused_hash),
+        );
         match &key {
             PublicOrSecret::Public(inner) => rsa_bits_of_public(inner, limits)?,
             PublicOrSecret::Secret(inner) => rsa_bits_of_secret(inner, limits)?,
@@ -471,11 +598,100 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
             )));
         }
         keys.push(match key {
-            PublicOrSecret::Public(inner) => Transferable::Public(Box::new(PublicKey::new(inner)?)),
-            PublicOrSecret::Secret(inner) => Transferable::Secret(Box::new(SecretKey::new(inner)?)),
+            PublicOrSecret::Public(inner) => {
+                Transferable::Public(Box::new(PublicKey::new(inner, designated)?))
+            }
+            PublicOrSecret::Secret(inner) => {
+                Transferable::Secret(Box::new(SecretKey::new(inner, designated)?))
+            }
         });
         Ok(keys)
     })
+}
+
+/// The key and subkey revocations in `key` that another key issued, taken out of it: what a
+/// designated revoker's revocation looks like before it is judged (see [`revokers`]).
+fn take_foreign_revocations(key: &mut PublicOrSecret) -> Vec<revokers::Foreign> {
+    match key {
+        PublicOrSecret::Public(inner) => {
+            let primary = &inner.primary_key;
+            let own = |sig: &Signature| is_own(sig, primary);
+            let mut taken = revokers::take_foreign(
+                &mut inner.details.revocation_signatures,
+                SignatureType::KeyRevocation,
+                None,
+                own,
+            );
+            for sub in &mut inner.public_subkeys {
+                let fingerprint = sub.key.fingerprint().as_bytes().to_vec();
+                taken.extend(revokers::take_foreign(
+                    &mut sub.signatures,
+                    SignatureType::SubkeyRevocation,
+                    Some(&fingerprint),
+                    own,
+                ));
+            }
+            taken
+        }
+        PublicOrSecret::Secret(inner) => {
+            let primary = &inner.primary_key;
+            let own = |sig: &Signature| is_own(sig, primary);
+            let mut taken = revokers::take_foreign(
+                &mut inner.details.revocation_signatures,
+                SignatureType::KeyRevocation,
+                None,
+                own,
+            );
+            for sub in &mut inner.public_subkeys {
+                let fingerprint = sub.key.fingerprint().as_bytes().to_vec();
+                taken.extend(revokers::take_foreign(
+                    &mut sub.signatures,
+                    SignatureType::SubkeyRevocation,
+                    Some(&fingerprint),
+                    own,
+                ));
+            }
+            for sub in &mut inner.secret_subkeys {
+                let fingerprint = sub.key.fingerprint().as_bytes().to_vec();
+                taken.extend(revokers::take_foreign(
+                    &mut sub.signatures,
+                    SignatureType::SubkeyRevocation,
+                    Some(&fingerprint),
+                    own,
+                ));
+            }
+            taken
+        }
+    }
+}
+
+/// The fingerprints, as bytes, of the subkeys `key` has.
+fn subkey_fingerprints(key: &PublicOrSecret) -> Vec<Vec<u8>> {
+    match key {
+        PublicOrSecret::Public(inner) => inner
+            .public_subkeys
+            .iter()
+            .map(|sub| sub.key.fingerprint().as_bytes().to_vec())
+            .collect(),
+        PublicOrSecret::Secret(inner) => inner
+            .public_subkeys
+            .iter()
+            .map(|sub| sub.key.fingerprint().as_bytes().to_vec())
+            .chain(
+                inner
+                    .secret_subkeys
+                    .iter()
+                    .map(|sub| sub.key.fingerprint().as_bytes().to_vec()),
+            )
+            .collect(),
+    }
+}
+
+fn key_details(key: &PublicOrSecret) -> &SignedKeyDetails {
+    match key {
+        PublicOrSecret::Public(inner) => &inner.details,
+        PublicOrSecret::Secret(inner) => &inner.details,
+    }
 }
 
 /// Whether `signature` may be one of `primary`'s own statements about itself: it names no other
@@ -483,7 +699,8 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
 ///
 /// What a key says about itself is signed by that key; a certification by a third party (a
 /// signature of someone else's on a user id), or a revocation by a designated revoker, is not a
-/// statement of the key's own, and carrying one must not stop the key from being read.
+/// statement of the key's own, and carrying one must not stop the key from being read. (A
+/// designated revoker's key revocation is set aside before this, not lost: see [`revokers`].)
 fn is_own(signature: &Signature, primary: &impl KeyDetails) -> bool {
     let fingerprint = primary.fingerprint();
     let key_id = primary.legacy_key_id();
@@ -807,7 +1024,7 @@ pub fn generate(user_id: &str, now: SystemTime, rng: &mut impl Rng) -> Result<Se
         .build()
         .map_err(|e| Error::openpgp(e.to_string()))?;
     let inner = params.generate(rng).map_err(pgp_error)?;
-    SecretKey::new(inner)
+    SecretKey::new(inner, Vec::new())
 }
 
 pub(super) fn timestamp(at: SystemTime) -> PgpTimestamp {

@@ -6,6 +6,14 @@ All notable changes to `email-crypto` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A key revoked only by its designated revoker (a Revocation Key subpacket, RFC 4880 section 5.2.3.15) read as not revoked. Its key revocation is now kept when the key names the issuer: `open` checks it against `Keys::public`, and `PublicKey::with_revokers` does it for a key to encrypt to. One that verifies revokes the key, a forged one is dropped, and one whose revoker's key is not held makes `PublicKey::revocation_unverified` true, refuses encrypting to the key, and sets `KeyStatus::revocation_unverified` on a good signature. A subkey revocation (0x28) by a designated revoker is read the same way and refuses that subkey alone. The revoker's own standing is not checked, and a Revocation Key subpacket on a version 6 key is not read (RFC 9580 forbids it there).
+
+### Added
+
+- `PublicKey::with_revokers`, `PublicKey::revocation_unverified`, `KeyStatus::revocation_unverified`.
+
 ## [0.1.0]
 
 The first release.

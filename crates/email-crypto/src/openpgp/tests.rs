@@ -29,7 +29,8 @@ use pgp::packet::{
 };
 use pgp::ser::Serialize as _;
 use pgp::types::{
-    ExpirationDuration, KeyDetails as _, KeyVersion, Password, PkeskVersion, Tag, Timestamp,
+    ExpirationDuration, KeyDetails as _, KeyVersion, Password, PkeskVersion, RevocationKey,
+    RevocationKeyClass, Tag, Timestamp,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -1349,4 +1350,264 @@ fn an_armor_marker_in_the_middle_of_a_line_is_text() {
                 I wrote -----BEGIN PGP MESSAGE----- in a sentence,\r\n\
                 and so -----END PGP MESSAGE----- ended it.\r\n";
     assert!(opened_with(&bob, mail.as_bytes()).is_none());
+}
+
+// ---- Designated revokers (RFC 4880 section 5.2.3.15, deprecated by RFC 9580 section 5.2.3.23).
+
+fn other_key(seed: u64, name: &str) -> SecretKey {
+    generate(
+        &format!("{name} <{name}@example.test>"),
+        at(0),
+        &mut rng(seed),
+    )
+    .unwrap()
+}
+
+/// `secret`'s public key, its direct-key signature naming `revoker` as a designated revoker.
+fn naming(secret: &SecretKey, revoker: &SecretKey) -> SignedPublicKey {
+    let mut public = secret.inner.to_public_key();
+    let key = &revoker.inner.primary_key;
+    let named = SubpacketData::RevocationKey(RevocationKey::new(
+        RevocationKeyClass::Default,
+        key.algorithm(),
+        key.fingerprint().as_bytes(),
+    ));
+    let statement = self_signature(
+        secret,
+        &public,
+        SignatureType::Key,
+        stamp(1),
+        vec![named],
+        false,
+    );
+    public.details.direct_signatures.push(statement);
+    public
+}
+
+/// A key revocation of `public` made by `signer`'s primary key at hour `when`, claiming `claimed`
+/// as its issuer.
+fn revocation_claiming(
+    signer: &SecretKey,
+    claimed: &SecretKey,
+    public: &SignedPublicKey,
+    code: RevocationCode,
+    when: u64,
+) -> Signature {
+    let primary = &signer.inner.primary_key;
+    let claimed = &claimed.inner.primary_key;
+    let mut config =
+        SignatureConfig::from_key(&mut rng(9), primary, SignatureType::KeyRevocation).unwrap();
+    config.hashed_subpackets = [
+        SubpacketData::SignatureCreationTime(stamp(when)),
+        SubpacketData::IssuerFingerprint(claimed.fingerprint()),
+        SubpacketData::RevocationReason(code, Bytes::new()),
+    ]
+    .into_iter()
+    .map(|data| Subpacket::regular(data).unwrap())
+    .collect();
+    config.unhashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::IssuerKeyId(claimed.legacy_key_id())).unwrap()];
+    config
+        .sign_key(primary, &Password::empty(), &public.primary_key)
+        .unwrap()
+}
+
+/// `secret`'s public key naming `named` as its revoker, carrying a revocation that `signer` made
+/// claiming to be `claimed`.
+fn carrying(
+    secret: &SecretKey,
+    named: &SecretKey,
+    signer: &SecretKey,
+    claimed: &SecretKey,
+    code: RevocationCode,
+) -> PublicKey {
+    let mut public = naming(secret, named);
+    let revocation = revocation_claiming(signer, claimed, &public, code, 10);
+    public.details.revocation_signatures.push(revocation);
+    read_back(&public)
+}
+
+fn verdict_among(raw: &[u8], public: Vec<PublicKey>, now: u64) -> Verification {
+    let parsed = MessageParser::new().parse(raw).unwrap();
+    let keys = Keys::new(public, Vec::new(), at(now));
+    open(parsed.root(), &keys, &Limits::default())
+        .unwrap()
+        .unwrap()
+        .verification
+}
+
+fn refused(public: &PublicKey) -> Result<(), ErrorKind> {
+    Err(ErrorKind::CannotEncryptTo {
+        recipient: Recipient::OpenPgp(public.fingerprint()),
+    })
+}
+
+#[test]
+fn a_revocation_by_a_designated_revoker_whose_key_is_held_revokes_the_key() {
+    let (ann, rex) = (key(), other_key(2, "rex"));
+    for code in [RevocationCode::KeyCompromised, RevocationCode::NoReason] {
+        let public = carrying(&ann, &rex, &rex, &rex, code);
+        // Alone it is not known; with the revoker's key it is.
+        assert!(public.revocation_unverified() && !public.is_revoked());
+        let held = public.with_revokers(&[rex.public()]);
+        assert!(
+            held.is_revoked() && !held.revocation_unverified(),
+            "{code:?}"
+        );
+        assert_eq!(encrypts(&held, 20), refused(&held), "{code:?}");
+        // Hard: what ann signed before it is void too, and open() looks the revoker up itself.
+        let signed = signed_at(&ann, 5);
+        let found = verdict_among(&signed, vec![public.clone(), rex.public()], 20);
+        assert!(is_revoked(&found), "{code:?}: {found:?}");
+    }
+}
+
+#[test]
+fn a_soft_revocation_by_a_designated_revoker_spares_what_was_signed_before() {
+    let (ann, rex) = (key(), other_key(2, "rex"));
+    let public = carrying(&ann, &rex, &rex, &rex, RevocationCode::KeySuperseded);
+    let keys = vec![public.clone(), rex.public()];
+    let before = verdict_among(&signed_at(&ann, 5), keys.clone(), 20);
+    assert!(
+        matches!(
+            before,
+            Verification::Good { key_now, .. } if key_now.revoked && !key_now.is_current()
+        ),
+        "{before:?}"
+    );
+    let after = verdict_among(&signed_at(&ann, 12), keys, 20);
+    assert!(is_revoked(&after), "{after:?}");
+    let held = public.with_revokers(&[rex.public()]);
+    assert_eq!(encrypts(&held, 5), refused(&held), "a soft one refuses too");
+}
+
+#[test]
+fn a_revocation_by_a_revoker_not_held_is_exposed_and_refuses_encrypting() {
+    let (ann, rex) = (key(), other_key(2, "rex"));
+    let public = carrying(&ann, &rex, &rex, &rex, RevocationCode::KeyCompromised);
+    assert!(public.revocation_unverified());
+    assert_eq!(encrypts(&public, 5), refused(&public));
+    assert!(!public.can_encrypt_at(at(5)));
+    // Another key held does not settle it.
+    let stranger = other_key(3, "sam").public();
+    assert!(public.with_revokers(&[stranger]).revocation_unverified());
+    // The signature is good, and says what is not known.
+    let found = verdict_among(&signed_at(&ann, 5), vec![public.clone()], 20);
+    assert!(
+        matches!(
+            found,
+            Verification::Good { key_now, .. }
+                if key_now.revocation_unverified && !key_now.revoked && !key_now.is_current()
+        ),
+        "{found:?}"
+    );
+    // It survives being stored and read again.
+    let again = PublicKey::from_bytes(&public.to_bytes().unwrap(), &Limits::default()).unwrap();
+    assert_eq!(again, public);
+    assert!(again.revocation_unverified());
+}
+
+#[test]
+fn a_revocation_by_a_key_the_key_does_not_name_is_dropped() {
+    let (ann, rex, xan) = (key(), other_key(2, "rex"), other_key(3, "xan"));
+    let public = carrying(&ann, &rex, &xan, &xan, RevocationCode::KeyCompromised);
+    assert!(!public.revocation_unverified() && !public.is_revoked());
+    assert_eq!(encrypts(&public, 5), Ok(()));
+    let held = public.with_revokers(&[xan.public(), rex.public()]);
+    assert!(!held.is_revoked() && !held.revocation_unverified());
+    assert_eq!(encrypts(&held, 5), Ok(()));
+    assert!(is_good(&verdict_among(
+        &signed_at(&ann, 5),
+        vec![public, xan.public(), rex.public()],
+        20
+    )));
+}
+
+#[test]
+fn a_forged_revocation_claiming_the_revoker_is_dropped_once_the_revoker_is_held() {
+    let (ann, rex, xan) = (key(), other_key(2, "rex"), other_key(3, "xan"));
+    // Made by xan, issuer fields say rex.
+    let public = carrying(&ann, &rex, &xan, &rex, RevocationCode::KeyCompromised);
+    assert!(
+        public.revocation_unverified(),
+        "not known to be a forgery without rex's key"
+    );
+    let held = public.with_revokers(&[rex.public()]);
+    assert!(!held.is_revoked() && !held.revocation_unverified());
+    assert_eq!(encrypts(&held, 5), Ok(()));
+    let found = verdict_among(&signed_at(&ann, 5), vec![public, rex.public()], 20);
+    assert!(
+        matches!(found, Verification::Good { key_now, .. } if key_now.is_current()),
+        "{found:?}"
+    );
+}
+
+/// `secret`'s public key naming `named` as its revoker, its encryption subkey revoked by
+/// `signer`, whose signature is over `over`'s first subkey when that is given (a signature over
+/// the wrong subkey), the subkey the key has when not.
+fn subkey_carrying(
+    secret: &SecretKey,
+    named: &SecretKey,
+    signer: &SecretKey,
+    over: Option<&SecretKey>,
+) -> PublicKey {
+    let mut public = naming(secret, named);
+    let mut signed_over = public.clone();
+    if let Some(other) = over {
+        signed_over.public_subkeys = other.inner.to_public_key().public_subkeys;
+    }
+    // The signature carries the signer's own issuer fields, which for `named` as signer are the
+    // designated revoker's.
+    let revocation = self_signature(
+        signer,
+        &signed_over,
+        SignatureType::SubkeyRevocation,
+        stamp(10),
+        reason(Some(RevocationCode::KeyCompromised)),
+        true,
+    );
+    public.public_subkeys[0].signatures.push(revocation);
+    read_back(&public)
+}
+
+#[test]
+fn a_subkey_revoked_by_a_designated_revoker_whose_key_is_held_is_not_encrypted_to() {
+    let (ann, rex) = (key(), other_key(2, "rex"));
+    let public = subkey_carrying(&ann, &rex, &rex, None);
+    assert!(public.revocation_unverified());
+    let held = public.with_revokers(&[rex.public()]);
+    assert!(!held.revocation_unverified());
+    // The primary key is not revoked; the only encryption subkey is.
+    assert!(!held.is_revoked());
+    assert_eq!(encrypts(&held, 20), refused(&held));
+    assert!(!held.can_encrypt_at(at(20)));
+    // And it is stored with the key.
+    let again = PublicKey::from_bytes(&held.to_bytes().unwrap(), &Limits::default()).unwrap();
+    assert!(again.revocation_unverified());
+    assert_eq!(
+        encrypts(&again.with_revokers(&[rex.public()]), 20),
+        refused(&held)
+    );
+}
+
+#[test]
+fn a_subkey_revocation_by_a_revoker_not_held_is_exposed_and_refuses_that_subkey() {
+    let (ann, rex) = (key(), other_key(2, "rex"));
+    let public = subkey_carrying(&ann, &rex, &rex, None);
+    assert!(public.revocation_unverified());
+    assert_eq!(encrypts(&public, 20), refused(&public));
+    // A signature by the primary key is not made doubtful by it.
+    let found = verdict_among(&signed_at(&ann, 5), vec![public], 20);
+    assert!(matches!(found, Verification::Good { key_now, .. } if key_now.is_current()));
+}
+
+#[test]
+fn a_subkey_revocation_that_does_not_verify_is_dropped_once_the_revoker_is_held() {
+    let (ann, rex, xan) = (key(), other_key(2, "rex"), other_key(3, "xan"));
+    // Rex's signature, over xan's subkey instead of ann's.
+    let public = subkey_carrying(&ann, &rex, &rex, Some(&xan));
+    assert!(public.revocation_unverified());
+    let held = public.with_revokers(&[rex.public()]);
+    assert!(!held.revocation_unverified() && !held.is_revoked());
+    assert_eq!(encrypts(&held, 20), Ok(()));
 }
