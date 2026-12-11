@@ -5,8 +5,9 @@
 //! and put it in the certificate, so all of this must hold before a logo is shown:
 //!
 //! - the chain reaches one of the given trust anchors, every link signed by the next and within
-//!   its dates at the instant the caller gives (the S/MIME path check, `smime::chain`; no
-//!   revocation is asked);
+//!   its dates at the instant the caller gives, every issuer a CA allowed to sign certificates
+//!   and within the path length constraint of those above it (the S/MIME path check,
+//!   `smime::chain`; no revocation is asked);
 //! - the certificate is for marks: its extended key usage names
 //!   `id-kp-BrandIndicatorforMessageIdentification` (1.3.6.1.5.5.7.3.31);
 //! - it names the domain: a subject alternative name `dNSName` equal to it, whole;

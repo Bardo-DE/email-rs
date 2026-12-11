@@ -40,10 +40,14 @@ pub struct Limits {
     /// The most keys in one key file, certificates in one PEM bundle, or bags in one PKCS#12
     /// file. Default 100.
     pub max_items: usize,
-    /// The smallest and largest RSA modulus, in bits, a certificate or private key may carry.
-    /// Default 1024 to 8192.
+    /// The smallest and largest RSA modulus, in bits, a certificate, private key or OpenPGP key
+    /// may carry: for an OpenPGP key, the primary key and every subkey, whether it is read or
+    /// handed to [`openpgp::open`](crate::openpgp::open) to verify or decrypt with. Default 1024
+    /// to 8192.
     pub rsa_bits: (usize, usize),
-    /// The most ASN.1 elements read from one BER or DER structure. Default 100,000.
+    /// The most ASN.1 elements read from one BER structure when it is rewritten as DER. A
+    /// structure with more is refused with [`Limit::Nodes`](crate::Limit::Nodes). Default
+    /// 100,000.
     pub max_nodes: usize,
     /// The most key-derivation iterations a PKCS#12 file may ask for, summed over everything in
     /// the file: the file chooses the work, so without a cap it chooses how long a password
@@ -158,7 +162,7 @@ impl Limits {
     }
 
     /// Refuse an RSA modulus of `bits` outside [`rsa_bits`](Limits::rsa_bits).
-    #[cfg(feature = "smime")]
+    #[cfg(any(feature = "openpgp", feature = "smime"))]
     pub(crate) fn check_rsa_bits(&self, bits: usize) -> Result<()> {
         if bits < self.rsa_bits.0 || bits > self.rsa_bits.1 {
             return Err(Error::limit(Limit::RsaBits));

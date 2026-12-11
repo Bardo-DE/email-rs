@@ -501,13 +501,16 @@ pub(super) enum Target<'a> {
 pub(super) fn encryption_keys(cert: &PublicKey, now: SystemTime) -> Vec<Target<'_>> {
     let key = &cert.inner;
     let now = unix_secs(now);
-    if standing::primary(key).problem(now).is_some() {
+    if standing::primary(key)
+        .problem_when_encrypting(now)
+        .is_some()
+    {
         return Vec::new();
     }
     let newest_sub = key
         .public_subkeys
         .iter()
-        .filter(|sub| standing::subkey(sub).problem(now).is_none())
+        .filter(|sub| standing::subkey(sub).problem_when_encrypting(now).is_none())
         .filter(|sub| {
             let flags = standing::subkey_flags(sub);
             if flags == KeyFlags::default() {

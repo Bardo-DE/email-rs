@@ -195,8 +195,7 @@ fn is_pkcs7(part: MessagePart<'_>) -> bool {
 }
 
 /// The certificates an encrypted message is encrypted to, so the caller can fetch only those
-/// private keys. `None` when the message is not S/MIME encrypted, or its CMS is more than
-/// [`Limits::max_nodes`] elements, which is read as no S/MIME at all.
+/// private keys. `None` when the message is not S/MIME encrypted.
 ///
 /// `message` is the message the caller parsed. A message larger than [`Limits::max_input`], or
 /// with more than [`Limits::max_parts`] MIME parts, or that its parser cut short, is an
@@ -204,8 +203,9 @@ fn is_pkcs7(part: MessagePart<'_>) -> bool {
 ///
 /// # Errors
 ///
-/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit) or
-/// [`Limit::Parts`](crate::Limit); [`ErrorKind::Malformed`](crate::ErrorKind) with
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit),
+/// [`Limit::Parts`](crate::Limit) or, for a CMS structure of more than [`Limits::max_nodes`]
+/// elements, [`Limit::Nodes`](crate::Limit); [`ErrorKind::Malformed`](crate::ErrorKind) with
 /// [`Format::Smime`] for a `application/pkcs7-mime` part with more than one `Content-Type` or
 /// `Content-Transfer-Encoding` field.
 ///
@@ -239,12 +239,12 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
         return Ok(None);
     }
     check_unambiguous(top, Format::Smime)?;
-    let Some(info) = content_info(top, limits) else {
+    let Some(info) = content_info(top, limits)? else {
         return Ok(None);
     };
     let infos = match info.content_type {
-        asn1::ENVELOPED_DATA => enveloped(&info, limits).map(|data| data.recip_infos),
-        asn1::AUTH_ENVELOPED_DATA => auth_enveloped(&info, limits).map(|data| data.recip_infos),
+        asn1::ENVELOPED_DATA => enveloped(&info, limits)?.map(|data| data.recip_infos),
+        asn1::AUTH_ENVELOPED_DATA => auth_enveloped(&info, limits)?.map(|data| data.recip_infos),
         _ => None,
     };
     Ok(infos.map(|infos| ids(&infos)))
@@ -277,7 +277,8 @@ pub(super) fn ids(infos: &RecipientInfos) -> Vec<RecipientId> {
 /// # Errors
 ///
 /// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit),
-/// [`Limit::Parts`](crate::Limit) or [`Limit::Output`](crate::Limit);
+/// [`Limit::Parts`](crate::Limit), [`Limit::Output`](crate::Limit) or, for a CMS structure of
+/// more than [`Limits::max_nodes`] elements, [`Limit::Nodes`](crate::Limit);
 /// [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::Smime`] for ambiguous structure
 /// (more than one `Content-Type` or `Content-Transfer-Encoding` field on a signed or enveloped
 /// part, or one of a `multipart/signed`'s two parts).
@@ -329,7 +330,7 @@ pub fn open(message: MessageRef<'_>, keys: &Keys<'_>, limits: &Limits) -> Result
     let from = sender(message);
     let from = from.as_deref();
     if is_signed(top) {
-        let Some(checked) = detached(top, keys, Coverage::Whole, from, limits) else {
+        let Some(checked) = detached(top, keys, Coverage::Whole, from, limits)? else {
             return Ok(None);
         };
         return Ok(Some(opened(
@@ -403,27 +404,43 @@ pub(super) struct Checked {
 
 /// The CMS object in an `application/pkcs7-mime` or `-signature` part, its transfer encoding
 /// removed.
-fn content_info(part: MessagePart<'_>, limits: &Limits) -> Option<ContentInfo> {
+///
+/// `Ok(None)` when it is not one; an error when it is more than [`Limits::max_nodes`] elements.
+fn content_info(part: MessagePart<'_>, limits: &Limits) -> Result<Option<ContentInfo>> {
     ber::decode::<ContentInfo>(&part.decoded(), Implicit::Keep, limits)
 }
 
+/// The `T` that `info`'s content holds, read as `implicit` says: `Ok(None)` when it holds none,
+/// an error when it is more than [`Limits::max_nodes`] elements.
 pub(super) fn inner<T: for<'a> Decode<'a>>(
     info: &ContentInfo,
     implicit: Implicit,
     limits: &Limits,
-) -> Option<T> {
-    ber::decode::<T>(&info.content.to_der().ok()?, implicit, limits)
+) -> Result<Option<T>> {
+    info.content
+        .to_der()
+        .ok()
+        .map_or(Ok(None), |der| ber::decode::<T>(&der, implicit, limits))
 }
 
-pub(super) fn enveloped(info: &ContentInfo, limits: &Limits) -> Option<EnvelopedData> {
-    inner(info, Implicit::Keep, limits).or_else(|| inner(info, Implicit::Join, limits))
+pub(super) fn enveloped(info: &ContentInfo, limits: &Limits) -> Result<Option<EnvelopedData>> {
+    either(info, limits)
 }
 
 pub(super) fn auth_enveloped(
     info: &ContentInfo,
     limits: &Limits,
-) -> Option<asn1::AuthEnvelopedData> {
-    inner(info, Implicit::Keep, limits).or_else(|| inner(info, Implicit::Join, limits))
+) -> Result<Option<asn1::AuthEnvelopedData>> {
+    either(info, limits)
+}
+
+/// The encrypted-content structure `T` of `info`, with its constructed OCTET STRING left as it
+/// is and, failing that, joined into one.
+fn either<T: for<'a> Decode<'a>>(info: &ContentInfo, limits: &Limits) -> Result<Option<T>> {
+    inner(info, Implicit::Keep, limits)?.map_or_else(
+        || inner(info, Implicit::Join, limits),
+        |found| Ok(Some(found)),
+    )
 }
 
 /// An `application/pkcs7-mime` part: signed-data opened and checked, or enveloped data
@@ -442,12 +459,12 @@ fn opaque(
         protected_headers: Vec::new(),
         signer: None,
     };
-    let Some(info) = content_info(top, limits) else {
+    let Some(info) = content_info(top, limits)? else {
         return Ok(unreadable(UnreadableReason::Part));
     };
     match info.content_type {
         asn1::SIGNED_DATA => {
-            let checked = signed_data(&info, None, keys, Coverage::Whole, from, limits);
+            let checked = signed_data(&info, None, keys, Coverage::Whole, from, limits)?;
             Ok(opened(message, checked, Encryption::NotEncrypted, limits))
         }
         asn1::ENVELOPED_DATA | asn1::AUTH_ENVELOPED_DATA => {
@@ -504,21 +521,14 @@ fn within(
         check_unambiguous(entity, Format::Smime)?;
     }
     if is_signed(entity) {
-        return Ok(detached(entity, keys, Coverage::Whole, from, limits).unwrap_or_else(unsigned));
+        return Ok(detached(entity, keys, Coverage::Whole, from, limits)?.unwrap_or_else(unsigned));
     }
     if is_pkcs7(entity) {
-        let Some(info) = content_info(entity, limits) else {
+        let Some(info) = content_info(entity, limits)? else {
             return Ok(unsigned());
         };
         if info.content_type == asn1::SIGNED_DATA {
-            return Ok(signed_data(
-                &info,
-                None,
-                keys,
-                Coverage::Whole,
-                from,
-                limits,
-            ));
+            return signed_data(&info, None, keys, Coverage::Whole, from, limits);
         }
         // Encrypted twice over: opened again, for the same recipient.
         if matches!(
@@ -542,15 +552,17 @@ fn detached(
     coverage: Coverage,
     from: Option<&str>,
     limits: &Limits,
-) -> Option<Checked> {
-    let (signed, signature) = signed_pair(entity)?;
+) -> Result<Option<Checked>> {
+    let Some((signed, signature)) = signed_pair(entity) else {
+        return Ok(None);
+    };
     // RFC 8551 §3.1.1: the signature is over the canonical form, CRLF line ends and nothing else
     // changed — trailing whitespace included.
     let data = crlf(signed.raw());
     let Some(info) =
-        content_info(signature, limits).filter(|i| i.content_type == asn1::SIGNED_DATA)
+        content_info(signature, limits)?.filter(|i| i.content_type == asn1::SIGNED_DATA)
     else {
-        return Some(Checked {
+        return Ok(Some(Checked {
             content: signed.raw().to_vec(),
             verification: Verification::Bad {
                 why: BadSignature::Malformed {
@@ -559,12 +571,12 @@ fn detached(
                 coverage,
             },
             signer: None,
-        });
+        }));
     };
-    Some(Checked {
+    Ok(Some(Checked {
         content: signed.raw().to_vec(),
-        ..signed_data(&info, Some(&data), keys, coverage, from, limits)
-    })
+        ..signed_data(&info, Some(&data), keys, coverage, from, limits)?
+    }))
 }
 
 /// The first S/MIME-signed part anywhere below `entity`, checked, as [`Coverage::Part`].
@@ -585,12 +597,13 @@ fn nested(
         .map(|child| -> Result<Option<Checked>> {
             Ok(if is_signed(child) {
                 check_unambiguous(child, Format::Smime)?;
-                detached(child, keys, Coverage::Part, from, limits)
+                detached(child, keys, Coverage::Part, from, limits)?
             } else if is_pkcs7(child) {
                 check_unambiguous(child, Format::Smime)?;
-                content_info(child, limits)
+                content_info(child, limits)?
                     .filter(|info| info.content_type == asn1::SIGNED_DATA)
                     .map(|info| signed_data(&info, None, keys, Coverage::Part, from, limits))
+                    .transpose()?
             } else {
                 nested(child, keys, from, depth + 1, limits)?
             })

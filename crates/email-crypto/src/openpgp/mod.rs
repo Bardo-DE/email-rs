@@ -25,6 +25,8 @@ mod rpgp;
 mod seal;
 #[cfg(feature = "openpgp")]
 mod standing;
+#[cfg(all(test, feature = "openpgp"))]
+mod tests;
 #[cfg(feature = "openpgp")]
 mod unlocking;
 #[cfg(feature = "openpgp")]

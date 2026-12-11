@@ -279,14 +279,43 @@ impl Certificate {
             }
     }
 
-    /// Whether, trusted as an anchor, it may vouch for others: unless it says it is not a CA.
-    /// Old root certificates carry no extensions at all, and the system trusts them to issue;
-    /// a correspondent's own certificate that the user trusts says `ca: false`, and vouches only
-    /// for itself.
+    /// Whether, trusted as an anchor, it may vouch for others: unless it says it is not a CA, or
+    /// states a key usage without `keyCertSign`. Old root certificates carry no extensions at
+    /// all, and the system trusts them to issue; a correspondent's own certificate that the user
+    /// trusts says `ca: false`, and vouches only for itself.
     pub(crate) fn may_issue_as_anchor(&self) -> bool {
-        match self.inner.tbs_certificate.get::<BasicConstraints>() {
+        let ca = match self.inner.tbs_certificate.get::<BasicConstraints>() {
             Ok(None) => true,
             Ok(Some((_, constraints))) => constraints.ca,
+            Err(_) => false,
+        };
+        ca && match self.inner.tbs_certificate.get::<KeyUsage>() {
+            Ok(Some((_, usage))) => usage.key_cert_sign(),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether its issuer and subject are the same name (RFC 5280 section 3.3): a certificate
+    /// that re-issues a key, which does not count toward a path length.
+    pub(crate) fn is_self_issued(&self) -> bool {
+        self.inner.tbs_certificate.issuer == self.inner.tbs_certificate.subject
+    }
+
+    /// Whether, as a CA with `below` certificates under it in a chain that do not count as
+    /// self-issued, its path length constraint (RFC 5280 section 4.2.1.9) allows them: it states
+    /// none, or at least `below`. `below` counts the CA certificates between it and the end
+    /// certificate, not the end certificate.
+    pub(crate) fn allows_path_below(&self, below: usize) -> bool {
+        match self.inner.tbs_certificate.get::<BasicConstraints>() {
+            Ok(Some((
+                _,
+                BasicConstraints {
+                    path_len_constraint: Some(limit),
+                    ..
+                },
+            ))) => below <= usize::from(limit),
+            Ok(_) => true,
             Err(_) => false,
         }
     }

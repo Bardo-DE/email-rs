@@ -4,19 +4,24 @@
 //! What a key says about itself is in its self-signatures, and the newest one wins. Every
 //! signature here was already checked when the key was read, so this only decides what they
 //! mean. Instants are whole seconds since the epoch, as OpenPGP counts them.
+//!
+//! A signing key is judged at the time its signature says it was made, and a key to encrypt to
+//! at the reader's clock: see [`Standing::problem_when_signed`] and
+//! [`Standing::problem_when_encrypting`].
 
 use pgp::composed::{SignedKeyDetails, SignedPublicKey, SignedPublicSubKey};
 use pgp::packet::{KeyFlags, RevocationCode, Signature, SignatureType};
 use pgp::types::KeyDetails as _;
 
-/// What is wrong with a key at an instant.
+/// What is wrong with a key for a use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Problem {
     /// The key did not exist yet.
     NotYetValid,
     /// Its expiration time had passed.
     Expired,
-    /// A revocation signature on it holds.
+    /// A revocation signature on it holds: for a signature, a hard one, or a soft one made at or
+    /// before the signature's time.
     Revoked,
 }
 
@@ -32,9 +37,14 @@ pub(super) struct Standing {
 }
 
 impl Standing {
-    /// What is wrong with the key at `at`, whole seconds since the epoch: `None` when it may be
-    /// used.
-    pub fn problem(&self, at: u64) -> Option<Problem> {
+    /// What is wrong with the key as the maker of a signature created at `at`, whole seconds
+    /// since the epoch: `None` when the signature stands.
+    ///
+    /// The key is judged at the signature's own time, not at the reader's: a key that has since
+    /// expired, or was since retired or superseded, still made a good signature while it was
+    /// valid. A hard revocation holds at every time, since it says the key was never to be
+    /// trusted (RFC 9580 section 5.2.3.31).
+    pub fn problem_when_signed(&self, at: u64) -> Option<Problem> {
         if self
             .revocations
             .iter()
@@ -46,6 +56,24 @@ impl Standing {
             return Some(Problem::NotYetValid);
         }
         if self.expires.is_some_and(|end| at >= end) {
+            return Some(Problem::Expired);
+        }
+        None
+    }
+
+    /// What is wrong with the key as one to encrypt to at `now`, whole seconds since the epoch:
+    /// `None` when it may be encrypted to.
+    ///
+    /// Any revocation refuses, soft or hard, made at any time: a key that was superseded or
+    /// retired is one its owner no longer reads mail with.
+    pub fn problem_when_encrypting(&self, now: u64) -> Option<Problem> {
+        if !self.revocations.is_empty() {
+            return Some(Problem::Revoked);
+        }
+        if now < self.created {
+            return Some(Problem::NotYetValid);
+        }
+        if self.expires.is_some_and(|end| now >= end) {
             return Some(Problem::Expired);
         }
         None
@@ -163,5 +191,56 @@ pub(super) fn subkey_signs(sub: &SignedPublicSubKey) -> bool {
         sub.key.algorithm().can_sign()
     } else {
         flags.sign()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn standing(expires: Option<u64>, revocations: &[(u64, bool)]) -> Standing {
+        Standing {
+            created: 100,
+            expires,
+            revocations: revocations.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_key_is_judged_for_a_signature_at_the_signatures_time() {
+        // Made at 100, expires at 200.
+        let expiring = standing(Some(200), &[]);
+        assert_eq!(expiring.problem_when_signed(99), Some(Problem::NotYetValid));
+        assert_eq!(expiring.problem_when_signed(150), None);
+        assert_eq!(expiring.problem_when_signed(200), Some(Problem::Expired));
+        // Soft revocation at 300: signatures before it stand, from it on they do not.
+        let soft = standing(None, &[(300, false)]);
+        assert_eq!(soft.problem_when_signed(299), None);
+        assert_eq!(soft.problem_when_signed(300), Some(Problem::Revoked));
+        // Hard revocation at 300: nothing it signed stands, before or after.
+        let hard = standing(None, &[(300, true)]);
+        assert_eq!(hard.problem_when_signed(150), Some(Problem::Revoked));
+        assert_eq!(hard.problem_when_signed(400), Some(Problem::Revoked));
+    }
+
+    #[test]
+    fn a_key_to_encrypt_to_is_judged_at_the_readers_clock_and_any_revocation_refuses() {
+        assert_eq!(standing(None, &[]).problem_when_encrypting(150), None);
+        assert_eq!(
+            standing(None, &[]).problem_when_encrypting(99),
+            Some(Problem::NotYetValid)
+        );
+        assert_eq!(
+            standing(Some(200), &[]).problem_when_encrypting(200),
+            Some(Problem::Expired)
+        );
+        for hard in [false, true] {
+            // Even a revocation dated after `now` refuses.
+            assert_eq!(
+                standing(None, &[(300, hard)]).problem_when_encrypting(150),
+                Some(Problem::Revoked),
+                "hard: {hard}"
+            );
+        }
     }
 }

@@ -1,9 +1,11 @@
 //! Whether a signer's certificate is believed: a chain to a trust anchor, dates, purpose, name.
 //!
 //! RFC 5280 §6's path validation, cut to what mail needs and what can be known offline: each
-//! link's signature and dates, each issuer a CA allowed to issue, the end a trust anchor. No
-//! revocation — nothing here fetches a CRL or asks an OCSP responder, so a revoked certificate
-//! whose chain is otherwise sound is believed. No name or policy constraints.
+//! link's signature and dates, each issuer a CA allowed to issue (`cA` set, and `keyCertSign` when
+//! it states a key usage) within the `pathLenConstraint` of every CA above it (§4.2.1.9), the end
+//! a trust anchor. No revocation — nothing here fetches a CRL or asks an OCSP responder, so a
+//! revoked certificate whose chain is otherwise sound is believed. No name or policy
+//! constraints.
 
 use super::CertificateProblem;
 use super::cert::Certificate;
@@ -119,6 +121,10 @@ enum Link<'a> {
 }
 
 /// What issued `current`, the certificates of `path` below it not to be used again.
+///
+/// An issuer is a CA that may sign certificates, and whose path length constraint allows the
+/// intermediate certificates already in `path` beneath it (RFC 5280 section 4.2.1.9): at most
+/// that many, the self-issued ones not counted.
 fn link<'a>(
     current: &Certificate,
     path: &[&Certificate],
@@ -127,11 +133,10 @@ fn link<'a>(
 ) -> Link<'a> {
     let issuer_name = &current.inner.tbs_certificate.issuer;
     let named = |candidate: &&Certificate| candidate.inner.tbs_certificate.subject == *issuer_name;
-    if anchors
-        .iter()
-        .filter(named)
-        .any(|anchor| anchor.may_issue_as_anchor() && issued(current, anchor))
-    {
+    let below = path.iter().filter(|cert| !cert.is_self_issued()).count();
+    if anchors.iter().filter(named).any(|anchor| {
+        anchor.may_issue_as_anchor() && anchor.allows_path_below(below) && issued(current, anchor)
+    }) {
         return Link::Anchored;
     }
     pool.iter()
@@ -140,6 +145,7 @@ fn link<'a>(
             candidate.as_der() != current.as_der()
                 && !path.iter().any(|p| p.as_der() == candidate.as_der())
                 && candidate.may_issue()
+                && candidate.allows_path_below(below)
                 && issued(current, candidate)
         })
         .map_or(Link::Broken, Link::Issuer)

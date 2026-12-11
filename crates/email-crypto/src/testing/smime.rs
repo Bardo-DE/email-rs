@@ -136,6 +136,68 @@ fn authorities(label: &str, seed: u64) -> Pki {
     }
 }
 
+/// A certification authority issued by `parent`, valid 2020–2040, named `label`, with `path_len`
+/// as the path length constraint of its basic constraints (`None` states none): how many
+/// certification authorities may follow it below.
+pub fn sub_authority(
+    parent: &Authority,
+    label: &str,
+    serial: u32,
+    seed: u64,
+    path_len: Option<u8>,
+) -> Authority {
+    let key = ec_key(seed);
+    let name = Name::from_str(&format!("CN={label},O=Example")).unwrap();
+    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+    let built = CertificateBuilder::new(
+        Profile::SubCA {
+            issuer: parent.name.clone(),
+            path_len_constraint: path_len,
+        },
+        SerialNumber::from(serial),
+        validity(at(2020, 1, 1), at(2040, 1, 1)),
+        name.clone(),
+        spki,
+        &parent.key,
+    )
+    .unwrap()
+    .build::<p256::ecdsa::DerSignature>()
+    .unwrap();
+    Authority {
+        cert: cert_of(&built),
+        key,
+        name,
+    }
+}
+
+/// An "authority" that is no certification authority: an end-entity certificate (basic
+/// constraints `cA` false) issued by `parent`, whose key is nevertheless there to sign with.
+pub fn end_entity_authority(parent: &Authority, label: &str, serial: u32, seed: u64) -> Authority {
+    let key = ec_key(seed);
+    let name = Name::from_str(&format!("CN={label},O=Example")).unwrap();
+    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+    let built = CertificateBuilder::new(
+        Profile::Leaf {
+            issuer: parent.name.clone(),
+            enable_key_agreement: false,
+            enable_key_encipherment: false,
+        },
+        SerialNumber::from(serial),
+        validity(at(2020, 1, 1), at(2040, 1, 1)),
+        name.clone(),
+        spki,
+        &parent.key,
+    )
+    .unwrap()
+    .build::<p256::ecdsa::DerSignature>()
+    .unwrap();
+    Authority {
+        cert: cert_of(&built),
+        key,
+        name,
+    }
+}
+
 /// An RSA key, made once per `seed` per test binary.
 pub fn rsa_key(seed: u64) -> rsa::RsaPrivateKey {
     static KEYS: OnceLock<std::sync::Mutex<Vec<(u64, rsa::RsaPrivateKey)>>> = OnceLock::new();
@@ -177,12 +239,25 @@ impl<'a> Person<'a> {
     }
 }
 
-/// `person`'s identity: an RSA key and a certificate issued by `by`, with the intermediate and
-/// root as its chain.
+/// `person`'s identity: an RSA key and a certificate issued by `pki`'s intermediate, with the
+/// intermediate and root as its chain.
 pub fn identity(pki: &Pki, person: &Person<'_>) -> Identity {
+    identity_under(
+        &pki.intermediate,
+        vec![pki.intermediate.cert.clone(), pki.root.cert.clone()],
+        person,
+    )
+}
+
+/// `person`'s identity: an RSA key and a certificate issued by `issuer`, with `chain` as the
+/// certificates that come with it, from the issuer up.
+pub fn identity_under(
+    issuer: &Authority,
+    chain: Vec<Certificate>,
+    person: &Person<'_>,
+) -> Identity {
     let key = rsa_key(person.key_seed);
     let spki = SubjectPublicKeyInfoOwned::from_key(key.to_public_key()).unwrap();
-    let issuer = &pki.intermediate;
     let mut builder = CertificateBuilder::new(
         Profile::Leaf {
             issuer: issuer.name.clone(),
@@ -210,12 +285,7 @@ pub fn identity(pki: &Pki, person: &Person<'_>) -> Identity {
             .unwrap();
     }
     let cert = cert_of(&builder.build::<p256::ecdsa::DerSignature>().unwrap());
-    Identity::new(
-        PrivateKey::from_rsa(key).unwrap(),
-        cert,
-        vec![pki.intermediate.cert.clone(), pki.root.cert.clone()],
-    )
-    .unwrap()
+    Identity::new(PrivateKey::from_rsa(key).unwrap(), cert, chain).unwrap()
 }
 
 /// A plain message from `from` to `to`, dated `date`, whose body ends its lines with trailing

@@ -23,7 +23,7 @@ use crate::wire;
 use crate::{Coverage, Error, Format, Limit, Limits, Result};
 use mail_parser::{MessagePart, MessageRef};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message, TheRing};
-use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
+use pgp::composed::{Edata, SignedPublicKey, SignedPublicSubKey};
 use pgp::packet::{Signature, SignatureType};
 use pgp::types::{Password, VerifyingKey};
 use std::fmt;
@@ -78,8 +78,8 @@ impl Candidate<'_> {
 }
 
 /// Why a signature that matches its bytes is still not accepted: something about the signature
-/// itself, or about the key that made it, checked at the reader's clock and at the moment the
-/// signature says it was made.
+/// itself, checked at the reader's clock, or about the key that made it, checked at the moment
+/// the signature says it was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SignatureProblem {
@@ -94,12 +94,16 @@ pub enum SignatureProblem {
     Expired,
     /// The key that made it is not flagged for signing (RFC 9580 section 5.2.3.29).
     KeyCannotSign,
-    /// The key that made it did not exist yet, at the signature's time or now.
+    /// The key that made it did not exist yet at the signature's time.
     KeyNotYetValid,
-    /// The key that made it, or the key it belongs to, has expired, as of the signature's time
-    /// or now (RFC 9580 section 5.2.3.13).
+    /// The key that made it, or the key it belongs to, had expired by the signature's time
+    /// (RFC 9580 section 5.2.3.13). A key that expired after the signature was made still made a
+    /// good signature.
     KeyExpired,
-    /// The key that made it, or the key it belongs to, is revoked (RFC 9580 section 5.2.3.31).
+    /// The key that made it, or the key it belongs to, is revoked (RFC 9580 section 5.2.3.31):
+    /// by a hard revocation (compromised, no reason, or any other reason than the two below),
+    /// whenever the signature was made, or by a soft one (superseded, retired) made at or before
+    /// the signature's time. A signature made before a soft revocation stands.
     KeyRevoked,
 }
 
@@ -128,8 +132,9 @@ impl From<Problem> for SignatureProblem {
     }
 }
 
-/// What is wrong with `signature` as made by `candidate`, as of `now` (seconds since the epoch),
-/// besides its bytes not matching: `None` when nothing is.
+/// What is wrong with `signature` as made by `candidate`, `now` being the reader's clock (seconds
+/// since the epoch), besides its bytes not matching: `None` when nothing is. The signature is
+/// judged by the clock, and the key at the signature's own creation time.
 fn problem_with(
     signature: &Signature,
     candidate: Candidate<'_>,
@@ -157,15 +162,13 @@ fn problem_with(
     if !candidate.signs() {
         return Some(SignatureProblem::KeyCannotSign);
     }
-    // Each key's standing, at the signature's time and then now, the first problem found.
+    // Each key's standing at the signature's time, the first problem found: a key that expired
+    // or was retired afterwards still made this signature while it was valid, and a hard
+    // revocation fails it at any time (RFC 9580 section 5.2.3.31).
     candidate
         .standings()
         .into_iter()
-        .find_map(|standing| {
-            [created, now]
-                .into_iter()
-                .find_map(|at| standing.problem(at))
-        })
+        .find_map(|standing| standing.problem_when_signed(created))
         .map(SignatureProblem::from)
 }
 
@@ -283,8 +286,10 @@ impl fmt::Display for Encryption {
 pub enum UnreadableReason {
     /// The packets, or their ASCII armor, do not parse as an OpenPGP message.
     Message,
-    /// The session key or the encrypted data could not be decrypted: damaged, or an algorithm
-    /// this library does not read.
+    /// The session key or the encrypted data could not be decrypted: damaged, an algorithm
+    /// this library does not read, or encrypted data with no integrity protection (the
+    /// symmetrically encrypted data packet of RFC 4880, which RFC 9580 section 5.7 forbids
+    /// decrypting without the user's opt-in, and which this library never decrypts).
     Decryption,
     /// The compressed data could not be unpacked: damaged, or compressed with BZip2, which this
     /// library does not read.
@@ -398,11 +403,13 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 /// [`Limits::max_output`] bytes is an [`ErrorKind::LimitExceeded`](crate::ErrorKind) error
 /// rather than a message with nothing in it.
 ///
-/// A signature is `Good` only when its bytes match, it is of a signing type, it has not expired,
-/// and the key that made it is flagged for signing and was neither expired nor revoked at the
-/// moment the signature says it was made nor at `keys.now` (RFC 9580 sections 5.2.3.13, 5.2.3.29
-/// and 5.2.3.31). Whether the key is the sender's is the caller's to decide from the signer's
-/// fingerprint.
+/// A signature is `Good` only when its bytes match, it is of a signing type, it has not expired
+/// at `keys.now`, and the key that made it is flagged for signing and, at the moment the
+/// signature says it was made, was neither expired nor revoked (RFC 9580 sections 5.2.3.13,
+/// 5.2.3.29 and 5.2.3.31). A key that has expired since, or been revoked as superseded or
+/// retired since, still made a good signature before; a key revoked as compromised, or for no
+/// reason, made none. Whether the key is the sender's is the caller's to decide from the
+/// signer's fingerprint.
 ///
 /// A message that is encrypted and that no key given opens, or that cannot be read, is still
 /// `Ok(Some(..))` with the reason in [`Opened::encryption`]: a verdict, not an error. The
@@ -410,8 +417,9 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 ///
 /// # Errors
 ///
-/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`], [`Limit::Parts`] or
-/// [`Limit::Output`]; [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::OpenPgp`] for
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`], [`Limit::Parts`],
+/// [`Limit::Output`] or, for an RSA key in `keys` outside [`Limits::rsa_bits`],
+/// [`Limit::RsaBits`]; [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::OpenPgp`] for
 /// ambiguous structure (more than one `Content-Type` or `Content-Transfer-Encoding` field on a
 /// signed or encrypted part, or one of its first two children).
 ///
@@ -453,6 +461,13 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 pub fn open(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Option<Opened>> {
     limits.check_input(message.raw().len())?;
     check_parts(message, limits)?;
+    // A key handed in to verify or decrypt with is held to the same RSA bounds as one read.
+    keys.public
+        .iter()
+        .try_for_each(|key| key.check_rsa_bits(limits))?;
+    keys.secret
+        .iter()
+        .try_for_each(|unlocking| unlocking.key().check_rsa_bits(limits))?;
     open_checked(message, keys, limits)
 }
 
@@ -639,7 +654,16 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
     let unreadable = |why: UnreadableReason| Stop::Unreadable(Encryption::Unreadable { why });
     let message = message_from(payload).map_err(|_| unreadable(UnreadableReason::Message))?;
     let (message, encryption) = match message {
-        Message::Encrypted { ref esk, .. } => {
+        Message::Encrypted {
+            ref esk, ref edata, ..
+        } => {
+            // Only the integrity-protected packet is decrypted. The symmetrically encrypted data
+            // packet of RFC 4880 (tag 9) has no modification detection code: RFC 9580 section
+            // 5.7 forbids reading it without the user's opt-in, and the EFAIL attacks rely on a
+            // reader that does. Refused before any key is tried, so nothing of it is decrypted.
+            if !matches!(edata, Edata::SymEncryptedProtectedData { .. }) {
+                return Err(unreadable(UnreadableReason::Decryption));
+            }
             let to = key_ids_of(esk);
             let anonymous = to.iter().any(KeyId::is_wildcard);
             let candidates: Vec<&Unlocking> = keys

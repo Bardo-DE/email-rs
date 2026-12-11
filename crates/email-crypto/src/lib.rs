@@ -121,7 +121,7 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! | --- | --- | --- |
-//! | [RFC 9580] OpenPGP | Reads version 4 and version 6 keys, checking every self-signature that binds a user id or a subkey; key expiry, revocation and flags (sections 5.2.3.13, 5.2.3.29, 5.2.3.31); document signatures of type 0x00 and 0x01 (5.2.1); fingerprints and key ids (5.5.4); armor (6). Makes version 4 keys and SEIPD version 1 messages. Reads what rPGP 0.22 reads. | partial |
+//! | [RFC 9580] OpenPGP | Reads version 4 and version 6 keys, checking every self-signature that binds a user id or a subkey; key expiry, revocation (a hard one voids a key's signatures at any time, a soft one only those made after it) and flags (sections 5.2.3.13, 5.2.3.29, 5.2.3.31); document signatures of type 0x00 and 0x01 (5.2.1); fingerprints and key ids (5.5.4); armor (6). Makes version 4 keys and SEIPD version 1 messages. Reads what rPGP 0.22 reads, except the symmetrically encrypted data packet without integrity protection (5.7), which is never decrypted. | partial |
 //! | [RFC 4880] OpenPGP (obsolete) | Messages and keys of the older format are read through rPGP; a version 3 key is refused. | partial |
 //! | [RFC 3156] PGP/MIME | `multipart/encrypted` (4), `multipart/signed` (5), and sign-and-encrypt as one OpenPGP message (6.2), written and read; signed then encrypted as two MIME layers (6.1) read. | implemented |
 //! | RFC 4880 section 7 cleartext signatures and inline PGP | Read from a plain-text body, with partial coverage when text lies outside the block. Never written. | partial |
@@ -134,9 +134,9 @@
 //! | [RFC 8017], [RFC 4055] | RSA PKCS#1 v1.5 signatures and key transport, RSAES-OAEP key transport (read), with SHA-1, SHA-256, SHA-384 or SHA-512. | partial |
 //! | ECDSA in CMS ([RFC 5753] and [RFC 5758] OIDs) | ECDSA on P-256 and P-384 signs and verifies. | partial |
 //! | [RFC 1847] | `multipart/signed` and `multipart/encrypted` structure. | implemented |
-//! | [RFC 5280] X.509 | Certificate parsing, dates, basic constraints and key usage of issuers, signature of each link, a chain of at most 8, extended key usage. No revocation, no name or policy constraints, no path length constraint. | partial |
+//! | [RFC 5280] X.509 | Certificate parsing, dates, basic constraints (`cA` and `pathLenConstraint`, 4.2.1.9) and key usage (`keyCertSign`) of issuers, signature of each link, a chain of at most 8, extended key usage. No revocation, no name or policy constraints. | partial |
 //! | [RFC 8550] certificate handling | Addresses from the subject alternative name (then `emailAddress`), key usage and `emailProtection` for signing and for encrypting. | partial |
-//! | [RFC 7292] PKCS#12 | Read: PBES2 or triple-DES key encryption, HMAC-SHA-256 or HMAC-SHA-1 integrity check. Written: PBES2 with PBKDF2-HMAC-SHA-256 and AES-256-CBC, HMAC-SHA-256. RC2 and PBMAC1 ([RFC 9579]) refused. | partial |
+//! | [RFC 7292] PKCS#12 | Read: PBES2 or triple-DES key encryption, HMAC-SHA-256 or HMAC-SHA-1 integrity check, which the file must have. Written: PBES2 with PBKDF2-HMAC-SHA-256 and AES-256-CBC, HMAC-SHA-256. RC2, PBMAC1 ([RFC 9579]) and a file with no integrity check refused. | partial |
 //! | BIMI Verified Mark Certificates, [RFC 3709] logotype | [`vmc::verify`]: chain, dates, the BIMI extended key usage, the domain, the embedded SVG and its hash. | partial |
 //!
 //! [RFC 9580]: https://www.rfc-editor.org/rfc/rfc9580
@@ -188,8 +188,8 @@
 //! | [`max_output`](Limits::max_output) | Bytes a message decrypts or decompresses to. | 64 MiB | [`Limit::Output`]. OpenPGP stops reading one byte past the limit, so a compression bomb costs about the limit, not its inflated size. S/MIME has no compression: its plaintext is no longer than its ciphertext, which `max_input` already bounds. |
 //! | [`max_parts`](Limits::max_parts) | MIME parts in one message, counted through every multipart down to 16 levels; also the decrypted content, parsed with the same limit. | 1000 | [`Limit::Parts`], also when the caller's own parser stopped at its limit: what was not parsed cannot be said not to hold a signature. |
 //! | [`max_items`](Limits::max_items) | Keys in one OpenPGP key file or Autocrypt header, certificates in one PEM bundle, bags in one PKCS#12 file. | 100 | [`Limit::Items`]. |
-//! | [`rsa_bits`](Limits::rsa_bits) | Smallest and largest RSA modulus of an S/MIME certificate or private key. It does not apply to OpenPGP keys. | 1024 to 8192 | [`Limit::RsaBits`]. |
-//! | [`max_nodes`](Limits::max_nodes) | ASN.1 elements read when a BER structure is rewritten as DER. | 100,000 | Not an error: the structure is read as unreadable. [`smime::recipients`] gives `None`, [`smime::open`] reports [`smime::UnreadableReason::Part`] for encrypted content or a bad signature with [`smime::MalformedSignature::NoSignature`] for a signature part. |
+//! | [`rsa_bits`](Limits::rsa_bits) | Smallest and largest RSA modulus of an S/MIME certificate or private key, and of an OpenPGP key's primary key and subkeys, whether read or handed to [`openpgp::open`] to verify or decrypt with. | 1024 to 8192 | [`Limit::RsaBits`]. |
+//! | [`max_nodes`](Limits::max_nodes) | ASN.1 elements read when a BER structure is rewritten as DER. | 100,000 | [`Limit::Nodes`], from [`smime::recipients`], [`smime::open`] and the PKCS#12 reader: a structure that large is refused, not read as no S/MIME. |
 //! | [`max_kdf_iterations`](Limits::max_kdf_iterations) | Key-derivation iterations summed over everything in one PKCS#12 file. | 10,000,000 | [`Limit::KdfIterations`], before the work is done. |
 //!
 //! Nesting depth is not a field: MIME 16 levels (parts below it are not looked into), BER 48,

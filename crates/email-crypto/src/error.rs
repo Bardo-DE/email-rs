@@ -104,8 +104,9 @@ pub enum ErrorKind {
     /// Data that is not a well-formed key, certificate, message or file of this format.
     #[error("malformed {0} data")]
     Malformed(Format),
-    /// Well-formed data using something this crate does not handle: an algorithm, a recipient
-    /// kind or a file feature.
+    /// Well-formed data using something this crate does not handle or will not accept: an
+    /// algorithm, a recipient kind or a file feature (a PKCS#12 file with no integrity check is
+    /// refused as one).
     #[error("unsupported {0} feature")]
     Unsupported(Format),
     /// An OpenPGP secret key needs its passphrase, and none was given or the one given is wrong.
@@ -123,8 +124,9 @@ pub enum ErrorKind {
     /// Encryption was asked for with no key or certificate to encrypt to.
     #[error("there is nobody to encrypt to")]
     NoRecipients,
-    /// A recipient's key or certificate cannot be encrypted to: revoked, expired, sign-only, or
-    /// of a kind this crate does not encrypt with.
+    /// A recipient's key or certificate cannot be encrypted to: revoked (an OpenPGP key by
+    /// any revocation, soft or hard), expired, sign-only, or of a kind this crate does not
+    /// encrypt with.
     #[error("{recipient} cannot be encrypted to")]
     CannotEncryptTo {
         /// The key or certificate, by its fingerprint.
@@ -199,9 +201,11 @@ pub enum Limit {
     Parts,
     /// [`Limits::max_items`](crate::Limits::max_items).
     Items,
-    /// [`Limits::max_nodes`](crate::Limits::max_nodes).
+    /// [`Limits::max_nodes`](crate::Limits::max_nodes): a BER structure of more elements than
+    /// that, in a CMS message or a PKCS#12 file.
     Nodes,
-    /// [`Limits::rsa_bits`](crate::Limits::rsa_bits).
+    /// [`Limits::rsa_bits`](crate::Limits::rsa_bits): an RSA key of an S/MIME certificate or
+    /// private key, or of an OpenPGP key or subkey, outside the allowed sizes.
     RsaBits,
     /// [`Limits::max_kdf_iterations`](crate::Limits::max_kdf_iterations).
     KdfIterations,

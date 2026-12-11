@@ -4,7 +4,8 @@
 //! Reading takes what current exporters write — PBES2 with PBKDF2 and AES (RFC 8018), an
 //! HMAC-SHA-256 or HMAC-SHA-1 integrity check — and the triple-DES key encryption older ones
 //! still use. RC2, which some exporters still use for the certificates, is refused with a word on
-//! how to export again; so is PBMAC1 (RFC 9579), not yet read here. Writing produces PBES2 with
+//! how to export again; so is PBMAC1 (RFC 9579), not yet read here, and a file with no integrity
+//! check at all, which nothing vouches for. Writing produces PBES2 with
 //! PBKDF2-HMAC-SHA-256 and AES-256-CBC, and an HMAC-SHA-256 check: what OpenSSL 3 writes and
 //! every current reader opens.
 
@@ -67,7 +68,8 @@ impl Identity {
     /// belongs to, and every other certificate in the file as the chain.
     ///
     /// [`ErrorKind::WrongPassword`] when the password does not open it;
-    /// [`ErrorKind::Unsupported`] naming the algorithm when it is one this crate does not read;
+    /// [`ErrorKind::Unsupported`] naming the algorithm when it is one this crate does not read, or
+    /// when the file has no integrity check (MAC), which is refused whatever its password;
     /// [`ErrorKind::LimitExceeded`] when the file asks for more key-derivation work, all of it
     /// together, than `limits` allows ([`Limits::max_kdf_iterations`]); the file may hold at most
     /// [`Limits::max_input`] bytes and [`Limits::max_items`] bags and certificates.
@@ -77,7 +79,8 @@ impl Identity {
     /// Those named above, and [`ErrorKind::Malformed`] with [`Format::Pkcs12`] for a file that is
     /// not PKCS#12 or has no key or certificate, and [`ErrorKind::KeyCertMismatch`] when the key
     /// is not the certificate's. The password is checked through the file's integrity code before
-    /// anything is decrypted when the file has one.
+    /// anything is decrypted. A structure of more than [`Limits::max_nodes`] elements is
+    /// [`ErrorKind::LimitExceeded`] with [`Limit::Nodes`].
     ///
     /// # Examples
     ///
@@ -129,7 +132,7 @@ impl Identity {
 fn read(bytes: &[u8], password: &str, limits: &Limits) -> Result<Identity> {
     limits.check_input(bytes.len())?;
     let mut work = Work::new(limits);
-    let pfx = ber::decode::<Pfx>(bytes, Implicit::Keep, limits)
+    let pfx = ber::decode::<Pfx>(bytes, Implicit::Keep, limits)?
         .ok_or_else(|| Error::malformed(Format::Pkcs12, "that is not a PKCS#12 file"))?;
     if pfx.auth_safe.content_type != asn1::DATA {
         return Err(Error::unsupported(
@@ -138,11 +141,17 @@ fn read(bytes: &[u8], password: &str, limits: &Limits) -> Result<Identity> {
         ));
     }
     let safe = octets(&pfx.auth_safe.content, limits)?;
-    if let Some(mac) = &pfx.mac_data {
-        check_mac(mac, &safe, password, &mut work)?;
-    }
+    // A file with no integrity check is one nothing vouches for, from its password to its
+    // contents, and a password-based file without a MAC is not something to guess about.
+    let mac = pfx.mac_data.as_ref().ok_or_else(|| {
+        Error::unsupported(
+            Format::Pkcs12,
+            "the PKCS#12 file has no integrity check (MAC); export it again with one",
+        )
+    })?;
+    check_mac(mac, &safe, password, &mut work)?;
     let contents =
-        ber::decode::<Vec<ContentInfo>>(&safe, Implicit::Keep, limits).ok_or_else(|| {
+        ber::decode::<Vec<ContentInfo>>(&safe, Implicit::Keep, limits)?.ok_or_else(|| {
             Error::malformed(Format::Pkcs12, "the PKCS#12 contents could not be read")
         })?;
     let kept = contents.iter().try_fold(Vec::new(), |kept, info| {
@@ -189,8 +198,11 @@ fn read_contents(
                 .content
                 .to_der()
                 .map_err(|e| pkcs12_error("PKCS#12", e))?;
-            let data = ber::decode::<EncryptedData>(&der, Implicit::Keep, limits)
-                .or_else(|| ber::decode::<EncryptedData>(&der, Implicit::Join, limits))
+            let data = ber::decode::<EncryptedData>(&der, Implicit::Keep, limits)?
+                .map_or_else(
+                    || ber::decode::<EncryptedData>(&der, Implicit::Join, limits),
+                    |data| Ok(Some(data)),
+                )?
                 .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents"))?;
             let content = &data.enc_content_info;
             let ciphertext = content
@@ -211,7 +223,7 @@ fn read_contents(
             ));
         }
     };
-    ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep, limits)
+    ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep, limits)?
         .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 bags"))?
         .iter()
         .try_fold(kept, |mut kept, bag| {
@@ -224,7 +236,7 @@ fn read_contents(
 /// An OCTET STRING's contents, from the ANY it is carried as.
 fn octets(any: &Any, limits: &Limits) -> Result<Zeroizing<Vec<u8>>> {
     let der = any.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
-    ber::decode::<OctetString>(&der, Implicit::Keep, limits)
+    ber::decode::<OctetString>(&der, Implicit::Keep, limits)?
         .map(|o| Zeroizing::new(o.as_bytes().to_vec()))
         .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents"))
 }
@@ -552,4 +564,36 @@ fn attribute_set(id: Vec<u8>) -> Result<SetOfVec<Attribute>> {
         values,
     }])
     .map_err(|e| pkcs12_error("PKCS#12", e))
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use super::*;
+    use crate::testing::smime::{Person, identity, pki, rng};
+
+    /// A file with no integrity check vouches for nothing, so it is refused whatever password it
+    /// is opened with, and the same file with its check reads.
+    #[test]
+    fn a_file_with_no_integrity_check_is_refused() {
+        let alice = identity(
+            pki(),
+            &Person::new("Alice", &["alice@example.test"], 10, 1001),
+        );
+        let file = alice.to_pkcs12("pw", &mut rng(4)).unwrap();
+        let mut pfx = Pfx::from_der(&file).unwrap();
+        assert!(pfx.mac_data.is_some());
+        assert!(Identity::from_pkcs12(&file, "pw", &Limits::default()).is_ok());
+
+        pfx.mac_data = None;
+        let bare = pfx.to_der().unwrap();
+        for password in ["pw", "wrong"] {
+            let refused = Identity::from_pkcs12(&bare, password, &Limits::default()).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Unsupported(Format::Pkcs12));
+            assert!(
+                std::error::Error::source(&refused)
+                    .is_some_and(|why| why.to_string().contains("no integrity check")),
+                "{refused:?}"
+            );
+        }
+    }
 }

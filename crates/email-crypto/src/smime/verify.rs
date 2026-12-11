@@ -9,7 +9,7 @@ use super::open::{Checked, Keys, Signer, inner};
 use super::sign::{DigestAlg, signature_digest, verifies};
 use super::{BadSignature, MalformedSignature, ObjectIdentifier, Verification};
 use crate::time::unix_secs;
-use crate::{Coverage, Limits};
+use crate::{Coverage, Limits, Result};
 use cms::cert::CertificateChoices;
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
@@ -26,16 +26,16 @@ pub(super) fn signed_data(
     coverage: Coverage,
     from: Option<&str>,
     limits: &Limits,
-) -> Checked {
+) -> Result<Checked> {
     let bad = |why: BadSignature| Checked {
         content: detached.map(<[u8]>::to_vec).unwrap_or_default(),
         verification: Verification::Bad { why, coverage },
         signer: None,
     };
-    let Some(data) = inner::<SignedData>(info, Implicit::Keep, limits) else {
-        return bad(BadSignature::Malformed {
+    let Some(data) = inner::<SignedData>(info, Implicit::Keep, limits)? else {
+        return Ok(bad(BadSignature::Malformed {
             why: MalformedSignature::Unreadable,
-        });
+        }));
     };
     let encapsulated = data
         .encap_content_info
@@ -46,9 +46,9 @@ pub(super) fn signed_data(
         (Some(bytes), _) => bytes.to_vec(),
         (None, Some(bytes)) => bytes.clone(),
         (None, None) => {
-            return bad(BadSignature::Malformed {
+            return Ok(bad(BadSignature::Malformed {
                 why: MalformedSignature::NoContent,
-            });
+            }));
         }
     };
     let carried: Vec<Certificate> = data
@@ -89,11 +89,11 @@ pub(super) fn signed_data(
         .into_iter()
         .min_by_key(|(v, _)| rank(v))
         .unwrap_or((Verification::NoSignature, None));
-    Checked {
+    Ok(Checked {
         content,
         verification,
         signer,
-    }
+    })
 }
 
 /// When a SHA-1 signature stops being believed, as seconds after the epoch: 2021-01-01T00:00:00Z

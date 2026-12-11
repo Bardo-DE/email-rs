@@ -42,11 +42,12 @@ fn decrypt_content(
     info: &ContentInfo,
     keys: &Keys<'_>,
     limits: &Limits,
-) -> Result<Zeroizing<Vec<u8>>, Encryption> {
-    let unreadable = |why: UnreadableReason| Encryption::Unreadable { why };
+) -> Result<Zeroizing<Vec<u8>>, Stop> {
+    let unreadable = |why: UnreadableReason| Stop::Unreadable(Encryption::Unreadable { why });
     let (infos, content, auth) = if info.content_type == asn1::AUTH_ENVELOPED_DATA {
-        let data =
-            auth_enveloped(info, limits).ok_or_else(|| unreadable(UnreadableReason::Envelope))?;
+        let data = auth_enveloped(info, limits)
+            .map_err(Stop::Limit)?
+            .ok_or_else(|| unreadable(UnreadableReason::Envelope))?;
         let aad = match &data.auth_attrs {
             Some(attrs) => attrs
                 .to_der()
@@ -59,7 +60,9 @@ fn decrypt_content(
             Some((data.mac.as_bytes().to_vec(), aad)),
         )
     } else {
-        let data = enveloped(info, limits).ok_or_else(|| unreadable(UnreadableReason::Envelope))?;
+        let data = enveloped(info, limits)
+            .map_err(Stop::Limit)?
+            .ok_or_else(|| unreadable(UnreadableReason::Envelope))?;
         (data.recip_infos, data.encrypted_content, None)
     };
     let to = ids(&infos);
@@ -103,7 +106,7 @@ fn decrypt_content(
             .map_err(unreadable)
         }
         ControlFlow::Continue(Some(why)) => Err(unreadable(why)),
-        ControlFlow::Continue(None) => Err(Encryption::CannotDecrypt { to }),
+        ControlFlow::Continue(None) => Err(Encryption::CannotDecrypt { to }.into()),
     }
 }
 

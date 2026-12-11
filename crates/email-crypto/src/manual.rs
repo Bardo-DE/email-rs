@@ -116,12 +116,18 @@ pub mod features {}
 ///   the SHA-1 and triple-DES cutoffs: it is off by default, and a caller that opens an archive of
 ///   old mail turns it on, knowing a forger can then choose those algorithms. A certificate that
 ///   is itself signed with SHA-1 or MD5 is never believed, whatever this says.
-/// - **OpenPGP signatures** are judged at both the signature's own creation time and `Keys::now`:
-///   a signature that says it was made more than a day after `now` is refused
+/// - **OpenPGP signatures** are judged by the clock, and the key that made them at the
+///   signature's own creation time: a signature that says it was made more than a day after
+///   `now` is refused
 ///   ([`SignatureProblem::MadeInTheFuture`](crate::openpgp::SignatureProblem::MadeInTheFuture),
 ///   a day for clocks that disagree), a signature expiration time that has passed at `now` is
-///   [`Expired`](crate::openpgp::SignatureProblem::Expired), and the key that made it is checked
-///   as below at the signature's time and again at `now`.
+///   [`Expired`](crate::openpgp::SignatureProblem::Expired), and the key that made it is
+///   checked as below at the instant the signature states. A key is judged for a signature at
+///   that instant and not at `now` because a signature made while the key was valid stays
+///   valid after the key expires or is retired; the instant is the signer's claim (RFC 9580
+///   section 5.2.3.11), which is why a revocation for compromise is hard and holds whatever
+///   instant a signature states. Keys to *encrypt to* are the other way: they are judged at
+///   `now`.
 ///
 /// # OpenPGP key standing
 ///
@@ -134,16 +140,27 @@ pub mod features {}
 ///   self-signature (a direct-key signature or a user id binding for the primary key, the
 ///   newest subkey binding for a subkey). None, or zero, means it does not expire (RFC 9580
 ///   section 5.2.3.13). A key is expired from that instant on. An expired primary key takes its
-///   subkeys with it.
+///   subkeys with it. A signature is judged at its own creation time, so a signature made
+///   before the key expired is still [`Good`](crate::openpgp::Verification::Good) afterwards,
+///   and one made at or after it is
+///   [`KeyExpired`](crate::openpgp::SignatureProblem::KeyExpired). A key to encrypt to is
+///   judged at `now`: an expired key, or a subkey, is
+///   [`ErrorKind::CannotEncryptTo`](crate::ErrorKind::CannotEncryptTo).
 /// - **Revocation**: a revocation signature of the primary key, or a subkey revocation on a
 ///   subkey (RFC 9580 section 5.2.3.31). A revocation marked *key superseded* or *key retired*
-///   is "soft", any other reason (including none) is "hard". Standing is checked at the
-///   signature's time and at `now`, so in practice (the caller's clock being later than the revocation) a signature by a revoked key is
+///   is "soft", any other reason (including none, or *key compromised*) is "hard". A soft
+///   revocation ends the key from its creation time on: a signature made at or after it is
 ///   [`Invalid`](crate::openpgp::Verification::Invalid) with
-///   [`KeyRevoked`](crate::openpgp::SignatureProblem::KeyRevoked) whichever kind it is.
+///   [`KeyRevoked`](crate::openpgp::SignatureProblem::KeyRevoked), and one made before it stays
+///   [`Good`](crate::openpgp::Verification::Good). A hard revocation says the key was never to
+///   be trusted: every signature by it is `KeyRevoked`, made before the revocation or after.
+///   Choosing a key to encrypt to ignores the difference: any revocation, made at any time,
+///   refuses it with [`ErrorKind::CannotEncryptTo`](crate::ErrorKind::CannotEncryptTo).
 ///   [`PublicKey::is_revoked`](crate::openpgp::PublicKey::is_revoked) says whether a revocation
 ///   holds, whenever it was made.
-/// - **Not yet valid**: a key is not valid before its creation time.
+/// - **Not yet valid**: a key is not valid before its creation time. A signature that states
+///   an earlier time than its key's is
+///   [`KeyNotYetValid`](crate::openpgp::SignatureProblem::KeyNotYetValid).
 /// - **Flags** (RFC 9580 section 5.2.3.29): a signing key must be flagged for signing; a key
 ///   states its flags in its newest self-signature that states any. When none states flags, the
 ///   algorithm decides (a signing algorithm may sign, an encrypting one may encrypt). A signature
@@ -206,12 +223,16 @@ pub mod defaults {}
 ///   ([`GcmOutsideAuthenticatedData`](crate::smime::UnreadableReason::GcmOutsideAuthenticatedData)).
 ///   A failed tag is [`Integrity`](crate::smime::UnreadableReason::Integrity). CBC padding
 ///   that does not decode is [`Damaged`](crate::smime::UnreadableReason::Damaged).
-/// - OpenPGP: the SEIPD modification detection code is checked as the content is read to its
-///   end, and a failure is [`UnreadableReason::Content`](crate::openpgp::UnreadableReason::Content).
-///   The crate does not check, and [`Encryption::Decrypted`](crate::openpgp::Encryption::Decrypted)
-///   does not say, whether the message used the integrity-protected packet: rPGP also parses the
-///   obsolete symmetrically encrypted data packet (RFC 4880 tag 9), which has no integrity
-///   code, and this crate does not refuse it.
+/// - OpenPGP: only the integrity-protected packet (SEIPD, RFC 9580 section 5.13) is decrypted.
+///   Its modification detection code is checked as the content is read to its end, and a failure
+///   is [`UnreadableReason::Content`](crate::openpgp::UnreadableReason::Content). The obsolete
+///   symmetrically encrypted data packet (RFC 4880 tag 9) has no integrity code, and RFC 9580
+///   section 5.7 forbids decrypting it without the user's opt-in, which this crate has no way
+///   to give: such a message is refused before any key is tried, as
+///   [`Encryption::Unreadable`](crate::openpgp::Encryption::Unreadable) with
+///   [`UnreadableReason::Decryption`](crate::openpgp::UnreadableReason::Decryption), so
+///   [`Encryption::Decrypted`](crate::openpgp::Encryption::Decrypted) always means the
+///   integrity code held.
 ///
 /// A caller that shows decrypted mail should never load remote content (images, stylesheets,
 /// links followed automatically) from a message that is
@@ -237,7 +258,11 @@ pub mod defaults {}
 /// current key (refresh keys from the user's sources before relying on them).
 ///
 /// The certificate path check is also short of RFC 5280 in these ways: no name constraints, no
-/// policy constraints, no path length constraint, and a chain of at most 8 certificates.
+/// policy constraints, and a chain of at most 8 certificates. What it does check of an issuer
+/// (also for [`vmc::verify`](crate::vmc::verify)): basic constraints with `cA` set, `keyCertSign`
+/// when it states a key usage, and a `pathLenConstraint` (RFC 5280 section 4.2.1.9) that allows
+/// the certification authorities below it, not counting self-issued ones. A trust anchor's own
+/// constraint binds the whole path.
 ///
 /// # Protected headers
 ///
@@ -321,7 +346,10 @@ pub mod security {}
 /// - **CMS compressed data (RFC 3274)** and other CMS content types than signed, enveloped,
 ///   authenticated-enveloped and (inside PKCS#12) encrypted data:
 ///   [`UnreadableReason::ContentType`](crate::smime::UnreadableReason::ContentType).
-/// - **PKCS#12 files protected by a public key, and PBMAC1 (RFC 9579).** Refused as unsupported.
+/// - **PKCS#12 files protected by a public key, PBMAC1 (RFC 9579), and files with no integrity
+///   check.** Refused as [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported). A file with
+///   no MAC is one nothing vouches for, from its password to its contents; export it again with
+///   one.
 /// - **OpenPGP BZip2 compression.** rPGP's default feature that provides it is off: its C-derived
 ///   implementation is under the bzip2-1.0.6 licence, which the workspace's licence allow-list
 ///   does not name. GnuPG compresses with ZIP or ZLIB, which rPGP reads without it. A

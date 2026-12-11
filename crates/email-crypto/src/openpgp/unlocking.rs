@@ -47,9 +47,11 @@ pub struct Keys {
     /// The user's secret keys that the message is encrypted to, from
     /// [`recipients`](super::recipients).
     pub secret: Vec<Unlocking>,
-    /// Now, as the caller's clock says: the instant a signature, and the key that made it, are
-    /// judged at. A signature's own creation time is the signer's claim; only this is the
-    /// reader's.
+    /// Now, as the caller's clock says: the instant a signature is judged at (it may not be from
+    /// the future, nor past its own expiration time). The key that made it is judged at the
+    /// signature's own creation time, which is the signer's claim: a key that has expired or
+    /// been retired since still made a good signature before, and a key revoked as compromised
+    /// made none.
     pub now: SystemTime,
 }
 

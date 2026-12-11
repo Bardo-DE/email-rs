@@ -18,7 +18,7 @@ use email_crypto::smime::{
     BadSignature, CertificateProblem, Encryption, UnreadableReason, Verification,
 };
 use email_crypto::testing::smime::*;
-use email_crypto::{Coverage, ErrorKind, Limits};
+use email_crypto::{Coverage, ErrorKind, Limit, Limits};
 use spki::AlgorithmIdentifierOwned;
 use std::time::SystemTime;
 
@@ -176,6 +176,109 @@ fn a_signature_by_an_invalid_certificate_names_what_is_wrong() {
     }
 }
 
+/// Carol's identity, her certificate issued by `issuer` and sent with the certificates of
+/// `chain`, and what opening her signed message says when `trusted` are the trust anchors.
+fn verdict_for_carol(
+    issuer: &Authority,
+    chain: Vec<Certificate>,
+    trusted: &[Certificate],
+) -> (Identity, Verification) {
+    let carol = identity_under(issuer, chain, &Person::new("Carol", &[ALICE], 32, 1001));
+    let raw = sealed(Op::Sign, Some(&carol), &[], &message(ALICE, BOB, DATE));
+    let opened = opened_by(&raw, &[], trusted);
+    (carol, opened.verification)
+}
+
+fn untrusted(signer: &Identity) -> Verification {
+    Verification::InvalidCertificate {
+        signer: signer.cert().fingerprint(),
+        problems: vec![CertificateProblem::Untrusted],
+        coverage: Coverage::Whole,
+        claimed_signing_time: Some(now()),
+    }
+}
+
+/// RFC 5280 section 4.2.1.9: a CA with a path length constraint of n may be followed by at most
+/// n certification authorities before the end certificate.
+#[test]
+fn a_chain_past_a_path_length_constraint_is_untrusted_and_one_within_it_is_good() {
+    let root = &pki().root;
+    // The root, then "Top" with the constraint, then "Low", a CA, then Carol.
+    for (path_len, within) in [
+        (Some(0), false),
+        (Some(1), true),
+        (Some(5), true),
+        (None, true),
+    ] {
+        let top = sub_authority(root, "Top CA", 30, 300, path_len);
+        let low = sub_authority(&top, "Low CA", 31, 301, None);
+        let chain = vec![low.cert.clone(), top.cert.clone(), root.cert.clone()];
+        let (carol, verification) = verdict_for_carol(&low, chain, &anchors());
+        if within {
+            assert!(
+                matches!(verification, Verification::Good { .. }),
+                "path length {path_len:?}: {verification:?}"
+            );
+        } else {
+            assert_eq!(verification, untrusted(&carol), "path length {path_len:?}");
+        }
+    }
+}
+
+/// The constraint counts every CA below the one that states it, and a trusted anchor's own
+/// constraint counts the whole path.
+#[test]
+fn a_path_length_constraint_counts_the_certificates_below_it_and_binds_the_anchor_too() {
+    let root = &pki().root;
+    // A constraint of 1 on the upper CA, with two CAs below it: one too many.
+    let top = sub_authority(root, "Top CA", 30, 300, Some(1));
+    let mid = sub_authority(&top, "Mid CA", 31, 301, None);
+    let low = sub_authority(&mid, "Low CA", 33, 303, None);
+    let chain = vec![
+        low.cert.clone(),
+        mid.cert.clone(),
+        top.cert.clone(),
+        root.cert.clone(),
+    ];
+    let (carol, verification) = verdict_for_carol(&low, chain, &anchors());
+    assert_eq!(verification, untrusted(&carol));
+
+    // The same CAs with the constraint at 2 are fine.
+    let top = sub_authority(root, "Top CA", 30, 300, Some(2));
+    let mid = sub_authority(&top, "Mid CA", 31, 301, None);
+    let low = sub_authority(&mid, "Low CA", 33, 303, None);
+    let chain = vec![
+        low.cert.clone(),
+        mid.cert.clone(),
+        top.cert.clone(),
+        root.cert.clone(),
+    ];
+    let (_, verification) = verdict_for_carol(&low, chain, &anchors());
+    assert!(
+        matches!(verification, Verification::Good { .. }),
+        "{verification:?}"
+    );
+
+    // A CA trusted as the anchor that allows no CA below it, with one below it.
+    let limited = sub_authority(root, "Limited", 40, 400, Some(0));
+    let under = sub_authority(&limited, "Under Limited", 41, 401, None);
+    let chain = vec![under.cert.clone(), limited.cert.clone()];
+    let (carol, verification) =
+        verdict_for_carol(&under, chain, std::slice::from_ref(&limited.cert));
+    assert_eq!(verification, untrusted(&carol));
+}
+
+/// RFC 5280 section 6.1.4: an issuer must be a CA. An end-entity certificate under the root
+/// signs Carol's certificate, and Carol sends it as her chain.
+#[test]
+fn a_certificate_that_is_no_certification_authority_issues_nothing() {
+    let root = &pki().root;
+    let fake = end_entity_authority(root, "Mallory", 50, 500);
+    let chain = vec![fake.cert.clone(), root.cert.clone()];
+    let (carol, verification) = verdict_for_carol(&fake, chain, &anchors());
+    assert_eq!(verification, untrusted(&carol));
+}
+
 #[test]
 fn a_chain_to_nothing_trusted_is_untrusted_until_the_user_trusts_a_certificate_in_it() {
     let stranger = identity(stranger_pki(), &Person::new("Carol", &[ALICE], 13, 1003));
@@ -323,6 +426,58 @@ fn an_enveloped_message_written_as_streaming_ber_opens() {
         opened.verification
     );
     assert_eq!(read::smime_recipients(&raw).unwrap().len(), 1);
+}
+
+/// A BER structure of more elements than `max_nodes` allows is a limit error from `recipients`,
+/// `open` and the PKCS#12 reader, not an S/MIME message that is not there.
+#[test]
+fn a_ber_structure_past_the_node_limit_is_a_limit_error() {
+    let nodes = ErrorKind::LimitExceeded(Limit::Nodes);
+    let few = Limits::default().with_max_nodes(10);
+    let head = format!("From: {ALICE}\r\nTo: {BOB}\r\nSubject: The plan\r\nDate: {DATE}\r\n");
+
+    let raw = sealed(
+        Op::SignAndEncrypt,
+        Some(&alice()),
+        &[bob().cert().clone()],
+        &message(ALICE, BOB, DATE),
+    );
+    let enveloped = pkcs7_message(&head, "enveloped-data", &as_streaming_ber(&cms_of(&raw)));
+    assert_eq!(read::smime_recipients(&enveloped).unwrap().len(), 1);
+    assert_eq!(
+        read::smime_recipients_with(&enveloped, &few)
+            .unwrap_err()
+            .kind(),
+        nodes
+    );
+    let me = [bob()];
+    let keys = Keys::new(&me, &[], &[], now());
+    assert_eq!(
+        read::open_smime_with(&enveloped, &keys, &few)
+            .unwrap_err()
+            .kind(),
+        nodes
+    );
+
+    let der = signed_data(&alice(), INNER, true, false, now());
+    let signed = pkcs7_message(&head, "signed-data", &as_streaming_ber(&der));
+    let keys = Keys::new(&[], &[], &[], now());
+    assert!(read::open_smime_with(&signed, &keys, &Limits::default()).is_ok());
+    assert_eq!(
+        read::open_smime_with(&signed, &keys, &few)
+            .unwrap_err()
+            .kind(),
+        nodes
+    );
+
+    let file = alice().to_pkcs12("pw", &mut rng(4)).unwrap();
+    let streaming = as_streaming_ber(&file);
+    assert_eq!(
+        Identity::from_pkcs12(&streaming, "pw", &few)
+            .unwrap_err()
+            .kind(),
+        nodes
+    );
 }
 
 /// SignedData over `content` by `signer`, encapsulating the content when `encapsulate` says, with

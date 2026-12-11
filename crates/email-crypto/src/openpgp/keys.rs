@@ -20,7 +20,9 @@ use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::ser::Serialize as _;
-use pgp::types::{CompressionAlgorithm, KeyDetails, Password, Timestamp as PgpTimestamp};
+use pgp::types::{
+    CompressionAlgorithm, KeyDetails, Password, PublicParams, Timestamp as PgpTimestamp,
+};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
@@ -132,6 +134,11 @@ impl PublicKey {
             .map_err(pgp_error)
     }
 
+    /// Refuse a primary key or subkey whose RSA modulus is outside [`Limits::rsa_bits`].
+    pub(super) fn check_rsa_bits(&self, limits: &Limits) -> Result<()> {
+        rsa_bits_of_public(&self.inner, limits)
+    }
+
     /// When the primary key was made.
     #[must_use]
     pub fn created_at(&self) -> SystemTime {
@@ -154,6 +161,7 @@ impl PublicKey {
 
     /// Whether some part of this key can be encrypted to at `now`: the primary key is neither
     /// expired nor revoked, and it or one of its subkeys is flagged for encryption and is neither.
+    /// Any revocation counts, soft (superseded, retired) or hard, made at any time.
     #[must_use]
     pub fn can_encrypt_at(&self, now: SystemTime) -> bool {
         !super::seal::encryption_keys(self, now).is_empty()
@@ -195,6 +203,11 @@ impl SecretKey {
     #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
+    }
+
+    /// Refuse a primary key or subkey whose RSA modulus is outside [`Limits::rsa_bits`].
+    pub(super) fn check_rsa_bits(&self, limits: &Limits) -> Result<()> {
+        rsa_bits_of_secret(&self.inner, limits)
     }
 
     /// The public half.
@@ -313,11 +326,13 @@ impl FromStr for SecretKey {
 /// key whose fingerprint this crate cannot represent (a version 3 key, whose MD5 fingerprint is
 /// neither of the two lengths a [`Fingerprint`] has).
 ///
-/// Within `limits`: [`Limits::max_input`] bytes and [`Limits::max_items`] keys.
+/// Within `limits`: [`Limits::max_input`] bytes, [`Limits::max_items`] keys, and an RSA modulus
+/// of [`Limits::rsa_bits`] in the primary key and each subkey.
 ///
 /// # Errors
 ///
-/// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) past a limit;
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) past a limit, with
+/// [`Limit::RsaBits`](crate::Limit::RsaBits) for an RSA key too small or too large;
 /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) with [`Format::OpenPgp`](crate::Format)
 /// for bytes that hold no key, a key that does not parse, a key not bound by its own signatures,
 /// or one whose fingerprint is not of version 4 or 6.
@@ -359,12 +374,55 @@ pub fn read_keys(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
     Ok(keys)
 }
 
+/// The RSA modulus of `key`, when it is an RSA key, within [`Limits::rsa_bits`]: counted in bits
+/// rounded up to whole bytes, as S/MIME counts them. Another kind of key is not bounded here.
+fn rsa_bits_within(key: &impl KeyDetails, limits: &Limits) -> Result<()> {
+    match key.public_params() {
+        PublicParams::RSA(params) => {
+            // The modulus is written first, as an MPI: two bytes of its length in bits.
+            let written = params.to_bytes().map_err(pgp_error)?;
+            let bits = written
+                .first_chunk::<2>()
+                .map(|length| usize::from(u16::from_be_bytes(*length)))
+                .ok_or_else(|| Error::openpgp("an RSA key with no modulus"))?;
+            limits.check_rsa_bits(bits.div_ceil(8) * 8)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`rsa_bits_within`] for the primary key of a public `key` and each of its subkeys.
+fn rsa_bits_of_public(key: &SignedPublicKey, limits: &Limits) -> Result<()> {
+    std::iter::once(rsa_bits_within(&key.primary_key, limits))
+        .chain(
+            key.public_subkeys
+                .iter()
+                .map(|sub| rsa_bits_within(&sub.key, limits)),
+        )
+        .collect()
+}
+
+/// [`rsa_bits_within`] for the primary key of `key` and each of its subkeys.
+fn rsa_bits_of_secret(key: &SignedSecretKey, limits: &Limits) -> Result<()> {
+    std::iter::once(rsa_bits_within(&key.primary_key, limits))
+        .chain(
+            key.secret_subkeys
+                .iter()
+                .map(|sub| rsa_bits_within(&sub.key, limits)),
+        )
+        .collect()
+}
+
 /// `keys` and the keys in `bytes`, each checked, at most [`Limits::max_items`] in all.
 fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<Vec<Transferable>> {
     let (read, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
     read.into_iter().try_fold(keys, |mut keys, key| {
         limits.check_items(keys.len() + 1)?;
         let key = key.map_err(pgp_error)?;
+        match &key {
+            PublicOrSecret::Public(inner) => rsa_bits_of_public(inner, limits)?,
+            PublicOrSecret::Secret(inner) => rsa_bits_of_secret(inner, limits)?,
+        }
         if let Err(e) = key.verify_bindings() {
             let fingerprint = match &key {
                 PublicOrSecret::Public(k) => k.primary_key.fingerprint(),
