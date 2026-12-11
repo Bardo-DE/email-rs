@@ -7,95 +7,113 @@
 #   most a short name and a colon (ASCII `:` or full-width `：`; the colon is required).
 # - `dividers` (optional): lower case; the title Outlook writes between dashes over the message it
 #   quotes (`-----Original Message-----`), in its language.
+# - `headers` (optional): lower case; the names Outlook writes at the start of the lines of the
+#   header block under its divider ("From:", "Sent:", "To:", "Subject:"), in its language, without
+#   the colon. A divider counts only when such a line follows it.
 # - `example`: a line the language's clients write, which tests run through every path that reads
 #   these; it holds one of the phrases.
 #
 # Only forms a client really writes belong here. A client that writes the date and the sender
-# with no verb (Gmail in Japanese, Russian and Hungarian can) has nothing to match, and is
-# recognised only by its HTML class (`clients.toml`).
+# with no verb (Gmail in Japanese and Russian can) has nothing to match, and is recognised only by
+# its HTML class (`clients.toml`). Hungarian is not listed: its phrase has not been checked
+# against what a client writes.
 
 [[language]]
 name = "English"
 phrases = ["wrote"]
 dividers = ["original message"]
+headers = ["from", "sent", "to", "cc", "subject", "date"]
 example = "On Monday, Ada wrote:"
 
 [[language]]
 name = "French"
 phrases = ["écrit", "a ecrit"]
 dividers = ["message d'origine", "message d’origine", "message original"]
+headers = ["de", "envoyé", "à", "cc", "objet", "date"]
 example = "Le 3 mars, Bea a écrit :"
 
 [[language]]
 name = "German"
 phrases = ["schrieb", "geschrieben"]
 dividers = ["ursprüngliche nachricht"]
+headers = ["von", "gesendet", "an", "cc", "betreff", "datum"]
 example = "Am Dienstag schrieb Cy:"
 
 [[language]]
 name = "Spanish"
 phrases = ["escribió", "escribio"]
 dividers = ["mensaje original"]
+headers = ["de", "enviado", "para", "cc", "asunto", "fecha"]
 example = "El lunes, Dee escribió:"
 
 [[language]]
 name = "Italian"
 phrases = ["scritto"]
 dividers = ["messaggio originale"]
+headers = ["da", "inviato", "a", "cc", "oggetto", "data"]
 example = "Il 3 marzo, Gia ha scritto:"
 
 [[language]]
 name = "Swedish, Danish and Norwegian"
 phrases = ["skrev"]
 dividers = ["ursprungligt meddelande", "oprindelig meddelelse", "opprinnelig melding"]
+headers = ["från", "skickat", "till", "kopia", "ämne", "datum", "fra", "sendt", "til", "emne", "dato"]
 example = "Den 3 mars skrev Ida:"
 
 [[language]]
 name = "Dutch"
 phrases = ["schreef", "geschreven"]
 dividers = ["oorspronkelijk bericht"]
+headers = ["van", "verzonden", "aan", "cc", "onderwerp", "datum"]
 example = "Op 3 maart schreef Jan:"
 
 [[language]]
 name = "Polish"
 phrases = ["napisał", "napisała"]
 dividers = ["wiadomość oryginalna"]
+headers = ["od", "wysłano", "do", "dw", "temat", "data"]
 example = "W dniu 3 marca Ola napisał:"
 
 [[language]]
 name = "Portuguese"
 phrases = ["escreveu"]
 dividers = ["mensagem original"]
+headers = ["de", "enviado", "para", "cc", "assunto", "data"]
 example = "Na segunda, Eve escreveu:"
 
 [[language]]
 name = "Finnish"
 phrases = ["kirjoitti"]
 dividers = ["alkuperäinen viesti"]
+headers = ["lähettäjä", "lähetetty", "vastaanottaja", "kopio", "aihe", "päivämäärä"]
 example = "Ma 3.3. Kaisa kirjoitti:"
 
 [[language]]
 name = "Chinese"
 phrases = ["写道", "寫道"]
 dividers = ["原始邮件", "原始郵件"]
+headers = ["发件人", "发送时间", "收件人", "抄送", "主题", "日期", "寄件者", "寄件日期", "收件者", "副本", "主旨"]
 example = "Ada 写道："
 
 [[language]]
 name = "Russian"
 phrases = ["написал", "написала", "писал", "писала"]
 dividers = ["исходное сообщение"]
+headers = ["от", "отправлено", "кому", "копия", "тема", "дата"]
 example = "3 июня 2026 г., Ada написал(а):"
 
 [[language]]
 name = "Japanese"
 phrases = ["さんは書きました"]
 dividers = ["元のメッセージ"]
+headers = ["差出人", "送信日時", "宛先", "cc", "件名"]
 example = "Ada さんは書きました:"
 
 [[language]]
 name = "Korean"
 phrases = ["작성"]
 dividers = ["원본 메시지"]
+headers = ["보낸 사람", "보낸 날짜", "받는 사람", "참조", "제목"]
 example = "2026년 6월 3일, Ada님이 작성:"
 
 [[language]]
@@ -107,12 +125,14 @@ example = "3 Haz 2026 tarihinde Ada şunu yazdı:"
 name = "Czech"
 phrases = ["napsal", "napsala"]
 dividers = ["původní zpráva"]
+headers = ["od", "odesláno", "komu", "kopie", "předmět", "datum"]
 example = "Dne 3. 6. 2026 napsal Ada:"
 
 [[language]]
 name = "Slovak"
 phrases = ["napísal", "napísala"]
 dividers = ["pôvodná správa"]
+headers = ["od", "odoslané", "komu", "kópia", "predmet", "dátum"]
 example = "V pondelok Ada napísal(a):"
 
 [[language]]
@@ -124,6 +144,7 @@ example = "V pon., 3. jun. 2026 je Ada napisal(a):"
 name = "Catalan"
 phrases = ["ha escrit", "va escriure"]
 dividers = ["missatge original"]
+headers = ["de", "enviat", "per a", "cc", "assumpte", "data"]
 example = "El dl., 3 de juny 2026, Ada ha escrit:"
 
 [[language]]

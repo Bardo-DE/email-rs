@@ -11,9 +11,11 @@
 //!
 //! - **No I/O, no `unsafe`, no runtime dependencies.** The functions are pure; the crate is
 //!   `#![forbid(unsafe_code)]`. The word lists are read when the crate is built (`build.rs`
-//!   reads `attribution.toml` and `clients.toml` and writes them out as tables), so nothing is
-//!   parsed when it runs. The build fails on a phrase that is not lower case or is listed twice,
-//!   and on a language whose example holds none of its phrases.
+//!   reads `attribution.toml` and `clients.toml` with the `toml` build-dependency and writes them
+//!   out as tables), so nothing is parsed when it runs and `toml` is not a dependency of yours.
+//!   The build fails on a key it does not know, a phrase that is not lower case, is listed twice,
+//!   ends in a colon or has more than one space between words, and on a language whose example
+//!   holds none of its phrases.
 //! - **No panic on any input.** The crate denies `unwrap`, `expect`, `panic!` and indexing in
 //!   its own code, and tests run hostile text and markup through both readers.
 //! - **Bounded work.** Input size and markup nesting are held to [`Limits`]; see
@@ -56,7 +58,7 @@
 //!
 //! assert!(is_attribution("Le 3 mars, Bea a écrit :"));
 //! assert!(!is_attribution("See what Ada wrote below"));
-//! assert!(languages().iter().any(|language| language.name == "German"));
+//! assert!(languages().iter().any(|language| language.name() == "German"));
 //! ```
 //!
 //! # What is a tail
@@ -71,25 +73,52 @@
 //!   blank lines among and after them, together with the line above it when that line is an
 //!   introduction ([`is_attribution`]), or the two lines above it when a client wrapped the
 //!   introduction (the line above starts with `<` or a lower-case letter, and the line before it
-//!   is unfinished: it does not end in `.`, `!`, `?` or a colon);
+//!   is unfinished: it does not end in `.`, `!`, `?` or a colon, and it holds a date or a time,
+//!   so that a line the sender wrote ("Thanks") is not taken for the start of one);
 //! - Outlook's divider line (`-----Original Message-----`, with its title in the language of the
 //!   client, taken from the `dividers` of the word list) and everything under it, wherever the
-//!   first one is.
+//!   first one is, **when the header block of the quoted message follows it** (a line starting
+//!   with `From:`, `Sent:`, `To:`, `Subject:` or the like, in the `headers` of the word list;
+//!   blank lines between are skipped). Without one the line is a line someone typed, and what is
+//!   under it is theirs. Outlook marks no line of the message it quotes, so an answer written
+//!   under that message cannot be told from it and is folded with it.
 //!
-//! **HTML** ([`html_tail`]). The last thing said in the markup (blank lines, `<br>`, and empty
-//! `div`, `p`, `span`, `font` and `center` elements do not count as saying anything), looked for
+//! A forwarded message is the payload of the mail, not a quote of an earlier one, and has no
+//! tail: in text, when an unquoted line above the start of the tail is the one Gmail, Thunderbird
+//! or Apple Mail write over a forward (`---------- Forwarded message ---------`,
+//! `Begin forwarded message:`; `forward_titles` and `forward_lines` of `clients.toml`). Outlook
+//! writes the same divider over a reply and a forward, and is not told apart.
+//!
+//! Text is read with every kind of white space as one space (a no-break space between the two
+//! words of a phrase is no obstacle), and without the marks that show nothing (zero-width spaces,
+//! bidirectional marks) at the ends of a line or anywhere in it.
+//!
+//! **HTML** ([`html_tail`]). The last thing said in the markup (blank lines, `<br>`, zero-width
+//! characters, elements that render nothing (`meta`, `link`, `style`, `script`, `title`, `base`,
+//! `head`, `template`, an `img` without a `src`), and empty `a`, `div`, `p`, `span`, `font` and
+//! `center` elements do not count as saying anything, so a message that is nothing but a quote
+//! has no tail whatever the markup before it holds), looked for
 //! down through the blocks that hold blocks (`body`, `div`, `section`, `article`, `main`,
 //! `center`, `font`). The tail is one of:
 //!
-//! - a `<blockquote>`, or an element whose `class` is one of `quote_classes` in `clients.toml`;
+//! - a `<blockquote>`, or an element whose `class` is one of `quote_classes` in `clients.toml`
+//!   (unless it is a forwarded message: an element of the `forward_classes`, or one whose first
+//!   line is the one Gmail writes over a forward, or a quote that follows the line Apple Mail
+//!   writes, is the payload and has no tail);
 //! - Outlook's reply header, an element whose `id` is one of `outlook_ids`, and everything that
 //!   follows it as siblings, with the `<hr>` rule drawn just above it.
 //!
 //! The introduction goes with a quote when the sibling before it is either marked by one of
-//! `attribution_classes`, or is a short line that [`is_attribution`] accepts. The text of an
-//! element is read up to what an introduction can be long, and the readable entities are
-//! `&nbsp;`, `&#160;`, `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`; an introduction written with
-//! another entity is not recognized.
+//! `attribution_classes`, or is a line that [`is_attribution`] accepts. The text of an element
+//! is read up to what an introduction can be long, with a line for each `<br>` and each block
+//! (`div`, `p`, ...), and only its last line is the candidate: it must be the only line of the
+//! element, or the second half of two that a client wrapped (the same rule as in text). An
+//! element that holds something else above the introduction ("Yes, ten.<br>On Mon, Bob wrote:")
+//! is a paragraph, and is not folded with the quote, since a fold cannot start inside it.
+//! Introductions that are text between tags, siblings of the quote, are folded from their own
+//! start. The readable entities are
+//! `&nbsp;`, `&#160;`, `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;` (`&amp;` is read last, so
+//! `&amp;lt;` is the text `&lt;`); an introduction written with another entity is not recognized.
 //!
 //! The HTML is read as [ammonia](https://docs.rs/ammonia) serializes it: attributes quoted with
 //! `"`, elements closed, no comments. Run `email-sanitize` first, as a program showing mail
@@ -104,7 +133,7 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! |---|---|---|
-//! | [RFC 3676](https://www.rfc-editor.org/rfc/rfc3676#section-4.5) §4.5, quoting in `format=flowed` | A line starting with `>` is a quoted line, as the RFC's quote marker is. The text is not otherwise read as flowed: soft line breaks (trailing space), space stuffing, quote depth (`>>`) and the `-- ` signature separator are not looked at. The reader works on the decoded body as it is. | partial: the `>` convention only |
+//! | [RFC 3676](https://www.rfc-editor.org/rfc/rfc3676#section-4.5) §4.5, quoting in `format=flowed` | A line starting with `>` is a quoted line, as the RFC's quote marker is. The RFC recognises the marker only at the start of the line (column 0); this crate is more lenient on purpose and takes a `>` after leading white space as one too, since clients and mail lists indent quotes. The text is not otherwise read as flowed: soft line breaks (trailing space), space stuffing, quote depth (`>>`) and the `-- ` signature separator are not looked at. The reader works on the decoded body as it is. | partial: the `>` convention only |
 //! | [HTML Living Standard](https://html.spec.whatwg.org/) §4.4.4 `<blockquote>`; [void elements](https://html.spec.whatwg.org/#void-elements) | A `<blockquote>` is a quote. Void elements have no content and no end tag. The five legacy void elements html5ever knows (`basefont`, `bgsound`, `frame`, `keygen`, `param`) are not taken as void: the markup a sanitizer's allowlist keeps holds none. No HTML parsing rules are implemented. | partial: tags only |
 //! | Mail client conventions (`clients.toml`, `attribution.toml`) | The introducing line, Outlook's `-----Original Message-----` divider and its translations, and the `class` and `id` values Gmail (`gmail_quote`, `gmail_attr`), Yahoo (`yahoo_quoted`), Proton Mail (`protonmail_quote`), Thunderbird (`moz-cite-prefix`, `moz-forward-container`) and Outlook (`divRplyFwdMsg`, `appendonsend`) write. These are heuristics read from what clients do, not a specification, and a client may change what it writes. | implemented as heuristics |
 //!
@@ -121,6 +150,8 @@
 //!   only by its HTML class. The word list holds forms real clients write, not every language.
 //! - **Outlook's divider in HTML.** In HTML Outlook is found by its header's `id`, not by the
 //!   divider's words.
+//! - **Telling an Outlook reply from an Outlook forward.** Both are written with the same divider
+//!   and header; a forward from Outlook is folded like a reply.
 //! - **Entities beyond the seven above, and unquoted attributes.** See above.
 //! - **Rewriting or removing the quote.** The crate gives a range; what to do with it is the
 //!   caller's.
@@ -132,7 +163,7 @@
 //! | Field | Bounds | Default | When it is hit |
 //! |---|---|---|---|
 //! | [`max_input`](Limits::max_input) | bytes of text or markup read | 4 MiB | `text_tail` and `html_tail` return `None` without reading it |
-//! | [`max_depth`](Limits::max_depth) | open elements the markup reader follows | 256 | `html_tail` returns `None`; has no effect on `text_tail` |
+//! | [`max_depth`](Limits::max_depth) | open elements the markup reader follows | 256, at most 512 | `html_tail` returns `None`; has no effect on `text_tail` |
 //!
 //! Time is linear in the input size for the text reader. The markup reader is linear in the
 //! number of tags and text runs: one pass to build a node for each, one pass to find the nodes
@@ -144,10 +175,13 @@
 //!
 //! Memory: the text reader keeps nothing per line (it reads lines from the end, without
 //! collecting them), and lower-cases at most 400 characters of a line to decide about it. The markup reader
-//! keeps a node of about 100 bytes for each tag and text run, and a node is at least three bytes
-//! of input, so at the default limit its memory is bounded by about 140 MB however hostile the
-//! input; lower [`max_input`](Limits::max_input) to bound it tighter. The reader recurses with
-//! the nesting only in the final descent, which `max_depth` bounds.
+//! keeps a node of about 100 bytes for each tag and text run, and a node can be as little as one
+//! byte of input (a `<` that opens nothing is a text run of its own), so its memory is bounded
+//! by about 120 bytes for each byte of input, and at the default limit by about 500 MB however
+//! hostile the input; markup a person writes is a node for some tens of bytes. Lower
+//! [`max_input`](Limits::max_input) to bound it tighter. The reader recurses with the nesting
+//! only in the final descent, which `max_depth` bounds, and which is held to 512 whatever is
+//! asked of [`with_max_depth`](Limits::with_max_depth), so that the stack cannot overflow.
 //!
 //! No input panics. A range returned is always at a character boundary of the input.
 //!
@@ -156,8 +190,9 @@
 //! - **`max_input` is 4 MiB.** A reply a person reads is some tens of kilobytes, and a long
 //!   thread quoted in full a few hundred; 4 MiB is past all of them, and it keeps the markup
 //!   reader's memory bounded.
-//! - **`max_depth` is 256.** The reader recurses with depth, so the bound protects the stack, and
-//!   is far past the nesting of the markup a mail client writes.
+//! - **`max_depth` is 256, and never more than 512.** The reader recurses with depth, so the
+//!   bound protects the stack, and is far past the nesting of the markup a mail client writes.
+//!   A larger value asked for is held to 512.
 //! - **An introduction ends in a colon.** A line that only mentions what someone wrote ("See what
 //!   Ada wrote below") is text, and folding it would hide the sender's own words. The colon is
 //!   `:` or the full-width `：`.
@@ -174,14 +209,17 @@
 //! `attribution.toml`, one entry per language: English, French, German, Spanish, Italian,
 //! Swedish/Danish/Norwegian, Dutch, Polish, Portuguese, Finnish, Chinese, Russian, Japanese,
 //! Korean, Turkish, Czech, Slovak, Slovenian, Catalan, Romanian, Greek, Indonesian/Malay and
-//! Vietnamese. [`languages`] lists them as [`Language`] values, with the phrases, dividers and an
-//! example line of each; adding a language is a change to the file, and every reader of a quote
-//! knows it at once. The classes and ids clients mark quotes with are in `clients.toml`.
+//! Vietnamese. [`languages`] lists them as [`Language`] values, read through getters: the phrases,
+//! the dividers, the names of the header block under Outlook's divider and an example line of
+//! each. Adding a language is a change to the file, and every reader of a quote knows it at once.
+//! The classes and ids clients mark quotes with, and the lines they write over a forwarded
+//! message, are in `clients.toml`.
 //!
 //! # Crate features
 //!
 //! None.
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -194,6 +232,7 @@
 #![warn(missing_docs)]
 
 mod attribution;
+mod clients;
 mod html;
 mod limits;
 mod text;

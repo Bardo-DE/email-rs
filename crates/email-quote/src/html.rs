@@ -5,6 +5,9 @@
 //! one), and no comment. Anything else is read as well as it can be and never panics: an element
 //! left open ends where the markup does, a stray end tag closes nothing.
 
+use crate::clients::{
+    ATTRIBUTION_CLASSES, FORWARD_CLASSES, OUTLOOK_IDS, QUOTE_CLASSES, is_forward_line,
+};
 use crate::{Limits, attribution};
 use std::ops::{ControlFlow, Range};
 
@@ -81,6 +84,8 @@ const VOID: [&str; 13] = [
 
 /// The element of a quotation (HTML Living Standard §4.4.4).
 const BLOCKQUOTE: &str = "blockquote";
+/// An image: it says nothing without a picture.
+const IMG: &str = "img";
 /// A line break: says nothing, and reads as `\n` in text.
 const BR: &str = "br";
 /// A line break opportunity: says nothing.
@@ -101,14 +106,58 @@ const CONTAINERS: [&str; 7] = [
     "body", "div", "section", "article", "main", "center", "font",
 ];
 
-/// Elements that say nothing on their own when they hold nothing: a line break, or a block whose
-/// content is all blank.
-const SPACERS: [&str; 5] = ["div", "p", "span", "font", "center"];
+/// Elements that say nothing on their own when they hold nothing: a line break, or a block, a
+/// phrase or a link whose content is all blank (an anchor with no text, a spacer `span`).
+const SPACERS: [&str; 6] = ["a", "div", "p", "span", "font", "center"];
 
-// `QUOTE_CLASSES` (round the message a reply quotes), `ATTRIBUTION_CLASSES` (on the line that
-// introduces a quote) and `OUTLOOK_IDS` (on the header over the quoted message, which it follows
-// as siblings rather than inside): the lists in `clients.toml`, written by `build.rs`.
-include!(concat!(env!("OUT_DIR"), "/clients.rs"));
+/// Elements that render nothing, whatever they hold: the HTML Living Standard's "hidden
+/// elements" of the user agent style sheet (<https://html.spec.whatwg.org/#hidden-elements>)
+/// that a mail holds (`base`, `head`, `link`, `meta`, `script`, `style`, `template`, `title`).
+const HIDDEN: [&str; 8] = [
+    "base", "head", "link", "meta", "script", "style", "template", "title",
+];
+
+/// The attribute an image takes its picture from: one without it shows nothing.
+const SRC: &str = "src";
+
+/// Elements that start a new line in the text of a node, as the user agent style sheet's
+/// `display: block` ones do (<https://html.spec.whatwg.org/#flow-content-3>), and the cells and
+/// rows of a table: a block is a line of its own, however its markup is written.
+const BLOCKS: [&str; 33] = [
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "center",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "td",
+    "tr",
+];
 
 /// Where the quoted tail of `html` is, as the byte range to fold: from the quote, or the line
 /// introducing it, to the end of what holds it.
@@ -373,15 +422,16 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     tag.get(start..)?.split('"').next()
 }
 
-/// A text node's text, its entities for spaces and the markup's own characters read.
+/// A text node's text, its entities for spaces and the markup's own characters read. `&amp;`
+/// goes last, so that `&amp;lt;` is the text `&lt;` and not a `<`.
 fn decoded(raw: &str) -> String {
     raw.replace("&nbsp;", " ")
         .replace("&#160;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 /// `text` cut to at most `len` bytes, at a character boundary.
@@ -401,47 +451,90 @@ const INTRODUCTION: usize = 4 * attribution::LONGEST + 4;
 /// What an entity can shrink to: `&nbsp;` is six bytes of markup for one of text.
 const ENTITY: usize = 6;
 
-/// The text a node holds, up to the length an introduction can have and a little over: reading
-/// more would only say it is too long.
-fn text_of(tree: &Tree<'_>, index: usize) -> String {
-    let mut stack = vec![index];
-    // The node and what it holds, in order, one at a time.
-    let walk = std::iter::from_fn(move || {
-        let node = tree.node(stack.pop()?);
-        stack.extend(node.into_iter().flat_map(|node| node.children.iter().rev()));
-        Some(node)
-    });
-    walk.flatten()
-        .filter_map(|node| match &node.element {
-            None => {
-                let raw = tree.html.get(node.start..node.end).unwrap_or("");
-                Some(decoded(prefix(raw, ENTITY * (INTRODUCTION + 1))))
-            }
-            Some(element) if element.name == BR => Some("\n".to_owned()),
-            Some(_) => None,
-        })
-        // Nothing is read once the text is past what an introduction can be.
-        .scan(0, |len: &mut usize, piece| {
-            (*len <= INTRODUCTION).then(|| {
-                *len += piece.len();
-                piece
-            })
-        })
-        .collect()
+/// What `text_of` has still to go through.
+enum Frame<'a> {
+    /// A node, not yet read.
+    Node(usize),
+    /// The children of a node, one at a time: a node with a million of them is not pushed whole.
+    Children(std::slice::Iter<'a, usize>),
+    /// The end of a block.
+    End,
 }
 
-/// Whether each node says nothing: blank text, a line break, or a spacer holding only such. A
-/// node's children come after it, so the last node is worked out first and each is read from its
-/// children's answers: once for the whole document, however deep it nests.
+/// The text a node holds, up to the length an introduction can have and a little over: reading
+/// more would only say it is too long. A line break (`<br>`) and the start and the end of a block
+/// element ([`BLOCKS`]) are a `\n`, so that a line of the text is a line as it is shown. Every
+/// node read counts at least one byte, so that the work is bounded whatever the nodes hold.
+fn text_of(tree: &Tree<'_>, index: usize) -> String {
+    let mut stack = vec![Frame::Node(index)];
+    // The node and what it holds, in order, one at a time; a block is followed by its end, which
+    // is `None`.
+    let walk = std::iter::from_fn(move || {
+        loop {
+            match stack.pop()? {
+                Frame::End => return Some(None),
+                Frame::Children(mut children) => {
+                    if let Some(child) = children.next() {
+                        stack.push(Frame::Children(children));
+                        stack.push(Frame::Node(*child));
+                    }
+                }
+                Frame::Node(index) => {
+                    let node = tree.node(index)?;
+                    if node
+                        .element
+                        .as_ref()
+                        .is_some_and(|element| BLOCKS.contains(&element.name.as_str()))
+                    {
+                        stack.push(Frame::End);
+                    }
+                    stack.push(Frame::Children(node.children.iter()));
+                    return Some(Some(node));
+                }
+            }
+        }
+    });
+    walk.map(|visit| match visit {
+        None => "\n".to_owned(),
+        Some(node) => match &node.element {
+            None => {
+                let raw = tree.html.get(node.start..node.end).unwrap_or("");
+                decoded(prefix(raw, ENTITY * (INTRODUCTION + 1)))
+            }
+            Some(element) if element.name == BR || BLOCKS.contains(&element.name.as_str()) => {
+                "\n".to_owned()
+            }
+            Some(_) => String::new(),
+        },
+    })
+    // Nothing is read once the text is past what an introduction can be.
+    .scan(0, |len: &mut usize, piece| {
+        (*len <= INTRODUCTION).then(|| {
+            *len += piece.len().max(1);
+            piece
+        })
+    })
+    .collect()
+}
+
+/// Whether each node says nothing: blank text (white space and the marks that show nothing), a
+/// line break, an element that renders nothing ([`HIDDEN`], an image without a picture), or a
+/// spacer holding only such. A node's children come after it, so the last node is worked out
+/// first and each is read from its children's answers: once for the whole document, however deep
+/// it nests.
 fn blanks(tree: &Tree<'_>) -> Vec<bool> {
     tree.nodes.iter().enumerate().rev().fold(
         vec![false; tree.nodes.len()],
         |mut blank, (index, node)| {
             let says_nothing = match &node.element {
                 None => decoded(tree.html.get(node.start..node.end).unwrap_or(""))
-                    .trim()
-                    .is_empty(),
+                    .chars()
+                    .all(|c| c.is_whitespace() || attribution::invisible(c)),
                 Some(element) if [BR, WBR].contains(&element.name.as_str()) => true,
+                Some(element) if HIDDEN.contains(&element.name.as_str()) => true,
+                Some(element) if element.name == IMG => {
+                    attribute(tree.tag(element), SRC).is_none_or(str::is_empty)
+                }
                 Some(element) if SPACERS.contains(&element.name.as_str()) => node
                     .children
                     .iter()
@@ -469,8 +562,12 @@ fn is_quote(tree: &Tree<'_>, index: usize) -> bool {
             .any(|class| QUOTE_CLASSES.contains(&class))
 }
 
-/// Whether a node introduces the quote after it: marked so by its client, or a short line ending
-/// in "wrote:" or its kin.
+/// Whether a node introduces the quote after it: marked so by its client, or a line ending in
+/// "wrote:" or its kin. A node of lines is read by its last, and holds only that: with a line of
+/// something else above it, it is a paragraph that ends in an introduction, and folding it from
+/// its start would fold what the sender wrote, while a fold cannot start inside it (the range
+/// would end outside it). Two lines are one when a client wrapped the sentence
+/// ([`attribution::wrapped`]).
 fn is_attribution(tree: &Tree<'_>, index: usize) -> bool {
     if tree
         .classes(index)
@@ -478,7 +575,38 @@ fn is_attribution(tree: &Tree<'_>, index: usize) -> bool {
     {
         return true;
     }
-    attribution::is_attribution(&text_of(tree, index))
+    let text = text_of(tree, index);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect();
+    match lines.as_slice() {
+        [line] => attribution::is_attribution(line),
+        [half, line] => attribution::wrapped(half, line),
+        _ => false,
+    }
+}
+
+/// Whether a node is a forwarded message, which is what the mail is about and no quote of an
+/// earlier one: marked so by its client, or a block whose first line is the one a client writes
+/// over it.
+fn is_forward(tree: &Tree<'_>, index: usize) -> bool {
+    tree.classes(index)
+        .any(|class| FORWARD_CLASSES.contains(&class))
+        || text_of(tree, index)
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(is_forward_line)
+}
+
+/// Whether the last line of a node is the one a client writes over a forwarded message.
+fn ends_in_forward_line(tree: &Tree<'_>, index: usize) -> bool {
+    text_of(tree, index)
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .is_some_and(is_forward_line)
 }
 
 /// Whether a node is Outlook's header over the message it quotes.
@@ -515,7 +643,18 @@ fn tail_in(tree: &Tree<'_>, children: &[usize], before: bool) -> Option<(usize, 
         return None;
     }
     let (at, &last) = said.iter().enumerate().next_back()?;
+    // A forwarded message is the payload, and the quotes inside it are its own.
+    if is_forward(tree, last) {
+        return None;
+    }
     if is_quote(tree, last) {
+        let forwarded = at
+            .checked_sub(1)
+            .and_then(|previous| said.get(previous))
+            .is_some_and(|node| ends_in_forward_line(tree, *node));
+        if forwarded {
+            return None;
+        }
         let first = match at.checked_sub(1) {
             Some(previous)
                 if said
@@ -540,7 +679,7 @@ fn tail_in(tree: &Tree<'_>, children: &[usize], before: bool) -> Option<(usize, 
 
 #[cfg(test)]
 mod tests {
-    use super::tail;
+    use super::{decoded, tail};
     use crate::Limits;
 
     fn html_tail(html: &str) -> Option<(usize, usize)> {
@@ -649,6 +788,117 @@ mod tests {
             let got = html_tail(html).map(|(start, end)| &html[start..end]);
             assert_eq!(got, *want, "{case}");
         }
+    }
+
+    /// Only the last line of the element before a quote is read as its introduction, and a fold
+    /// cannot start inside an element, so a paragraph that ends in one is not folded with it.
+    #[test]
+    fn a_line_above_an_introduction_in_its_element_is_not_folded() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            (
+                "a sentence above it, in one element",
+                "<p>Hi,</p><div>Yes, ten.<br>On Mon, Bob wrote:</div><blockquote>Ten?</blockquote>",
+                Some("<blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "a sentence above it, in a block of its own",
+                "<div><div>Yes, ten.</div><div>On Mon, Bob wrote:</div></div><blockquote>Ten?</blockquote>",
+                Some("<blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "the introduction alone",
+                "<p>Hi.</p><div>On Mon, Bob wrote:<br></div><blockquote>Ten?</blockquote>",
+                Some("<div>On Mon, Bob wrote:<br></div><blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "an introduction a client wrapped over a line break",
+                "<p>Hi.</p><div>On Mon, 3 Jun 2026 at 10:00, Ada Lovelace<br>&lt;ada@example.test&gt; wrote:</div><blockquote>Ten?</blockquote>",
+                Some(
+                    "<div>On Mon, 3 Jun 2026 at 10:00, Ada Lovelace<br>&lt;ada@example.test&gt; wrote:</div><blockquote>Ten?</blockquote>",
+                ),
+            ),
+            (
+                "in text nodes beside the quote, the fold starts at the introduction",
+                "Yes, ten.<br>On Mon, Bob wrote:<br><blockquote>Ten?</blockquote>",
+                Some("On Mon, Bob wrote:<br><blockquote>Ten?</blockquote>"),
+            ),
+        ];
+        for (case, html, want) in cases {
+            let got = html_tail(html).map(|(start, end)| &html[start..end]);
+            assert_eq!(got, *want, "{case}");
+        }
+    }
+
+    /// What renders nothing before a quote is not something written above it.
+    #[test]
+    fn a_message_that_is_nothing_but_a_quote_has_no_tail_whatever_is_before_it() {
+        for html in [
+            "<meta charset=\"utf-8\"><blockquote>Ten?</blockquote>",
+            "<style>p { margin: 0 }</style><blockquote>Ten?</blockquote>",
+            "<head><title>x</title><link rel=\"a\"><base href=\"b\"></head><blockquote>Ten?</blockquote>",
+            "<script>var a = 1;</script><blockquote>Ten?</blockquote>",
+            "<a name=\"top\"></a><blockquote>Ten?</blockquote>",
+            "<img alt=\"\"><img src=\"\"><blockquote>Ten?</blockquote>",
+            "<span> </span><span>&nbsp;</span><blockquote>Ten?</blockquote>",
+            "<div>\u{200b}\u{feff}</div><blockquote>Ten?</blockquote>",
+        ] {
+            assert_eq!(html_tail(html), None, "{html}");
+        }
+        // What shows something is something.
+        for html in [
+            "<img src=\"cid:logo\"><blockquote>Ten?</blockquote>",
+            "<a href=\"x\">Hi</a><blockquote>Ten?</blockquote>",
+        ] {
+            let got = html_tail(html).map(|(start, end)| &html[start..end]);
+            assert_eq!(got, Some("<blockquote>Ten?</blockquote>"), "{html}");
+        }
+    }
+
+    /// A forwarded message is the payload of the mail, and its quotes are its own.
+    #[test]
+    fn a_forwarded_message_is_not_a_tail() {
+        for (case, html) in [
+            (
+                "gmail",
+                "<div dir=\"ltr\">FYI<br><br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>From: <b>Ada</b><br>Subject: Ten?<br></div><br><br>Ten?</div></div>",
+            ),
+            (
+                "gmail in German",
+                "<p>FYI</p><div class=\"gmail_quote\"><div class=\"gmail_attr\">---------- Weitergeleitete Nachricht ---------<br>Von: Ada<br></div><blockquote>Zehn?</blockquote></div>",
+            ),
+            (
+                "thunderbird",
+                "<p>FYI</p><div class=\"moz-forward-container\"><br>-------- Forwarded Message --------<table><tr><td>Subject:</td><td>Ten?</td></tr></table><blockquote>Ten?</blockquote></div>",
+            ),
+            (
+                "a forward with a quote inside",
+                "<p>FYI</p><div class=\"gmail_quote\"><div class=\"gmail_attr\">---------- Forwarded message ---------<br></div><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Bob wrote:<br></div><blockquote>Ten?</blockquote></div></div>",
+            ),
+            (
+                "apple",
+                "<p>FYI</p><div>Begin forwarded message:</div><blockquote type=\"cite\">Ten?</blockquote>",
+            ),
+        ] {
+            assert_eq!(html_tail(html), None, "{case}");
+        }
+        // A reply to a forward is still a reply.
+        let html = "<p>Thanks.</p><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:<br></div><blockquote>---------- Forwarded message ---------<br>Ten?</blockquote></div>";
+        let got = html_tail(html).map(|(start, end)| &html[start..end]);
+        assert_eq!(
+            got,
+            html.get(html.find("<div class=\"gmail_quote").unwrap_or(0)..)
+        );
+    }
+
+    /// `&amp;` is read last, so an escaped entity is text and not the character it names.
+    #[test]
+    fn an_escaped_entity_stays_text() {
+        assert_eq!(decoded("&amp;lt;b&amp;gt;"), "&lt;b&gt;");
+        assert_eq!(decoded("&amp;amp;"), "&amp;");
+        assert_eq!(
+            decoded("a&nbsp;b &lt;c&gt; &amp; &quot;&#39;"),
+            "a b <c> & \"'"
+        );
     }
 
     /// Deep nesting of blocks that say nothing is read once, not once for each level: the work is

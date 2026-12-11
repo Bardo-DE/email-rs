@@ -17,6 +17,9 @@ categories = ["email", "text-processing"]
 [build-dependencies]
 toml.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

@@ -8,8 +8,9 @@
 
 Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that
 introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in the languages of its word
-list. Pure functions of the text, with no I/O and no runtime dependencies: what you do with the
-range (fold it behind a toggle, strip it, count it) is yours. The matching is a heuristic built
+list. Pure functions of the text, with no I/O and no runtime dependencies (the word lists are
+compiled into the crate when it is built, with the `toml` build-dependency, and nothing is parsed
+when it runs): what you do with the range (fold it behind a toggle, strip it, count it) is yours. The matching is a heuristic built
 on what mail clients write, and `None` is always the safe answer.
 
 ```sh
@@ -43,8 +44,8 @@ fn main() {
 
 Only a tail is found: the last thing a message holds, when it is a quote. A reply written under
 or between the quoted parts is not a tail. Plain text is read for `>` lines and Outlook's
-divider, HTML for `<blockquote>`, the quote containers of Gmail, Yahoo, Proton Mail and
-Thunderbird, and Outlook's reply header. `Limits` bounds the input size and the markup nesting;
+divider with its header block under it, HTML for `<blockquote>`, the quote containers of Gmail, Yahoo, Proton Mail and
+Thunderbird, and Outlook's reply header. A forwarded message is the payload and has no tail. `Limits` bounds the input size and the markup nesting;
 past either there is no tail. The documentation on [docs.rs](https://docs.rs/email-quote) covers
 the heuristics, the languages, the standards (there is none for where a quote starts), and the
 limits.

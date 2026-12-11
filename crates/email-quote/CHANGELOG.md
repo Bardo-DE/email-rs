@@ -14,7 +14,9 @@ The first release.
 
 - `text_tail` and `html_tail`: where the quoted tail of a reply starts, in plain text and HTML.
 - Attribution lines ("On Monday, Ada wrote:") in the languages of its word list, and the quote containers and dividers of common mail clients, kept as data.
-- `Limits` on input; linear scans; no I/O, no panics on any input.
+- Outlook's divider is a tail only with the header block of the quoted message under it; a forwarded message (Gmail, Thunderbird, Apple Mail) has no tail; a line of its own above an introduction is never folded with it; markup that renders nothing before a quote does not count as something written.
+- `Language` is read through getters (`name`, `phrases`, `dividers`, `headers`, `example`).
+- `Limits` on input; linear scans; no I/O, no panics on any input; the nesting depth is held to 512.
 
 [Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-quote-v0.1.0...HEAD
 [0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/email-quote-v0.1.0

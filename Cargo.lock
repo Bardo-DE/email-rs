@@ -847,6 +847,7 @@ dependencies = [
 name = "email-quote"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "toml",
 ]
 

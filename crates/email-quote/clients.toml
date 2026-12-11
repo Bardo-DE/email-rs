@@ -1,9 +1,10 @@
-# What mail clients write into the HTML of a reply, read by `html_tail` (build.rs writes this file
-# into the crate as tables). Class names and ids are matched exactly, as written.
+# What mail clients write into the HTML and the text of a reply, read by `html_tail` and
+# `text_tail` (build.rs writes this file into the crate as tables, and checks it: unknown keys,
+# a class or an id with a space, a title that is not lower case all fail the build). Class names
+# and ids are matched exactly, as written.
 
-# Classes on the block round the message a reply quotes (Gmail, Yahoo, Proton Mail, Thunderbird's
-# forward).
-quote_classes = ["gmail_quote", "yahoo_quoted", "protonmail_quote", "moz-forward-container"]
+# Classes on the block round the message a reply quotes (Gmail, Yahoo, Proton Mail).
+quote_classes = ["gmail_quote", "yahoo_quoted", "protonmail_quote"]
 
 # Classes on the line that introduces a quote (Gmail, Thunderbird). Such a line is an
 # introduction whatever words it holds.
@@ -12,3 +13,22 @@ attribution_classes = ["gmail_attr", "moz-cite-prefix"]
 # Ids Outlook puts on the header over the message a reply quotes, which the quoted message follows
 # as siblings rather than inside.
 outlook_ids = ["divRplyFwdMsg", "appendonsend"]
+
+# Classes on the block round a message that is forwarded (Thunderbird). A forwarded message is
+# the payload of the mail, not a quote of it: no tail is found.
+forward_classes = ["moz-forward-container"]
+
+# The lower-case titles Gmail ("---------- Forwarded message ---------") and Thunderbird
+# ("-------- Forwarded Message --------") write between dashes over a forwarded message, in the
+# languages of Gmail's interface that this list is sure of. Outlook is not here: it writes the
+# same "Original Message" divider over a reply and over a forward, and cannot be told apart.
+forward_titles = [
+    "forwarded message",
+    "weitergeleitete nachricht",
+    "message transféré",
+    "mensaje reenviado",
+]
+
+# Whole lines (lower case, ending in the colon) that Apple Mail writes over a forwarded message,
+# which it then quotes.
+forward_lines = ["begin forwarded message:"]
