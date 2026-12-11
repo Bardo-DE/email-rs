@@ -1052,6 +1052,51 @@ fn a_from_inside_the_signed_part_that_the_certificate_names_replaces_the_outer()
     assert_eq!(read::parse(&opened.message).unwrap().to, [BOB]);
 }
 
+/// Under a good signature only the author's own fields replace the outer ones: trace and policy
+/// fields inside (`Authentication-Results`, `List-Unsubscribe`) do not, `Date` and `References`
+/// do.
+#[test]
+fn only_the_authors_fields_replace_the_outer_ones_under_a_good_signature() {
+    let outer = format!(
+        "{}Authentication-Results: outer.test; dkim=pass\r\n\
+         List-Unsubscribe: <mailto:outer@example.test>\r\nReferences: <outer-ref@example.test>\r\n",
+        head()
+    );
+    let content = format!(
+        "From: Alice <{ALICE}>\r\nDate: Fri, 25 Sep 2026 10:00:00 +0000\r\n\
+         References: <inner-ref@example.test>\r\n\
+         Authentication-Results: inner.test; dkim=pass\r\n\
+         List-Unsubscribe: <mailto:inner@example.test>\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\nInside.\r\n"
+    );
+    let opened = opened_by(&opaque_signed(&outer, content.as_bytes()), &[], &anchors());
+    assert!(
+        matches!(opened.verification, Verification::Good { .. }),
+        "{:?}",
+        opened.verification
+    );
+    let shown = String::from_utf8_lossy(&opened.message).into_owned();
+    assert!(
+        shown.contains("outer.test") && !shown.contains("inner.test"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("mailto:outer@example.test") && !shown.contains("mailto:inner@example.test"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("inner-ref@example.test") && !shown.contains("outer-ref@example.test"),
+        "{shown}"
+    );
+    assert!(shown.contains("25 Sep 2026 10:00:00"), "{shown}");
+    assert!(
+        opened
+            .protected_headers
+            .iter()
+            .any(|(name, _)| name == "Authentication-Results")
+    );
+}
+
 /// H2: CBC with no tag re-wrapped as authenticated-enveloped data was labelled authenticated.
 #[test]
 fn cbc_inside_authenticated_enveloped_data_is_refused() {

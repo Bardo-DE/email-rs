@@ -735,6 +735,52 @@ fn a_certification_or_revocation_by_another_key_does_not_stop_a_key_being_read()
     assert!(is_good(&verdict(&signed_at(&alice, 5), read, 20)));
 }
 
+/// A direct key signature made by `forger` that says `target` made it: its issuer is `target`'s
+/// primary key, and it does not verify.
+fn forged_self_signature(forger: &SecretKey, target: &SignedPublicKey) -> Signature {
+    let primary = &forger.inner.primary_key;
+    let mut config = SignatureConfig::from_key(&mut rng(9), primary, SignatureType::Key).unwrap();
+    config.hashed_subpackets = [
+        SubpacketData::SignatureCreationTime(stamp(10)),
+        SubpacketData::IssuerFingerprint(target.primary_key.fingerprint()),
+    ]
+    .into_iter()
+    .map(|data| Subpacket::regular(data).unwrap())
+    .collect();
+    config.unhashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::IssuerKeyId(
+            target.primary_key.legacy_key_id(),
+        ))
+        .unwrap(),
+    ];
+    config
+        .sign_key(primary, &Password::empty(), &target.primary_key)
+        .unwrap()
+}
+
+#[test]
+fn a_forged_self_signature_is_dropped_and_does_not_make_the_key_unreadable() {
+    let (alice, mallory) = (
+        key(),
+        generate("Mallory <m@example.test>", at(0), &mut rng(2)).unwrap(),
+    );
+    let mut public = alice.inner.to_public_key();
+    let forged = forged_self_signature(&mallory, &public);
+    public.details.direct_signatures.push(forged.clone());
+    public.details.revocation_signatures.push(forged.clone());
+    let read = read_back(&public);
+    assert!(!read.is_revoked());
+    assert_eq!(read.emails(), ["ann@example.test"]);
+    assert!(read.can_encrypt_at(at(20)));
+    // A user id vouched for only by a forgery is dropped, and a key with nothing valid is refused.
+    let mut bare = public.clone();
+    bare.details.users.clear();
+    bare.details.direct_signatures = vec![forged];
+    bare.details.user_attributes.clear();
+    bare.details.revocation_signatures.clear();
+    assert!(read_keys(&bare.to_bytes().unwrap(), &Limits::default()).is_err());
+}
+
 #[test]
 fn a_key_with_more_than_max_items_signatures_of_its_own_is_refused() {
     let secret = key();
@@ -869,6 +915,79 @@ fn an_inner_from_the_signer_names_replaces_the_outer_one() {
     let shown = String::from_utf8_lossy(&opened.message);
     assert!(shown.contains("ann@example.test"), "{shown}");
     assert!(!shown.contains("relay@example.test"), "{shown}");
+}
+
+#[test]
+fn only_the_authors_fields_replace_the_outer_ones_under_a_good_signature() {
+    let (ann, bob) = (
+        key(),
+        generate("Bob <bob@example.test>", at(0), &mut rng(3)).unwrap(),
+    );
+    let text = String::from_utf8(message())
+        .unwrap()
+        .replace(
+            "Subject: Hi\r\n",
+            "Subject: Hi\r\nAuthentication-Results: inner.test; dkim=pass\r\n\
+             List-Unsubscribe: <mailto:inner@example.test>\r\n\
+             References: <inner-ref@example.test>\r\n",
+        )
+        .replace("17:00:00", "17:00:01");
+    let protected = [
+        "From",
+        "Date",
+        "Authentication-Results",
+        "List-Unsubscribe",
+        "References",
+    ];
+    let sealed = sign_and_encrypt(
+        text.as_bytes(),
+        &Unlocking::new(ann.clone(), ""),
+        &[bob.public(), ann.public()],
+        at(0),
+        &Options::default().with_protected_headers(&protected),
+        &mut rng(5),
+    )
+    .unwrap();
+    // What a relay wrote outside: each field is replaced once, the first occurrence being the outer.
+    let tampered = String::from_utf8(sealed)
+        .unwrap()
+        .replacen(
+            "Authentication-Results: inner.test",
+            "Authentication-Results: outer.test",
+            1,
+        )
+        .replacen(
+            "<mailto:inner@example.test>",
+            "<mailto:outer@example.test>",
+            1,
+        )
+        .replacen("<inner-ref@example.test>", "<outer-ref@example.test>", 1)
+        .replacen("17:00:01", "16:00:00", 1);
+    let parsed = MessageParser::new().parse(tampered.as_bytes()).unwrap();
+    let keys = Keys::new(vec![ann.public()], vec![Unlocking::new(bob, "")], at(0));
+    let opened = open(parsed.root(), &keys, &Limits::default())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(opened.verification, Verification::Good { .. }));
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(
+        shown.contains("Authentication-Results: outer.test"),
+        "{shown}"
+    );
+    assert!(!shown.contains("inner.test"), "{shown}");
+    assert!(shown.contains("mailto:outer@example.test"), "{shown}");
+    assert!(!shown.contains("mailto:inner@example.test"), "{shown}");
+    assert!(shown.contains("inner-ref@example.test"), "{shown}");
+    assert!(
+        shown.contains("17:00:01") && !shown.contains("16:00:00"),
+        "{shown}"
+    );
+    assert!(
+        opened
+            .protected_headers
+            .iter()
+            .any(|(name, _)| name == "Authentication-Results")
+    );
 }
 
 /// `plaintext` encrypted to `bob`'s subkey as an OpenPGP message, with nothing else in it.

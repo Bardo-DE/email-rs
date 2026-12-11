@@ -9,7 +9,9 @@
 //! delimiter (RFC 1847 section 2.1, RFC 3156 section 5). New bytes, the decrypted plaintext and
 //! the content of a signed part, are read with the one [`parser`] this crate configures.
 
-use crate::wire::{AUTOCRYPT_GOSSIP, CRLF, MIME_VERSION_FIELD, PLAIN, PROTOCOL, TEXT};
+use crate::wire::{
+    AUTOCRYPT_GOSSIP, CRLF, MIME_VERSION_FIELD, PLAIN, PROTOCOL, REPLACEABLE_FIELDS, TEXT,
+};
 use crate::{Error, Format, Limit, Limits, Result};
 use mail_parser::{
     Header, HeaderForm, HeaderName, Headers, MessageParser, MessagePart, MessageRef, PartFlags,
@@ -339,7 +341,9 @@ pub(crate) struct Shown {
 ///
 /// `signer` is `Some` only under a good signature that covers `content`, and holds the addresses
 /// (lower-case) the signer's certificate or key names. A field the content entity carries (a
-/// protected header) replaces the outer one of the same name only then, and for the fields that
+/// protected header) replaces the outer one of the same name only then, only for the fields in
+/// [`REPLACEABLE_FIELDS`] (never trace or policy fields such as `Received`,
+/// `Authentication-Results` or `List-*`), and for the fields that
 /// name people (`From`, `Sender`, `Reply-To`, `To`, `Cc`) only when the content's `From` is one
 /// field of one mailbox that is among those addresses: a good signature proves who signed, not
 /// that the headers the signed content claims are theirs, so a signer who can name only
@@ -390,7 +394,12 @@ pub(crate) fn shown(
     let replaces = |field: &Field<'_>| {
         field.is_content()
             || field.is_named(&HeaderName::Subject)
-            || (signer.is_some() && (from_named || !identity(field)))
+            || (signer.is_some()
+                && if identity(field) {
+                    from_named
+                } else {
+                    REPLACEABLE_FIELDS.iter().any(|name| field.is_called(name))
+                })
     };
     let carried: Vec<&str> = inner_fields
         .iter()

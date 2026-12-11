@@ -133,16 +133,19 @@ pub mod features {}
 /// # OpenPGP key standing
 ///
 /// What a key says about itself is in its self-signatures, and the newest one wins. Every
-/// self-signature was verified when the key was read, so a key whose user ids or subkeys are not
-/// bound by its own signatures is refused at [`read_keys`](crate::openpgp::read_keys), not
-/// half-trusted.
+/// self-signature was verified when the key was read: one that claims the key as its issuer and
+/// does not verify (a forgery, or damage) is dropped, like a third party's, and does not make
+/// the key unreadable; a user id or subkey left with no valid binding is dropped with it, and a
+/// key with no valid self-binding at all is refused at
+/// [`read_keys`](crate::openpgp::read_keys), not half-trusted.
 ///
 /// Only the key's own signatures are read. A signature on a user id or subkey that another key
 /// made (a third party's certification, the web of trust's signatures a keyserver collects) is
 /// dropped when the key is read, unread, rather than making the key unreadable; a user id left
 /// with none of its own is dropped with them. A revocation by a designated revoker (a revocation
 /// key subpacket, deprecated by RFC 9580) is such a signature: designated revokers are not
-/// supported, and only the key's own revocation holds. A signature made with MD5 or RIPEMD-160
+/// supported, and only the key's own revocation holds, so a key revoked only by its designated
+/// revoker reads as not revoked (this fails open). A signature made with MD5 or RIPEMD-160
 /// is not read either; SHA-1 self-signatures are, which is how most old keys are bound. A key is
 /// also bounded in size: at most [`Limits::max_items`](crate::Limits::max_items) user ids, user
 /// attributes, subkeys, and signatures of its own in all.
@@ -239,7 +242,9 @@ pub mod defaults {}
 ///   use RSA decryption in this crate for ciphertexts you did not expect, and do not report to
 ///   the sender how long a step took or which failed. The reasons this crate gives do not: a key
 ///   that does not unwrap, a key of the wrong size, padding that does not decode and a tag that
-///   does not hold are all [`Damaged`](crate::smime::UnreadableReason::Damaged). RSA signing
+///   does not hold are all [`Damaged`](crate::smime::UnreadableReason::Damaged); the reason
+///   is the same, the time taken is not (a key that does not unwrap returns before the content
+///   is decrypted, and the `rsa` crate's PKCS#1 v1.5 decryption is not constant time). RSA signing
 ///   (S/MIME) is blinded with the random number generator it is given, which closes the timing
 ///   channel of the same advisory for signatures; decryption is not blinded, because opening a
 ///   message takes no random number generator to blind it with.
@@ -271,6 +276,11 @@ pub mod defaults {}
 ///   authenticated. A failed tag and CBC padding that does not decode are both
 ///   [`Damaged`](crate::smime::UnreadableReason::Damaged), as is every other failure once the
 ///   content key is looked for: the reason is no oracle.
+///   *Timing is not the same as the reason*: a key that does not unwrap returns before the
+///   content is decrypted, and the `rsa` crate's PKCS#1 v1.5 decryption is not constant time, so
+///   the time of an attempt can tell failures apart. A caller that lets an attacker time many
+///   decryptions should not rely on the reason being alike (the caveat of the Marvin note
+///   above).
 /// - OpenPGP: only the integrity-protected packet (SEIPD, RFC 9580 section 5.13) is decrypted.
 ///   Its modification detection code is checked as the content is read to its end, and a failure
 ///   is [`UnreadableReason::Content`](crate::openpgp::UnreadableReason::Content). The obsolete
@@ -347,8 +357,13 @@ pub mod defaults {}
 ///   the reader would see it as the sender's. Otherwise whoever holds the recipient's public key
 ///   could encrypt a message that claims any `From`, and without a good signature the outer
 ///   fields stay in every case.
-/// - The other fields (`Date`, `Message-ID`, `In-Reply-To`, `References`, and the rest) replace
-///   under any good signature that covers the entity. `Subject` also replaces without one: the
+/// - `Date`, `Message-ID`, `In-Reply-To`, `References`, `Keywords` and `Comments` replace under
+///   any good signature that covers the entity. Nothing else does: trace and policy fields a
+///   signer could forge to steer the reader (`Received`, `Return-Path`,
+///   `Authentication-Results`, `ARC-*`, `DKIM-Signature`, `List-*`, `Resent-*`,
+///   `Mail-Reply-To`, `Mail-Followup-To`, `Disposition-Notification-To`, `BIMI-*`, `X-*`, and
+///   so on) keep the outer value even under a good signature, and are only listed in
+///   `protected_headers`. `Subject` also replaces without a signature: the
 ///   outer header hides it on purpose (`...`) and it names nobody, so it is shown from inside
 ///   an encrypted part whether or not a signature covers it.
 ///
@@ -447,6 +462,9 @@ pub mod security {}
 ///   by an RSA key past [`Limits::rsa_bits`](crate::Limits::rsa_bits) (the RSA implementation
 ///   reads at most 4096 bits) is
 ///   [`BadSignature::Unsupported`](crate::smime::BadSignature::Unsupported), not a forgery.
+///   With the default `rsa_bits` (2048 to 4096) a message signed with a 1024-bit certificate
+///   therefore reads as that, not as a bad signature; [`Limits::with_rsa_bits`](crate::Limits::with_rsa_bits)
+///   lowers the floor for a caller that accepts such keys.
 ///   RSAES-OAEP is read with SHA-1 or SHA-2 hashes and MGF1; the label is taken as empty, as
 ///   S/MIME has it.
 /// - **CMS compressed data (RFC 3274)** and other CMS content types than signed, enveloped,

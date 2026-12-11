@@ -24,6 +24,21 @@ pub(crate) const MIME_VERSION_FIELD: &str = "MIME-Version: 1.0\r\n";
 /// `Autocrypt-Gossip` (Autocrypt Level 1, "Key Gossip"); not a name `mail-parser` knows.
 pub(crate) const AUTOCRYPT_GOSSIP: &str = "Autocrypt-Gossip";
 
+/// The header fields a protected header may replace the outer one of, under a good signature
+/// (RFC 9788 section 4.1): what the author wrote and a reader may be shown instead. Every other
+/// field is trace or policy added on the way (`Received`, `Authentication-Results`, `List-*`,
+/// `Resent-*`, `DKIM-Signature`, `ARC-*`, `BIMI-*`, `X-*`, ...) and an inner copy of it is only
+/// reported, never shown in its place. `Subject` is here too, and also replaces without one.
+pub(crate) const REPLACEABLE_FIELDS: [&str; 7] = [
+    "Subject",
+    "Date",
+    "Message-ID",
+    "In-Reply-To",
+    "References",
+    "Keywords",
+    "Comments",
+];
+
 /// The `protocol` parameter of `multipart/signed` and `multipart/encrypted` (RFC 1847 sections
 /// 2.1 and 2.2).
 pub(crate) const PROTOCOL: &str = "protocol";

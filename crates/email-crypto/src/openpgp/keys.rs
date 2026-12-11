@@ -22,7 +22,8 @@ use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::Signature;
 use pgp::ser::Serialize as _;
 use pgp::types::{
-    CompressionAlgorithm, KeyDetails, Password, PublicParams, Timestamp as PgpTimestamp,
+    CompressionAlgorithm, KeyDetails, Password, PublicParams, Tag, Timestamp as PgpTimestamp,
+    VerifyingKey,
 };
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -455,7 +456,7 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
     let (read, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
     read.into_iter().try_fold(keys, |mut keys, key| {
         limits.check_items(keys.len() + 1)?;
-        let key = own_signatures(key.map_err(pgp_error)?, limits)?;
+        let key = valid_signatures(own_signatures(key.map_err(pgp_error)?, limits)?);
         match &key {
             PublicOrSecret::Public(inner) => rsa_bits_of_public(inner, limits)?,
             PublicOrSecret::Secret(inner) => rsa_bits_of_secret(inner, limits)?,
@@ -599,6 +600,96 @@ fn own_signatures(key: PublicOrSecret, limits: &Limits) -> Result<PublicOrSecret
             PublicOrSecret::Secret(inner)
         }
     })
+}
+
+/// Whether `signature` binds `subkey` to `primary`, as a signature of the primary: a subkey
+/// binding or revocation that verifies, and for a binding of a signing subkey the subkey's
+/// embedded back signature too (RFC 9580 section 5.2.1.2), as rPGP's own check asks.
+fn binding_holds<K>(signature: &Signature, primary: &pgp::packet::PublicKey, subkey: &K) -> bool
+where
+    K: VerifyingKey + pgp::ser::Serialize,
+{
+    signature.verify_subkey_binding(primary, subkey).is_ok()
+        && (signature.typ() != Some(pgp::packet::SignatureType::SubkeyBinding)
+            || !signature.key_flags().sign()
+            || signature
+                .embedded_signature()
+                .is_some_and(|back| back.verify_primary_key_binding(subkey, primary).is_ok()))
+}
+
+/// `details` with only the signatures that verify as `primary`'s own: a statement a key makes
+/// about itself that does not hold is dropped, as a third party's is, and does not make the key
+/// unreadable. A user id or attribute left with none is dropped. What is left is checked as a
+/// whole by [`PublicOrSecret::verify_bindings`], which refuses a key with no valid
+/// self-signature at all.
+fn keep_valid_details(details: &mut SignedKeyDetails, primary: &pgp::packet::PublicKey) {
+    details
+        .revocation_signatures
+        .retain(|signature| signature.verify_key(primary).is_ok());
+    details
+        .direct_signatures
+        .retain(|signature| signature.verify_key(primary).is_ok());
+    for user in &mut details.users {
+        let id = &user.id;
+        user.signatures.retain(|signature| {
+            signature
+                .verify_certification(primary, Tag::UserId, id)
+                .is_ok()
+        });
+    }
+    details.users.retain(|user| !user.signatures.is_empty());
+    for attribute in &mut details.user_attributes {
+        let attr = &attribute.attr;
+        attribute.signatures.retain(|signature| {
+            signature
+                .verify_certification(primary, Tag::UserAttribute, attr)
+                .is_ok()
+        });
+    }
+    details
+        .user_attributes
+        .retain(|attribute| !attribute.signatures.is_empty());
+}
+
+/// `key` with the signatures that do not verify as the primary key's own taken off (see
+/// [`keep_valid_details`]), and the subkeys left with no binding.
+fn valid_signatures(key: PublicOrSecret) -> PublicOrSecret {
+    match key {
+        PublicOrSecret::Public(mut inner) => {
+            keep_valid_details(&mut inner.details, &inner.primary_key);
+            let primary = &inner.primary_key;
+            for sub in &mut inner.public_subkeys {
+                let subkey = &sub.key;
+                sub.signatures
+                    .retain(|signature| binding_holds(signature, primary, subkey));
+            }
+            inner
+                .public_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            PublicOrSecret::Public(inner)
+        }
+        PublicOrSecret::Secret(mut inner) => {
+            keep_valid_details(&mut inner.details, inner.primary_key.public_key());
+            let primary = inner.primary_key.public_key();
+            for sub in &mut inner.public_subkeys {
+                let subkey = &sub.key;
+                sub.signatures
+                    .retain(|signature| binding_holds(signature, primary, subkey));
+            }
+            inner
+                .public_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            for sub in &mut inner.secret_subkeys {
+                let subkey = sub.key.public_key();
+                sub.signatures
+                    .retain(|signature| binding_holds(signature, primary, subkey));
+            }
+            inner
+                .secret_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            PublicOrSecret::Secret(inner)
+        }
+    }
 }
 
 /// The armored blocks in `bytes`, each from its `-----BEGIN PGP` line to its `-----END PGP`
