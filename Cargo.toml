@@ -18,7 +18,6 @@ repository = "https://github.com/Bardo-DE/email-rs"
 rust-version = "1.98"
 
 [workspace.dependencies]
-email-headers = { path = "crates/email-headers", version = "0.1.0" }
 # One parser generation: ammonia 4.2.x is on html5ever 0.40.x.
 ammonia = ">=4.2.6, <4.3"
 # Pinned to ammonia's own: email-sanitize reads what ammonia wrote with the same parser
