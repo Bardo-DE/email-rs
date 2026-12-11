@@ -122,7 +122,7 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! | --- | --- | --- |
-//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §2.2, §2.5, §2.7 | Reads one `Authentication-Results` field: authserv-id (a host name of LDH labels), `authres-version` (only 1), the SPF, DKIM and DMARC results and the domain each was about, result words (with SPF's older `hardfail`). Comments and folding are removed first; white space around `=` is accepted after the method only, not in `ptype.property=value`. Two SPF or two DMARC results that differ are none. | partial: other methods and properties (`reason`, `policy.*`, ...) are skipped |
+//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §2.2, §2.5, §2.7 | Reads one `Authentication-Results` field: authserv-id (a host name of LDH labels), `authres-version` (only 1), the SPF, DKIM and DMARC results and the domain each was about, result words (with SPF's older `hardfail`). Comments and folding are removed first; white space around `=` is accepted after the method only, not in `ptype.property=value`. Two SPF or two DMARC results about the same property that differ are none (an `smtp.mailfrom` result and an `smtp.helo` result may differ; the `smtp.mailfrom` one is reported). | partial: other methods and properties (`reason`, `policy.*`, ...) are skipped |
 //! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §5, §7.1 | The trust rule: a field is read only when its authserv-id is one the caller names ([`Trusted`]), as a domain or exactly; the topmost such field only. [`Trusted::Unverified`] reads the topmost field with nothing verified, and the result says so ([`AuthenticationResults::basis`]). | implemented |
 //! | [RFC 7208](https://www.rfc-editor.org/rfc/rfc7208), [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376), [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489) | Only the results a server reports in `Authentication-Results`, and the DMARC alignment fact `header.from` against the `From` domain ([`AuthenticationResults::dmarc_passed_for`], [`AuthenticationResults::dmarc_passes`]); no single `From` means no domain. | partial: nothing is verified here |
 //! | [RFC 2369](https://www.rfc-editor.org/rfc/rfc2369) §3.2, §3.4 | `List-Unsubscribe` and `List-Post`: bracketed URI lists (and one bare URI), `mailto:` with exactly one address ([`ListMailto`]), `https:`, `http:` (no credentials); `NO` for `List-Post`. | partial: `List-Help`, `-Subscribe`, `-Owner`, `-Archive` are not read |
@@ -204,8 +204,10 @@
 //!   [`AuthenticationResults::basis`] records it. Use [`Trusted::authserv_ids`] (the provider's
 //!   domains) or [`Trusted::exact_authserv_ids`] (its exact names) when you can name the
 //!   provider; an authserv-id that is no host name is never trusted.
-//! - **Two differing SPF results, or two differing DMARC results, in the trusted field are
-//!   none.** Which holds cannot be known, so the answer is never a pass. DKIM keeps every result
+//! - **Two differing SPF results about the same property, or two differing DMARC results, in
+//!   the trusted field are none.** Which holds cannot be known, so the answer is never a pass.
+//!   An SPF result about `smtp.mailfrom` and one about `smtp.helo` are about different things
+//!   (RFC 8601 §2.7.2) and may differ: the `smtp.mailfrom` result is the one reported. DKIM keeps every result
 //!   in `dkim_results`; its primary result is the first pass if there is one (several
 //!   signatures are normal), else the first.
 //! - **A read-receipt request to more than four addresses is no request.** The RFC sets no

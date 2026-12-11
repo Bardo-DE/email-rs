@@ -9,8 +9,8 @@
 //! parsed here by html5ever's tree builder, the one ammonia uses (a fragment in a `div`, the
 //! default options), into a [`TreeSink`] that keeps no content: only which element is whose
 //! child, so that the depth is the real tree's. The markup is fed in chunks, and after each one
-//! the parse stops and is refused if it has built more elements than the markup is long
-//! (`Limit::Elements`) or nested deeper than [`Limits::max_depth`] (`Limit::Depth`). The work done
+//! the parse stops and is refused if it has built more elements than four for each byte of
+//! the markup (and a little over; `Limit::Elements`) or nested deeper than [`Limits::max_depth`] (`Limit::Depth`). The work done
 //! before a refusal is the work of at most one more chunk, so a message built to make the parser
 //! spend quadratic time is refused after a few kilobytes of it.
 //!
@@ -32,14 +32,22 @@ use std::cell::RefCell;
 /// square of this, not of the message.
 const CHUNK: usize = 4096;
 
-/// How many elements a message may build beyond one for each byte of it: the document's own
-/// root and the context element, and the few a short message implies (`<table>` makes a `tbody`).
+/// How many elements a message may build for each byte of it. Real mail repairs its markup by
+/// reconstructing unclosed formatting elements (`<font>`, `<b>`) in front of the text of every
+/// block, so a sloppy newsletter builds a few elements per short block; four per byte is far
+/// above that and far below what the quadratic attacks build.
+const ELEMENTS_PER_BYTE: usize = 4;
+
+/// How many elements a message may build beyond [`ELEMENTS_PER_BYTE`]: the document's own root
+/// and the context element, and the few a short message implies (`<table>` makes a `tbody`).
 const ELEMENT_SLACK: usize = 256;
 
-/// The most nodes the counter will hold, whatever the budget: its links are 32 bits.
-const NODE_CAP: usize = 1 << 31;
+/// The most elements the counter will hold, whatever the budget, so that the memory of the count
+/// is bounded (about 40 bytes for each: some 300 MB) and not four for each byte of a 16 MiB
+/// message. Ordinary mail of that size builds far fewer.
+const ELEMENT_CAP: usize = 1 << 23;
 
-/// Refuse `html` whose parse builds more elements than it has bytes (and a little over), or
+/// Refuse `html` whose parse builds more elements than four for each byte (and a little over), or
 /// nests them deeper than `limits.max_depth()`.
 ///
 /// # Errors
@@ -48,7 +56,11 @@ const NODE_CAP: usize = 1 << 31;
 /// element count, if it is), [`Limit::Elements`] when it has more elements than the budget.
 pub(crate) fn check(html: &str, limits: &Limits) -> Result<()> {
     let max_depth = limits.max_depth();
-    let budget = html.len().saturating_add(ELEMENT_SLACK).min(NODE_CAP);
+    let budget = html
+        .len()
+        .saturating_mul(ELEMENTS_PER_BYTE)
+        .saturating_add(ELEMENT_SLACK)
+        .min(ELEMENT_CAP);
     let mut parser = parse_fragment(
         Counter::default(),
         ParseOpts::default(),
@@ -104,6 +116,9 @@ struct Node {
     /// The depth when it was attached: right for the node, stale for what was under it if the
     /// tree was rearranged since. The exact depth is read from the links.
     depth: u32,
+    /// A MathML `annotation-xml` whose `encoding` marks it an HTML integration point, which
+    /// the tree builder asks the sink for: it decides whether markup inside parses as HTML.
+    integration_point: bool,
 }
 
 impl Node {
@@ -117,6 +132,7 @@ impl Node {
             next: NIL,
             contents: NIL,
             depth: 0,
+            integration_point: false,
         }
     }
 }
@@ -432,7 +448,10 @@ impl TreeSink for Counter {
     ) -> Handle {
         let mut arena = self.arena.borrow_mut();
         arena.elements = arena.elements.saturating_add(1);
-        let at = arena.add(Node::new(Kind::Element));
+        let mut element = Node::new(Kind::Element);
+        // Recorded at creation, as ammonia's own tree does: later attributes do not change it.
+        element.integration_point = flags.mathml_annotation_xml_integration_point;
+        let at = arena.add(element);
         if flags.template {
             let mut fragment = Node::new(Kind::Fragment);
             fragment.parent = at;
@@ -518,6 +537,16 @@ impl TreeSink for Counter {
             .borrow_mut()
             .reparent_children(node.at, new_parent.at);
     }
+
+    /// Without this the tree builder reads every `annotation-xml` as no integration point and
+    /// builds a different tree from ammonia's (markup in `<annotation-xml encoding="text/html">`
+    /// nests as HTML there), so the bound would not be on the tree that is cleaned.
+    fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
+        self.arena
+            .borrow()
+            .node(target.at)
+            .is_some_and(|it| it.integration_point)
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +595,97 @@ mod tests {
         let html = format!("<template>{}</template>", "<div>".repeat(40));
         assert_eq!(refused(&html, 100), None);
         assert_eq!(refused(&html, 10), Some(Limit::Depth));
+    }
+
+    /// What ammonia's own tree holds, by reasoning from the spec, as `ammonia::rcdom` is not
+    /// public without `--cfg ammonia_unstable` and no `markup5ever_rcdom` is in the lock file:
+    /// the depth of each markup (the root the fragment parse adds not counted), and that the
+    /// counter agrees both with a limit at that depth and with one below it.
+    #[test]
+    fn the_counted_tree_is_the_one_the_spec_builds() {
+        let cases: [(&str, usize); 15] = [
+            // An annotation-xml with an HTML encoding is an integration point: the section and
+            // the div are children of it, however the encoding is spelled.
+            (
+                r#"<math><annotation-xml encoding="text/html"><section><div>"#,
+                4,
+            ),
+            (
+                r#"<math><annotation-xml encoding="TEXT/HTML"><section><div>"#,
+                4,
+            ),
+            (
+                r#"<math><annotation-xml x=y encoding="Application/XHTML+xml"><div>"#,
+                3,
+            ),
+            // Any other encoding is not: the div breaks out of the math and sits at the top, and
+            // the deepest branch is the math and its annotation-xml, left behind.
+            (r#"<math><annotation-xml encoding="text/plain"><div>"#, 2),
+            ("<math><annotation-xml><div>", 2),
+            ("<svg><foreignObject><div><p>x", 4),
+            ("<svg><desc><div>", 3),
+            ("<template><div><p>x</p></div></template>", 3),
+            ("<table><tr><td>x", 4),
+            ("<table><td><table><td>x", 8),
+            // A formatting element reopened after its end tag does not nest.
+            ("<b><i></b>x</i>", 2),
+            ("<select><option>a<option>b</select>", 2),
+            // Scripting is on, as in ammonia's parser: a noscript holds text.
+            ("<noscript><div><div>x</div></div></noscript>", 1),
+            ("<p>a<p>b<p>c", 1),
+            ("plain", 0),
+        ];
+        for (html, depth) in cases {
+            assert_eq!(refused(html, depth), None, "at {depth}: {html}");
+            if depth > 0 {
+                assert_eq!(
+                    refused(html, depth - 1),
+                    Some(Limit::Depth),
+                    "below {depth}: {html}"
+                );
+            }
+        }
+    }
+
+    /// The sender's sections inside an annotation-xml that is an HTML integration point nest
+    /// for real, and a div in them does not break out of it; a counter blind to that sees a
+    /// flat tree here.
+    #[test]
+    fn markup_nested_through_annotation_xml_is_refused_by_depth() {
+        let unit = format!(
+            r#"<math><annotation-xml encoding="text/html">{}<div>"#,
+            "<section>".repeat(128)
+        );
+        let html = unit.repeat(128);
+        assert_eq!(refused(&html, 256), Some(Limit::Depth));
+        assert_eq!(refused(&html, 1000), Some(Limit::Depth));
+        // The same with an encoding that is no integration point breaks out of the math each
+        // round: no deeper than the rounds and one unit's own nesting.
+        assert_eq!(
+            refused(&html.replace("text/html", "text/plain"), 1000),
+            None
+        );
+    }
+
+    /// Mail that is sloppy but ordinary is inside the element budget: ten formatting elements
+    /// left open in a paragraph are rebuilt in front of the text of each next paragraph, eleven
+    /// elements for the eight bytes of `</p><p>x`, more than one for each byte.
+    #[test]
+    fn sloppy_formatting_rebuilt_in_every_block_is_inside_the_budget() {
+        let mut html = String::from("<p>");
+        for tag in [
+            "b", "i", "u", "em", "strong", "font", "small", "big", "s", "strike",
+        ] {
+            html.push_str(&format!("<{tag}>"));
+        }
+        html.push_str(&"</p><p>x".repeat(2000));
+        assert_eq!(refused(&html, 256), None);
+        let sparse = format!(
+            "{}{}",
+            &html[..html.len() - 2000 * 8],
+            "</p><div>x</div>".repeat(2000)
+        );
+        assert_eq!(refused(&sparse, 256), None);
     }
 
     #[test]

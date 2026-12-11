@@ -14,7 +14,7 @@ The first release.
 
 - An allowlist HTML sanitizer for email on ammonia, with remote images blocked by default and every remote fetch reported.
 - A CSS scrub for `style` attributes and `<style>` elements that drops everything that fetches, runs or escapes its frame.
-- A bound on the real parse: the markup is parsed by html5ever's own tree builder into a counting sink, in chunks, and refused (`Limit::Depth`, `Limit::Elements`) as soon as the tree is deeper than `max_depth` or has more elements than the markup has bytes, so markup that makes the parser repair its way into a quadratic tree is refused before ammonia builds it.
+- A bound on the real parse: the markup is parsed by html5ever's own tree builder into a counting sink, in chunks, and refused (`Limit::Depth`, `Limit::Elements`) as soon as the tree is deeper than `max_depth` or has more elements than four for each byte of the markup (and 256), so markup that makes the parser repair its way into a quadratic tree is refused before ammonia builds it.
 - `<style>` text ends where the HTML tokenizer ends it (`</style` and a delimiter), so a `</stylex>` in a sheet cannot leave the rest of it unscrubbed.
 - `blocked_remote()` and `remote_fetches()` count only the URLs of elements and attributes that stay in the output, and `remote_fetches()` is deduplicated in linear time.
 - `noscript` is removed with its content.

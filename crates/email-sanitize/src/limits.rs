@@ -46,7 +46,7 @@ impl Limits {
     /// can be many times what went in. This bounds what is returned and what the second pass
     /// reads. It cannot bound what the first pass builds before it is written: that is bounded by
     /// `max_input`, [`max_depth`](Limits::max_depth) and the element budget (no more elements
-    /// than the markup has bytes), which the parse is held to before ammonia runs.
+    /// than four for each byte of the markup, and 256), which the parse is held to before ammonia runs.
     #[must_use]
     pub fn max_output(&self) -> usize {
         self.max_output
@@ -58,8 +58,8 @@ impl Limits {
     /// the real depth, repairs and implied elements (a table's `tbody`) included, and not an
     /// estimate from the tags. The markup is parsed once before ammonia sees it, in chunks, and
     /// refused as soon as a chunk takes the tree past this (with [`Limit::Elements`](crate::Limit::Elements)
-    /// bounding what a parser's repair can build in the meantime: more elements than the markup
-    /// has bytes). It is read again on the markup each cleaning pass wrote. The markup returned
+    /// bounding what a parser's repair can build in the meantime: more elements than four for
+    /// each byte of the markup). It is read again on the markup each cleaning pass wrote. The markup returned
     /// is never deeper than this.
     #[must_use]
     pub fn max_depth(&self) -> usize {

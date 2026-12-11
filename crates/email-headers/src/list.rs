@@ -104,9 +104,10 @@ pub enum Unsubscribe {
         url: HttpsUrl,
     },
     /// A message to send. The list's software reads it and takes the sender off. It names
-    /// exactly one address, and its `cc` and `bcc` are not kept: leaving a list is a message to
-    /// the list's software, and a URI that asks for a copy (or a second recipient) to go to
-    /// someone else is asking the program to write to a stranger, so such a link is not offered.
+    /// exactly one address, and its `cc` and `bcc` are dropped: the link is still offered, as a
+    /// message to the list's address alone. Leaving a list is a message to the list's software,
+    /// and a copy to someone else is not part of it. A link that names a second recipient
+    /// (in its path or in `to=`) is not offered at all.
     Mailto(ListMailto),
     /// A page the person may open themselves. Shown, never fetched: see the module docs. Its
     /// URL has no credentials in it.

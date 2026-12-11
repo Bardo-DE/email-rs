@@ -117,7 +117,7 @@ pub fn languages() -> &'static [Language] {
 #[must_use]
 pub fn is_attribution(line: &str) -> bool {
     let line = line.trim();
-    if line.chars().take(LONGEST + 1).count() > LONGEST {
+    if !within_bound(line) {
         return false;
     }
     let line = normalised(line).to_lowercase();
@@ -242,12 +242,23 @@ const FINISHED: [char; 5] = ['.', '!', '?', ':', '：'];
 /// introduction no longer than a line can be.
 pub(crate) fn wrapped(half: &str, line: &str) -> bool {
     let half = half.trim();
-    line.trim_start()
-        .starts_with(|c: char| c == '<' || c.is_lowercase())
+    // Each line is held to the bound before the two are joined: the join of two long lines is
+    // never built.
+    within_bound(half)
+        && within_bound(line)
+        && line
+            .trim_start()
+            .starts_with(|c: char| c == '<' || c.is_lowercase())
         && !half.ends_with(FINISHED)
         && half.chars().any(char::is_numeric)
         && is_attribution(line)
         && is_attribution(&format!("{half} {line}"))
+}
+
+/// Whether `text`, trimmed, is no longer than an attribution line can be ([`LONGEST`] characters),
+/// read no further than the bound.
+fn within_bound(text: &str) -> bool {
+    text.trim().chars().take(LONGEST + 1).count() <= LONGEST
 }
 
 fn is_dash_rule(line: &str) -> bool {
@@ -400,6 +411,18 @@ mod tests {
     fn a_long_line_is_a_paragraph() {
         let long = format!("{} wrote:", "a ".repeat(1_000_000));
         assert!(!is_attribution(&long));
+    }
+
+    /// Neither half of a wrapped introduction may be past the bound, however the other reads:
+    /// a megabyte for a first line is refused before the two are joined.
+    #[test]
+    fn a_wrapped_introduction_is_held_to_the_bound_before_it_is_joined() {
+        let long = format!("On Mon, 3 Jun 2026 {}", "a".repeat(1_000_000));
+        assert!(!wrapped(&long, "<ada@example.test> wrote:"));
+        assert!(!wrapped(
+            "On Mon, 3 Jun 2026 at 10:00, Ada Lovelace",
+            &format!("<{}> wrote:", "a".repeat(1_000_000))
+        ));
     }
 
     /// A bidirectional mark, a zero-width space or a byte order mark at either end of a line does

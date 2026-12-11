@@ -335,6 +335,40 @@ fn nesting_inside_a_template_counts() {
     assert_eq!(limit_of(sanitizer.sanitize(&html)), Some(Limit::Depth));
 }
 
+/// An `annotation-xml` with an HTML encoding is an integration point: markup in it nests as HTML,
+/// and a div in it does not break out of the math. The parse that is counted must build that
+/// tree, or the depth bound is on a tree other than the one ammonia cleans.
+#[test]
+fn nesting_through_annotation_xml_is_refused_before_ammonia_runs() {
+    let unit = format!(
+        r#"<math><annotation-xml encoding="text/html">{}<div>"#,
+        "<section>".repeat(128)
+    );
+    let html = unit.repeat(128);
+    for css in [Css::Removed, Css::Scrubbed] {
+        assert_eq!(limit_of(sanitizer(css).sanitize(&html)), Some(Limit::Depth));
+    }
+}
+
+/// A sloppy newsletter (ten formatting elements left open, then thousands of short blocks that
+/// rebuild them) is read; the bound is on what an attack builds, not on bad markup.
+#[test]
+fn a_sloppy_newsletter_is_accepted() {
+    let open: String = [
+        "b", "i", "u", "em", "strong", "font", "small", "big", "s", "strike",
+    ]
+    .iter()
+    .map(|tag| format!("<{tag}>"))
+    .collect();
+    let blocks = format!("<p>{open}{}", "</p><p>x".repeat(2000));
+    let divs = format!("{open}{}", "<div>x</div>".repeat(2000));
+    for css in [Css::Removed, Css::Scrubbed] {
+        let sanitizer = sanitizer(css);
+        assert!(sanitizer.sanitize(&blocks).is_ok());
+        assert!(sanitizer.sanitize(&divs).is_ok());
+    }
+}
+
 #[test]
 fn the_element_limit_has_a_label_of_its_own() {
     assert_eq!(Limit::Elements.to_string(), "element count");

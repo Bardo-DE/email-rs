@@ -206,7 +206,7 @@
 //! | [`max_input`](Limits::max_input) | bytes of markup one call reads | 16 MiB | `sanitize` returns [`ErrorKind::LimitExceeded`] with [`Limit::Input`] before reading any of it |
 //! | [`max_output`](Limits::max_output) | bytes of markup written, checked on each of the two passes | 32 MiB | [`ErrorKind::LimitExceeded`] with [`Limit::Output`] |
 //! | [`max_depth`](Limits::max_depth) | element nesting of the tree the parser builds, counted before ammonia runs and on each pass's output | 256 | [`ErrorKind::LimitExceeded`] with [`Limit::Depth`] |
-//! | (none: the length of the markup) | elements the parser builds, counted with the nesting | one for each byte read, and 256 | [`ErrorKind::LimitExceeded`] with [`Limit::Elements`] |
+//! | (none: the length of the markup) | elements the parser builds, counted with the nesting | four for each byte read, and 256, and 8 Mi at most | [`ErrorKind::LimitExceeded`] with [`Limit::Elements`] |
 //! | [`max_css_depth`](Limits::max_css_depth) | nesting of brackets and functions in one run of CSS | 64 | the declaration or rule holding it is dropped; no error |
 //!
 //! [`scrub_declarations`] and [`scrub_stylesheet`] apply `max_css_depth` only.
@@ -226,14 +226,20 @@
 //! own tree builder (the one ammonia uses, with its options and context) into a sink that stores
 //! the shape of the tree and nothing of its content: which element is whose child, and how many
 //! elements there are. The markup is fed in chunks of 4 KiB, and after each chunk the parse stops
-//! and the message is refused if the tree has more elements than the markup has bytes (and 256)
+//! and the message is refused if the tree has more elements than four for each byte of the markup (and 256)
 //! ([`Limit::Elements`]), or nests deeper than `max_depth` ([`Limit::Depth`], which is also
 //! reported when a message refused for its element count is deeper than the limit). What the
 //! parser does between two checks is bounded by the square of a chunk, not of the message, so a
 //! message built to make it spend quadratic time is refused after a few kilobytes of it. Ordinary
 //! mail builds fewer elements than it has bytes by a wide margin (a tag is at least three bytes),
-//! and sloppy mail (`<b><p>x</b></p>`, `<p><b>x</p>`) rebuilds a few elements for each paragraph,
-//! not more.
+//! and sloppy mail (`<b><p>x</b></p>`, `<p><b>x</p>`, ten formatting elements left open and
+//! rebuilt in front of the text of each short block) rebuilds a few elements for each block, which
+//! the budget of four for each byte holds; the attacks build quadratically many.
+//!
+//! What is built is what ammonia's own tree builds, including the sink hooks the parser asks of
+//! it: the sink records which MathML `annotation-xml` elements are HTML integration points (an
+//! `encoding` of `text/html` or `application/xhtml+xml`, in any case), as ammonia's does,
+//! because markup inside one nests as HTML and does not break out of the math.
 //!
 //! The depth is that of the tree after the parser's repairs, read from parent links when a chunk
 //! says it may be too deep and once at the end; the document's root element the fragment parse
@@ -247,7 +253,7 @@
 //! The parser's tree builder, ammonia's walk of the tree, the serializer and the tree's drop are
 //! iterative, so a deep message does not overflow this crate's stack; the bound is for the
 //! program that reads the output (a renderer recurses with nesting) and for the time and memory
-//! the repair costs. The count itself keeps about 32 bytes for each element built, at most one for each byte of the input.
+//! the repair costs. The count itself keeps about 40 bytes for each element built, at most four for each byte of the input, and 8 Mi in all.
 //!
 //! ## The output limit
 //!
@@ -255,7 +261,7 @@
 //! `<a><div></a>` repeated is about nine times larger when it is written back. `max_output`
 //! bounds what is returned and what the second pass reads. It cannot bound what the first pass
 //! builds before it writes it; that is bounded by `max_input`, the nesting and element check
-//! (no more elements than the markup has bytes, nowhere deeper than `max_depth`), which holds the
+//! (no more elements than four for each byte of the markup, nowhere deeper than `max_depth`), which holds the
 //! parse before ammonia runs.
 //!
 //! ## Time, memory and panics
@@ -263,8 +269,8 @@
 //! - The size check reads a length. The nesting and element check is one more parse of the markup,
 //!   by the tree builder into a sink that keeps the shape of the tree, stopped at the first chunk
 //!   of 4 KiB that takes it past a bound: time that of the parser over the input, plus a read of
-//!   the parent links when a chunk may have taken it too deep, and memory about 32 bytes for each
-//!   element built (at most one for each byte of the input). It is made of the input and of what
+//!   the parent links when a chunk may have taken it too deep, and memory about 40 bytes for each
+//!   element built (at most four for each byte of the input, and 8 Mi elements). It is made of the input and of what
 //!   each of the two cleaning passes wrote. Text, comments and attributes are not kept, and the
 //!   text of a `<style>` or a `<textarea>` is text to the tree builder, so a sheet that holds
 //!   `<div>`s does not count as nesting.

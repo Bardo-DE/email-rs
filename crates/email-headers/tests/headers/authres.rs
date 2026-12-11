@@ -573,3 +573,65 @@ fn a_result_is_written_as_rfc_8601_writes_it() {
         assert_eq!(result.as_str(), word);
     }
 }
+
+/// RFC 8601: an SPF check of the envelope sender and one of the HELO name are two results about
+/// two things, and may differ; only two about the same property that differ contradict. The one
+/// reported is `smtp.mailfrom`'s.
+#[test]
+fn spf_results_about_different_properties_do_not_contradict() {
+    let spf = |fields: &str| {
+        let headers = format!("Authentication-Results: mx.provider.example; {fields}\r\n");
+        read(&message(&headers), &provider()).unwrap().spf
+    };
+    let verdict = |check: Option<Resinfo>| check.map(|c| (c.result, c.domain));
+    let pass = |domain: &str| Some((AuthResult::Pass, Some(domain.to_owned())));
+    // Either order: the envelope sender is reported.
+    assert_eq!(
+        verdict(spf(
+            "spf=fail smtp.helo=mta.sender.example; spf=pass smtp.mailfrom=sender.example"
+        )),
+        pass("sender.example")
+    );
+    assert_eq!(
+        verdict(spf(
+            "spf=pass smtp.mailfrom=sender.example; spf=fail smtp.helo=mta.sender.example"
+        )),
+        pass("sender.example")
+    );
+    // Only the HELO result: it is the one.
+    assert_eq!(
+        verdict(spf("spf=pass smtp.helo=mta.sender.example")),
+        pass("mta.sender.example")
+    );
+    // Two about the same property that differ: none.
+    assert_eq!(
+        spf("spf=pass smtp.mailfrom=sender.example; spf=fail smtp.mailfrom=sender.example"),
+        Option::None
+    );
+    assert_eq!(
+        spf("spf=pass smtp.mailfrom=sender.example; spf=pass smtp.mailfrom=evil.example"),
+        Option::None
+    );
+    assert_eq!(
+        spf(
+            "spf=pass smtp.helo=a.example; spf=fail smtp.helo=a.example; spf=pass smtp.mailfrom=sender.example"
+        ),
+        Option::None
+    );
+    // One that names no property may be about either: it must agree with the other.
+    assert_eq!(
+        spf("spf=pass; spf=fail smtp.mailfrom=sender.example"),
+        Option::None
+    );
+}
+
+/// DMARC is about `header.from` alone: two results differ, or they do not.
+#[test]
+fn two_dmarc_results_about_header_from_that_differ_are_none() {
+    let headers = "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example;\r\n \
+                   dmarc=fail header.from=sender.example\r\n";
+    assert_eq!(
+        read(&message(headers), &provider()).unwrap().dmarc,
+        Option::None
+    );
+}

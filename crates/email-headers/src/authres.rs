@@ -279,8 +279,11 @@ pub struct AuthenticationResults {
     /// Who wrote it: the field's authserv-id, lower case. `None` when the field starts with a
     /// result rather than a name, which only [`Trusted::Unverified`] accepts.
     pub authserv_id: Option<String>,
-    /// SPF (RFC 7208). `None` when the field has no SPF result, and also when it has two that
-    /// differ: which one holds cannot be known, so neither is reported.
+    /// SPF (RFC 7208). `None` when the field has no SPF result, and also when it has two about
+    /// the same property that differ (two `smtp.mailfrom` results): which one holds cannot be
+    /// known, so neither is reported. A result about `smtp.mailfrom` and one about `smtp.helo`
+    /// are about different things and may differ (RFC 8601 §2.7.2); the `smtp.mailfrom` result
+    /// is the one reported, the `smtp.helo` result when it is the only one.
     pub spf: Option<Resinfo>,
     /// With several signatures (which is normal: a mailing service signs beside the sender), a
     /// passing one if there is one, else the first: the one to name. A DKIM pass says nothing
@@ -516,7 +519,7 @@ fn results(field: &str) -> Option<AuthenticationResults> {
         Head::Id(id) => (Some(id), None),
         Head::Unreadable => return None,
     };
-    let infos: Vec<(Method, Resinfo)> = leading
+    let infos: Vec<(Method, Option<&'static str>, Resinfo)> = leading
         .into_iter()
         .chain(
             rest.iter()
@@ -528,25 +531,68 @@ fn results(field: &str) -> Option<AuthenticationResults> {
     let of = |method: Method| {
         infos
             .iter()
-            .filter(move |(kind, _)| *kind == method)
-            .map(|(_, check)| check.clone())
+            .filter(move |(kind, _, _)| *kind == method)
+            .map(|(_, property, check)| (*property, check.clone()))
     };
+    let plain = |method: Method| of(method).map(|(_, check)| check);
     Some(AuthenticationResults {
         basis: TrustBasis::default(),
         authserv_id,
-        spf: unambiguous(of(Method::Spf)),
-        dkim: of(Method::Dkim).fold(None, better),
-        dkim_results: of(Method::Dkim).collect(),
-        dmarc: unambiguous(of(Method::Dmarc)),
+        spf: unambiguous(Method::Spf, of(Method::Spf)),
+        dkim: plain(Method::Dkim).fold(None, better),
+        dkim_results: plain(Method::Dkim).collect(),
+        dmarc: unambiguous(Method::Dmarc, of(Method::Dmarc)),
         from_domain: None,
     })
 }
 
-/// The one result `results` all are, or `None` when there is none or two of them differ: a
-/// result that says one thing and another is not a result to believe, and never a pass.
-fn unambiguous(mut results: impl Iterator<Item = Resinfo>) -> Option<Resinfo> {
-    let first = results.next()?;
-    results.all(|result| result == first).then_some(first)
+/// The one result `results` of `method` come to, or `None` when there is none or two that
+/// are about the same thing differ: a result that says one thing and another is not a result to
+/// believe, and never a pass.
+///
+/// What a result is about is the property that named its domain (RFC 8601 §2.7.2: an SPF result
+/// is about `smtp.mailfrom` or `smtp.helo`, and a message commonly has one of each, which may
+/// differ). Results about different properties do not contradict each other; two about the same
+/// property do when they differ, and a result that names no property may be about any, so it
+/// contradicts every result that differs from it. When they do not contradict, the one reported
+/// is the first of [`Method::domain_properties`] that has a result (SPF: `smtp.mailfrom` over
+/// `smtp.helo`), else the one that names no property.
+fn unambiguous(
+    method: Method,
+    results: impl Iterator<Item = (Option<&'static str>, Resinfo)>,
+) -> Option<Resinfo> {
+    let results: Vec<(Option<&'static str>, Resinfo)> = results.collect();
+    // The first result of each thing a result can be about, the unnamed one included.
+    let firsts: Vec<(Option<&'static str>, &Resinfo)> = std::iter::once(None)
+        .chain(method.domain_properties().iter().copied().map(Some))
+        .filter_map(|property| {
+            results
+                .iter()
+                .find(|(own, _)| *own == property)
+                .map(|(_, check)| (property, check))
+        })
+        .collect();
+    let agrees = results.iter().all(|(own, check)| {
+        firsts.iter().all(|(property, first)| {
+            let may_be_the_same_thing = own == property || own.is_none() || property.is_none();
+            !may_be_the_same_thing || first == &check
+        })
+    });
+    if !agrees {
+        return None;
+    }
+    method
+        .domain_properties()
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .find_map(|property| {
+            firsts
+                .iter()
+                .find(|(own, _)| *own == property)
+                .map(|(_, check)| (*check).clone())
+        })
 }
 
 /// The methods this reader keeps (RFC 8601 §2.7.1 to §2.7.3 name them, the registry in §6 the
@@ -603,7 +649,7 @@ fn better(had: Option<Resinfo>, check: Resinfo) -> Option<Resinfo> {
 
 /// One `method=result ptype.property=value …`, and the method it is for. `None` for a part that
 /// is no result or a method this reader does not keep.
-fn resinfo(part: &str) -> Option<(Method, Resinfo)> {
+fn resinfo(part: &str) -> Option<(Method, Option<&'static str>, Resinfo)> {
     let (method, result, rest) = method_spec(part)?;
     let props = properties(rest);
     let prop = |name: &str| {
@@ -613,9 +659,15 @@ fn resinfo(part: &str) -> Option<(Method, Resinfo)> {
             .map(|(_, value)| domain_of(value))
     };
     let kind: Method = method.parse().ok()?;
-    let domain = kind.domain_properties().iter().find_map(|name| prop(name));
+    // The property that named the domain, kept: what the result is about.
+    let (property, domain) = kind
+        .domain_properties()
+        .iter()
+        .find_map(|name| prop(name).map(|domain| (Some(*name), Some(domain))))
+        .unwrap_or((None, None));
     Some((
         kind,
+        property,
         Resinfo {
             result,
             domain: domain.filter(|d| !d.is_empty()),

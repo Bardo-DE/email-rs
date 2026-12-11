@@ -117,3 +117,59 @@ fn the_list_of_fetches_is_in_order_without_repeats() {
     let safe = sanitize(&html, policy);
     assert_eq!(safe.remote_fetches(), once.as_slice());
 }
+
+/// An image inside a wrapper ammonia removes, with its content or without it, is counted and
+/// listed exactly when it is in the output: the counts are of what the page would fetch.
+#[test]
+fn an_image_is_counted_only_where_it_survives_in_the_output() {
+    let wrappers = [
+        "canvas",
+        "noscript",
+        "template",
+        "svg",
+        "math",
+        "svg><foreignObject",
+        "math><mtext",
+        "object",
+        "video",
+        "audio",
+        "iframe",
+        "picture",
+        "details",
+        "form",
+        "table",
+        "select",
+    ];
+    for policy in POLICIES {
+        for wrapper in wrappers {
+            let name = wrapper.split('>').next().unwrap_or(wrapper);
+            let html = format!(r#"<{wrapper}><img src="https://t.test/in.png"></{name}><p>hi</p>"#);
+            let safe = sanitize(&html, policy);
+            // Whether the image is in the output is read from the policy that lets it stay.
+            let shown = sanitize(
+                &html,
+                SanitizePolicy {
+                    remote_images: RemoteImages::Allowed,
+                    ..policy
+                },
+            );
+            let stays = shown.as_str().contains("t.test/in.png");
+            let (blocked, listed) = match policy.remote_images {
+                RemoteImages::Blocked => (usize::from(stays), 0),
+                _ => (0, usize::from(stays)),
+            };
+            assert_eq!(
+                safe.blocked_remote(),
+                blocked,
+                "{wrapper} under {policy:?}: {}",
+                safe.as_str()
+            );
+            assert_eq!(
+                safe.remote_fetches().len(),
+                listed,
+                "{wrapper} under {policy:?}: {}",
+                safe.as_str()
+            );
+        }
+    }
+}

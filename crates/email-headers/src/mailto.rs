@@ -47,8 +47,8 @@ pub struct MailtoUri {
 ///
 /// A list's software reads one message; a link that names several recipients (in its path or in
 /// `to=`) is asking the program to write to more than the list, and is refused for these uses,
-/// not cut down to its first address. `cc` and `bcc` are never part of it, as with any link that
-/// leaves a list.
+/// not cut down to its first address. `cc` and `bcc` are dropped from it, not refused: the link is still read, without them,
+/// as with any link that leaves a list.
 ///
 /// ```
 /// use email_headers::mail_parser::MessageParser;
