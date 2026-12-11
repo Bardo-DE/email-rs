@@ -17,7 +17,7 @@ autotests = false
 [dependencies]
 ammonia.workspace = true
 # The tokenizer ammonia and the renderer already use: the CSS scrub reads sheets with it.
-cssparser = "0.38"
+cssparser = "0.38.0"
 # Pinned to ammonia's own (the workspace's `html5ever`, which says why): `body.rs` and the depth
 # check tokenize the sender's markup with the parser ammonia cleans it with.
 html5ever.workspace = true

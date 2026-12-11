@@ -397,9 +397,14 @@ fn decrypt(payload: &[u8], keys: &Keys) -> Result<Plain, Encryption> {
         .map_err(|_| unreadable(UnreadableReason::Content))?;
     let verification = match &message {
         Message::Signed { reader, .. } => {
-            let signatures: Vec<(usize, Signature)> = (0..reader.num_signatures())
-                .filter_map(|i| reader.signature(i).cloned().map(|sig| (i, sig)))
-                .collect();
+            let broken = |_| unreadable(UnreadableReason::Content);
+            let count = reader.num_signatures().map_err(broken)?;
+            let mut signatures: Vec<(usize, Signature)> = Vec::with_capacity(count);
+            for i in 0..count {
+                if let Some(sig) = reader.signature(i).map_err(broken)? {
+                    signatures.push((i, sig.clone()));
+                }
+            }
             Some(judge(
                 &signatures,
                 &keys.public,

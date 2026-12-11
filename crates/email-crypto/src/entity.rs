@@ -147,6 +147,7 @@ impl ContentType {
     }
 
     /// Whether this is `mime` with `protocol` naming `protocol`, both compared whole.
+    #[cfg(feature = "openpgp")]
     pub fn is(&self, mime: &str, protocol: &str) -> bool {
         self.mime == mime
             && self
@@ -299,7 +300,7 @@ mod tests {
             "Multipart/Signed; micalg=pgp-sha256;\r\n PROTOCOL=\"application/pgp-signature\"; boundary=\"a;b\"",
         );
         assert_eq!(kind.mime, "multipart/signed");
-        assert!(kind.is("multipart/signed", "application/pgp-signature"));
+        assert_eq!(kind.param("protocol"), Some("application/pgp-signature"));
         assert_eq!(kind.param("boundary"), Some("a;b"));
     }
 

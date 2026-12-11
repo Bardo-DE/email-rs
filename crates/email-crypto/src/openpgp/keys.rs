@@ -137,10 +137,9 @@ impl PublicKey {
             .iter()
             .chain(details.users.iter().flat_map(|u| u.signatures.iter()))
             .max_by_key(|sig| sig.created().map(PgpTimestamp::as_secs).unwrap_or(0))?;
-        match newest.key_expiration_time().map(|d| d.as_secs()) {
-            None | Some(0) => None,
-            Some(secs) => Some(self.created_at() + SignedDuration::from_secs(i64::from(secs))),
-        }
+        // RFC 9580 §5.2.3.13: no subpacket, or zero, is a key that does not expire.
+        let secs = newest.key_expiration_time().and_then(|d| d.as_secs())?;
+        Some(self.created_at() + SignedDuration::from_secs(i64::from(secs)))
     }
 
     /// Whether some part of this key can be encrypted to at `now`.
@@ -402,8 +401,8 @@ pub(super) fn live(sub: &SignedPublicSubKey, now: Timestamp) -> bool {
     let Some(binding) = newest(&sub.signatures) else {
         return false;
     };
-    match binding.key_expiration_time().map(|d| d.as_secs()) {
-        None | Some(0) => true,
+    match binding.key_expiration_time().and_then(|d| d.as_secs()) {
+        None => true,
         Some(secs) => {
             let created = i64::from(sub.key.created_at().as_secs());
             now.as_second() < created + i64::from(secs)
