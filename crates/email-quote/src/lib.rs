@@ -79,15 +79,19 @@
 //!   client, taken from the `dividers` of the word list) and everything under it, wherever the
 //!   first one is, **when the header block of the quoted message follows it** (a line starting
 //!   with `From:`, `Sent:`, `To:`, `Subject:` or the like, in the `headers` of the word list;
-//!   blank lines between are skipped). Without one the line is a line someone typed, and what is
-//!   under it is theirs. Outlook marks no line of the message it quotes, so an answer written
-//!   under that message cannot be told from it and is folded with it.
+//!   blank lines between are skipped) **and every non-blank line under the block starts with
+//!   `>`**, or there is none. Without a header block the line is a line someone typed. Outlook
+//!   marks no line of the message it quotes, so under an unmarked message an answer cannot be
+//!   told from the quote: the crate reads mail from strangers and folds a tail only when all of
+//!   it is known to be quoted, so that divider folds nothing (a run of `>` lines at the end is
+//!   still a tail by the first rule).
 //!
 //! A forwarded message is the payload of the mail, not a quote of an earlier one, and has no
 //! tail: in text, when an unquoted line above the start of the tail is the one Gmail, Thunderbird
 //! or Apple Mail write over a forward (`---------- Forwarded message ---------`,
 //! `Begin forwarded message:`; `forward_titles` and `forward_lines` of `clients.toml`). Outlook
-//! writes the same divider over a reply and a forward, and is not told apart.
+//! writes the same divider over a reply and a forward, and is not told apart; its divider folds
+//! only a marked message, which a forward does not become.
 //!
 //! Text is read with every kind of white space as one space (a no-break space between the two
 //! words of a phrase is no obstacle), and without the marks that show nothing (zero-width spaces,
@@ -105,8 +109,13 @@
 //!   (unless it is a forwarded message: an element of the `forward_classes`, or one whose first
 //!   line is the one Gmail writes over a forward, or a quote that follows the line Apple Mail
 //!   writes, is the payload and has no tail);
-//! - Outlook's reply header, an element whose `id` is one of `outlook_ids`, and everything that
-//!   follows it as siblings, with the `<hr>` rule drawn just above it.
+//! - Outlook's reply header, an element whose `id` is one of `outlook_ids`, with the `<hr>` rule
+//!   drawn just above it, and what follows it as siblings, **only when everything that follows
+//!   is marked as a quote** (a `<blockquote>` or an element of `quote_classes`; blank nodes
+//!   aside), or nothing follows. Outlook puts the message it quotes after its header as plain
+//!   siblings in no container, so no structure tells where it ends, and an answer written
+//!   under it could not be told from it: such a header folds nothing, and the rules above still
+//!   apply to a marked quote further down.
 //!
 //! The introduction goes with a quote when the sibling before it is either marked by one of
 //! `attribution_classes`, or is a line that [`is_attribution`] accepts. The text of an element
@@ -328,9 +337,14 @@ mod tests {
             ),
             ("nothing but a quote", "> Ten?\n> Ada\n", None),
             (
-                "Outlook's divider",
+                "Outlook's divider over a quoted message",
+                "Fine by me.\n\n-----Original Message-----\nFrom: Ada\nSubject: Ten?\n\n> Ten?\n",
+                Some("-----Original Message-----\nFrom: Ada\nSubject: Ten?\n\n> Ten?\n"),
+            ),
+            (
+                "Outlook's divider over an unmarked message: it could be the writer's",
                 "Fine by me.\n\n-----Original Message-----\nFrom: Ada\nSubject: Ten?\n\nTen?\n",
-                Some("-----Original Message-----\nFrom: Ada\nSubject: Ten?\n\nTen?\n"),
+                None,
             ),
             (
                 "a colon that is not an introduction",
@@ -375,11 +389,11 @@ mod tests {
             "Oorspronkelijk bericht",
             "Исходное сообщение",
         ] {
-            let text = format!("Fine by me.\n\n-----{title}-----\nVon: Ada\n\nTen?\n");
+            let text = format!("Fine by me.\n\n-----{title}-----\nVon: Ada\n\n> Ten?\n");
             let tail = text_tail(&text).map(|range| &text[range]);
             assert_eq!(
                 tail,
-                Some(format!("-----{title}-----\nVon: Ada\n\nTen?\n").as_str()),
+                Some(format!("-----{title}-----\nVon: Ada\n\n> Ten?\n").as_str()),
                 "{title}"
             );
         }

@@ -625,11 +625,15 @@ fn tail_in(tree: &Tree<'_>, children: &[usize], before: bool) -> Option<(usize, 
         .filter(|child| !blank(tree, *child))
         .collect();
     let end = tree.node(*children.last()?)?.end;
-    // Outlook's header, and everything after it.
-    if let Some(at) = said
-        .iter()
-        .position(|child| is_outlook_header(tree, *child))
-    {
+    // Outlook's header, and what follows it, when all of that is marked as a quote: Outlook
+    // puts the message it quotes after its header as plain siblings, so anything else there
+    // could be the writer's own answer, and is not folded.
+    if let Some(at) = said.iter().enumerate().position(|(at, child)| {
+        is_outlook_header(tree, *child)
+            && said
+                .get(at + 1..)
+                .is_some_and(|after| after.iter().all(|node| is_quote(tree, *node)))
+    }) {
         let first = at
             .checked_sub(1)
             .filter(|previous| {
@@ -720,9 +724,26 @@ mod tests {
                 ),
             ),
             (
-                "outlook",
+                "outlook, its message held as a quote",
+                "<div>Fine by me.</div><hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><blockquote>Ten?</blockquote>",
+                Some(
+                    "<hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><blockquote>Ten?</blockquote>",
+                ),
+            ),
+            (
+                "outlook, its message unmarked: it could be an answer",
                 "<div>Fine by me.</div><hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><div>Ten?</div>",
-                Some("<hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><div>Ten?</div>"),
+                None,
+            ),
+            (
+                "outlook, an answer under the marked message",
+                "<div>Fine.</div><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><blockquote>Ten?</blockquote><div>See you.</div>",
+                None,
+            ),
+            (
+                "outlook, a marked quote further down is folded by the usual rule",
+                "<div>Fine.</div><div id=\"divRplyFwdMsg\"><b>From:</b> Ada</div><div>Ten?</div><div>On Mon, Ada wrote:</div><blockquote>Nine?</blockquote>",
+                Some("<div>On Mon, Ada wrote:</div><blockquote>Nine?</blockquote>"),
             ),
             (
                 "written under the quote: not a tail",
@@ -775,8 +796,10 @@ mod tests {
             ),
             (
                 "Outlook's header, by its id",
-                "<div>Fine.</div><div id=\"appendonsend\"><b>From:</b> Ada</div><div>Ten?</div>",
-                Some("<div id=\"appendonsend\"><b>From:</b> Ada</div><div>Ten?</div>"),
+                "<div>Fine.</div><div id=\"appendonsend\"><b>From:</b> Ada</div><blockquote>Ten?</blockquote>",
+                Some(
+                    "<div id=\"appendonsend\"><b>From:</b> Ada</div><blockquote>Ten?</blockquote>",
+                ),
             ),
             (
                 "a client's quote class",

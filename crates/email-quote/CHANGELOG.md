@@ -14,7 +14,7 @@ The first release.
 
 - `text_tail` and `html_tail`: where the quoted tail of a reply starts, in plain text and HTML.
 - Attribution lines ("On Monday, Ada wrote:") in the languages of its word list, and the quote containers and dividers of common mail clients, kept as data.
-- Outlook's divider is a tail only with the header block of the quoted message under it; a forwarded message (Gmail, Thunderbird, Apple Mail) has no tail; a line of its own above an introduction is never folded with it; markup that renders nothing before a quote does not count as something written.
+- Nothing is folded that could be the writer's own text: Outlook's divider is a tail only with the header block of the quoted message under it and every line after the block marked with `>`, and Outlook's HTML reply header only when everything after it is a quote element (`<blockquote>` or a quote class), since Outlook marks the message it quotes in no way of its own; a forwarded message (Gmail, Thunderbird, Apple Mail) has no tail; a line of its own above an introduction is never folded with it; markup that renders nothing before a quote does not count as something written.
 - `Language` is read through getters (`name`, `phrases`, `dividers`, `headers`, `example`).
 - `Limits` on input; linear scans; no I/O, no panics on any input; the nesting depth is held to 512.
 

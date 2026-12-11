@@ -6,7 +6,7 @@
 //! divider or a header.
 
 use crate::{Limits, attribution, clients};
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
 /// The lines of `text` with where each starts, last first.
 fn lines_rev(text: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -44,29 +44,38 @@ fn introduction(text: &str, first: usize) -> Option<usize> {
     )
 }
 
-/// Where Outlook's divider starts, when it is the start of a reply: the first divider line that
-/// the header block of the message it quotes follows (`From:`, `Sent:`, `To:`, `Subject:`, in
-/// the words of the word list), blank lines between aside. A divider with no header under it is
-/// a line someone typed, and what is written under it is theirs.
+/// Whether what follows Outlook's divider line is the header block of a quoted message and
+/// nothing that could be the writer's own: a header line (`From:`, `Sent:`, ... in the words of
+/// the word list), more header lines and blank ones, and then only lines marked with `>` or
+/// blank ones, or nothing.
+fn quoted_message(rest: &str) -> bool {
+    let mut lines = rest.lines().skip_while(|line| blank(line)).peekable();
+    lines
+        .peek()
+        .is_some_and(|line| attribution::is_header(line))
+        && lines
+            .skip_while(|line| blank(line) || attribution::is_header(line))
+            .all(|line| blank(line) || quoted(line))
+}
+
+/// Where Outlook's divider starts, when it is the start of a quoted message that is known to be
+/// quoted throughout: the first divider line that the header block of the message it quotes
+/// follows, blank lines between aside, with nothing under the block but lines marked with `>`.
+/// A divider with no header under it is a line someone typed, and what is written under it is
+/// theirs.
 ///
-/// What is under a divider with its headers is the quoted message, whole: Outlook writes it with
-/// no marker on its lines, so an answer written under it cannot be told from it, and is taken to
-/// be part of it.
+/// Outlook writes the message it quotes with no marker on its lines, so an answer written under
+/// it cannot be told from it. The crate reads mail from strangers and folds only what is known
+/// to be quoted: when a line under the headers is not marked, nothing of the divider is folded.
 fn divider(text: &str) -> Option<usize> {
-    let found = text
-        .split_inclusive('\n')
-        .try_fold((0_usize, None), |(at, pending), line| {
-            let next = at + line.len();
-            match pending {
-                Some(_) if blank(line) => ControlFlow::Continue((next, pending)),
-                Some(start) if attribution::is_header(line) => ControlFlow::Break(start),
-                _ => ControlFlow::Continue((next, attribution::is_divider(line).then_some(at))),
-            }
-        });
-    match found {
-        ControlFlow::Break(start) => Some(start),
-        ControlFlow::Continue(_) => None,
-    }
+    text.split_inclusive('\n')
+        .scan(0_usize, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line, *at))
+        })
+        .filter(|(_, line, _)| attribution::is_divider(line))
+        .find_map(|(start, _, next)| quoted_message(text.get(next..)?).then_some(start))
 }
 
 pub(crate) fn tail(text: &str, limits: &Limits) -> Option<Range<usize>> {
@@ -135,20 +144,55 @@ mod tests {
         );
     }
 
-    /// Outlook's divider starts a tail when the header block of the quoted message follows it.
+    /// Outlook's divider starts a tail when the header block of the quoted message follows it
+    /// and nothing under the block is unmarked.
     #[test]
-    fn a_divider_is_a_tail_when_headers_follow_it() {
-        let text =
-            "Fine.\n\n-----Original Message-----\nFrom: Ada\nSent: Monday\nSubject: Ten?\n\nTen?\n";
+    fn a_divider_is_a_tail_when_headers_and_marked_lines_follow_it() {
+        let text = "Fine.\n\n-----Original Message-----\nFrom: Ada\nSent: Monday\nSubject: Ten?\n\n> Ten?\n>\n> Thanks\n";
         assert_eq!(
             text_tail(text),
-            Some("-----Original Message-----\nFrom: Ada\nSent: Monday\nSubject: Ten?\n\nTen?\n")
+            Some(
+                "-----Original Message-----\nFrom: Ada\nSent: Monday\nSubject: Ten?\n\n> Ten?\n>\n> Thanks\n"
+            )
         );
-        let in_german = "Gut.\n\n-----Ursprüngliche Nachricht-----\n\nVon: Ada\n\nZehn?\n";
+        let in_german = "Gut.\n\n-----Ursprüngliche Nachricht-----\n\nVon: Ada\n\n> Zehn?\n";
         assert_eq!(
             text_tail(in_german),
-            Some("-----Ursprüngliche Nachricht-----\n\nVon: Ada\n\nZehn?\n")
+            Some("-----Ursprüngliche Nachricht-----\n\nVon: Ada\n\n> Zehn?\n")
         );
+        // Nothing under the headers is nothing that could be the writer's.
+        let bare = "Fine.\n\n-----Original Message-----\nFrom: Ada\nSubject: Ten?\n";
+        assert_eq!(
+            text_tail(bare),
+            Some("-----Original Message-----\nFrom: Ada\nSubject: Ten?\n")
+        );
+    }
+
+    /// Outlook marks no line of the message it quotes, so what is under its headers could be an
+    /// answer: nothing is folded.
+    #[test]
+    fn a_divider_over_an_unmarked_message_hides_nothing() {
+        for text in [
+            "Fine.\n\n-----Original Message-----\nFrom: Ada\nSent: Monday\nSubject: Ten?\n\nTen?\n",
+            "Gut.\n\n-----Ursprüngliche Nachricht-----\n\nVon: Ada\n\nZehn?\n",
+            // Marked lines with an answer under them.
+            "Fine.\n\n-----Original Message-----\nFrom: Ada\n\n> Ten?\n\nSee you at ten.\n",
+            // Marked lines with an answer between.
+            "Fine.\n\n-----Original Message-----\nFrom: Ada\n\nSee you.\n> Ten?\n",
+        ] {
+            let folded = text_tail(text);
+            assert!(
+                folded.is_none_or(|tail| !tail.contains("-----")),
+                "{text:?}: {folded:?}"
+            );
+        }
+    }
+
+    /// A marked run under an unmarked message is a tail by the usual rule, and only that run.
+    #[test]
+    fn marked_lines_under_an_unmarked_message_are_a_tail_of_their_own() {
+        let text = "Fine.\n\n-----Original Message-----\nFrom: Ada\n\nSee you.\n\n> Ten?\n";
+        assert_eq!(text_tail(text), Some("> Ten?\n"));
     }
 
     /// A divider with nothing under it that is a header is a line someone wrote, and a reply
@@ -163,11 +207,11 @@ mod tests {
         ] {
             assert_eq!(text_tail(text), None, "{text:?}");
         }
-        // A divider typed in the text, and a real one further down.
-        let text = "Fine.\n-----Original Message-----\nnot a header\n\n-----Original Message-----\nFrom: Ada\n\nTen?\n";
+        // A divider typed in the text, and a real, marked one further down.
+        let text = "Fine.\n-----Original Message-----\nnot a header\n\n-----Original Message-----\nFrom: Ada\n\n> Ten?\n";
         assert_eq!(
             text_tail(text),
-            Some("-----Original Message-----\nFrom: Ada\n\nTen?\n")
+            Some("-----Original Message-----\nFrom: Ada\n\n> Ten?\n")
         );
     }
 

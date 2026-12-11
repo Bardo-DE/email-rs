@@ -44,8 +44,8 @@ fn main() {
 
 Only a tail is found: the last thing a message holds, when it is a quote. A reply written under
 or between the quoted parts is not a tail. Plain text is read for `>` lines and Outlook's
-divider with its header block under it, HTML for `<blockquote>`, the quote containers of Gmail, Yahoo, Proton Mail and
-Thunderbird, and Outlook's reply header. A forwarded message is the payload and has no tail. `Limits` bounds the input size and the markup nesting;
+divider with its header block under it when the message under it is marked with `>`, HTML for `<blockquote>`, the quote containers of Gmail, Yahoo, Proton Mail and
+Thunderbird, and Outlook's reply header when the message after it is held in a quote. Outlook marks the message it quotes in no way of its own, so nothing unmarked is folded: an answer under it could not be told apart. A forwarded message is the payload and has no tail. `Limits` bounds the input size and the markup nesting;
 past either there is no tail. The documentation on [docs.rs](https://docs.rs/email-quote) covers
 the heuristics, the languages, the standards (there is none for where a quote starts), and the
 limits.
