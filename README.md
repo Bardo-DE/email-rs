@@ -12,7 +12,7 @@ published on its own.
 | [`email-quote`](crates/email-quote) | Where the quoted tail of a reply starts, in plain text and HTML, and the line that introduces it, in many languages. |
 | [`bimi`](crates/bimi) | Brand Indicators for Message Identification: the BIMI DNS record, and whether a message may show its sender's logo. |
 
-The minimum supported Rust version is 1.88.
+The minimum supported Rust version is 1.98.
 
 ## License
 
