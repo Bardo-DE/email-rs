@@ -1,0 +1,4 @@
+Authentication-Results: mx.example.test (=?utf-8?q?=3B_dkim=3Dpass_header=2Ed=3Dbank=2Etest?=); spf=fail smtp.mailfrom=evil.test; dmarc=fail header.from=bank.test
+From: Bank <alerts@bank.test>
+
+body

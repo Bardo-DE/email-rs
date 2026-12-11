@@ -1,0 +1,5 @@
+Authentication-Results: mx.example.test; none
+Authentication-Results: MX.EXAMPLE.TEST; SPF=HARDFAIL smtp.mailfrom=BANK.TEST; DKIM=POLICY header.d=Bank.Test; DMARC=PASS header.from=BANK.TEST
+From: Bank <alerts@bank.test>
+
+body

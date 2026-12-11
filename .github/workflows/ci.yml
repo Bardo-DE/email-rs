@@ -35,6 +35,55 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       - run: cargo test --workspace --no-default-features --locked
 
+  corpus:
+    # Every hostile seed in fuzz/corpus, plus truncations and a byte flip of each, replayed on
+    # stable: the targets' invariants checked without nightly. The fuzz crate is outside the
+    # workspace and keeps its own fuzz/Cargo.lock.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo test --manifest-path fuzz/Cargo.toml --locked
+
+  fuzz:
+    # Each target for a minute from its seed corpus, on nightly (libFuzzer needs sanitizers).
+    # A crash is uploaded as an artifact: add it to fuzz/corpus/<target> as in fuzz/README.md.
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - headers_message
+          - headers_bytes
+          - bimi_records
+          - sanitize_html
+          - sanitize_css
+          - quote_text
+          - quote_html
+          - crypto_smime
+          - crypto_openpgp
+          - crypto_keys
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@cargo-fuzz
+      - run: cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time=60 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
   features:
     # Every crate's every feature combination builds on its own, without dev-dependencies
     # turning features back on.

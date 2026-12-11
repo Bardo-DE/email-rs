@@ -1,0 +1,1 @@
+v=BIMI1; l=https://a.test/logo.svgz; a=https://a.test/vmc.pem?x=1&y=2#frag

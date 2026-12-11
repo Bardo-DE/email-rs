@@ -1,0 +1,5 @@
+Authentication-Results: mx.evil.test; dkim=pass header.d=bank.test; dmarc=pass header.from=bank.test
+Authentication-Results: mx.example.test; dkim=fail header.d=bank.test; dmarc=fail header.from=bank.test
+From: Bank <alerts@bank.test>
+
+body

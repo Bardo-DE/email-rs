@@ -1,0 +1,3 @@
+v=DMARC1; p=reject; p=none
+v=DMARC1; p=none; sp=reject; sp=none
+v=DMARC1; p=reject; pct=100; pct=0

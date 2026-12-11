@@ -1,0 +1,9 @@
+Content-Type: multipart/report; report-type=disposition-notification; boundary=zz
+Disposition-Notification-To: eve@evil.test
+Return-Path: <bounce@bank.test>
+
+--zz
+Content-Type: text/plain
+
+read
+--zz--

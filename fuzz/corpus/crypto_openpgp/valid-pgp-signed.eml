@@ -1,0 +1,31 @@
+From: Sender <alice@example.test>
+To: bob@example.test
+Subject: The plan
+Date: Thu, 24 Sep 2026 10:00:00 +0000
+Message-ID: <plan@example.test>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature"; boundary="pgp-de97d8624a438121b86a1956544bd72e"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--pgp-de97d8624a438121b86a1956544bd72e
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Meet at noon.  
+Bring the map. 
+
+--pgp-de97d8624a438121b86a1956544bd72e
+Content-Type: application/pgp-signature; name="signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+wnUEABYIAB0WIQRSblv92iIedJG7EAVo6T+w8Ag+6QUCarUQwAAKCRBo6T+w8Ag+
+6bUGAPwMGz5PXF8ma3XZ3dP5jdjdQcCuJ+eyVrqrYAmFLgEFTQEAuIPw3otJyZ+L
+ibig5eFMGhasctoWjeAbjm7BrnVdiwI=
+=z2Cg
+-----END PGP SIGNATURE-----
+
+--pgp-de97d8624a438121b86a1956544bd72e--

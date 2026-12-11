@@ -7,6 +7,8 @@ members = [
   "crates/email-quote",
   "crates/bimi",
 ]
+# The fuzz targets need nightly and keep a lock file of their own: see fuzz/README.md.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"

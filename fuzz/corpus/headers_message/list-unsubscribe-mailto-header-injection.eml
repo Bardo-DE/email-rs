@@ -1,0 +1,5 @@
+List-Unsubscribe: <mailto:a@bank.test?cc=b@evil.test&bcc=c@evil.test&subject=x%0D%0ABcc:%20d@evil.test&body=y%0D%0A.%0D%0A>, <mailto:%0D%0ABcc:d@evil.test@bank.test>, <mailto:a@bank.test,b@evil.test;c@evil.test>
+List-Post: <mailto:post@bank.test?cc=x@evil.test>, NO
+From: Bank <alerts@bank.test>
+
+body

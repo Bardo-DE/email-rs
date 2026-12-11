@@ -1,0 +1,23 @@
+Authentication-Results: mx.evil0.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil1.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil2.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil3.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil4.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil5.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil6.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil7.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil8.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil9.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil10.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil11.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil12.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil13.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil14.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil15.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil16.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil17.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.evil18.test; dkim=pass header.d=bank.test
+Authentication-Results: mx.example.test; dkim=fail header.d=bank.test
+From: Bank <alerts@bank.test>
+
+body

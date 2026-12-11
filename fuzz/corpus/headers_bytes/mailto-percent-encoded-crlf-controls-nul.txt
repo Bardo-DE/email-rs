@@ -1,0 +1,1 @@
+mailto:a%0D%0ABcc:x@e.test@b.test?subject=%00%07%1B%0A%0D&body=%00%0D%0A

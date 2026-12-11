@@ -1,0 +1,11 @@
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP MESSAGE-----
+
+y///////YWJjy+94eHh4eHh4eHh4y/55eXl5eXl5eXl5y+BBAA==
+=Ewaf
+-----END PGP MESSAGE-----

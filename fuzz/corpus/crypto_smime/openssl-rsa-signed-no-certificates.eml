@@ -1,0 +1,38 @@
+MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/x-pkcs7-signature"; micalg="sha-256"; boundary="----4EBFED96C98A4A79528E3EB3089F2577"
+
+This is an S/MIME signed message
+
+------4EBFED96C98A4A79528E3EB3089F2577
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+Date: Thu, 24 Sep 2026 10:00:00 +0000
+Message-ID: <f1@example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello from the fuzz corpus.
+
+------4EBFED96C98A4A79528E3EB3089F2577
+Content-Type: application/x-pkcs7-signature; name="smime.p7s"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7s"
+
+MIIClwYJKoZIhvcNAQcCoIICiDCCAoQCAQExDzANBglghkgBZQMEAgEFADALBgkq
+hkiG9w0BBwExggJfMIICWwIBATBNMDUxETAPBgNVBAMMCEZ1enogUlNBMSAwHgYJ
+KoZIhvcNAQkBFhFmdXp6QGV4YW1wbGUudGVzdAIUEt9TEPCNun9mqYYFkGaUU9ic
+juowDQYJYIZIAWUDBAIBBQCggeQwGAYJKoZIhvcNAQkDMQsGCSqGSIb3DQEHATAc
+BgkqhkiG9w0BCQUxDxcNMjYxMjExMjEyNDQ1WjAvBgkqhkiG9w0BCQQxIgQg+uSo
+dxqBs21gg3jp4i3ilcpLA4BaFkoj3dfcXFC4090weQYJKoZIhvcNAQkPMWwwajAL
+BglghkgBZQMEASowCwYJYIZIAWUDBAEWMAsGCWCGSAFlAwQBAjAKBggqhkiG9w0D
+BzAOBggqhkiG9w0DAgICAIAwDQYIKoZIhvcNAwICAUAwBwYFKw4DAgcwDQYIKoZI
+hvcNAwICASgwDQYJKoZIhvcNAQEBBQAEggEAc/9ymdPpc6yPG6ph1blJS0HdLtWz
+4DMtNoXzMyGG0KSad1nx2hAdCpkcifpH7qC3jCF3I4jiGPNjoAZd+GHYhYSxT2bV
+x+f282bQY3Z8MeSQPj2/ccMd4OhZsIndBSP4L2iJaVblhJzbSEYHHMdZ/ETU8pN0
+M5kqvbS9WAeDpSgvfsCOlP5X7Qe1UmHp5ZDVmYGKOOl5FqdqFAGvO5+7CLzmuTMO
+lRk6jfZEjH7nDl4BBoaRVTg4Cj4tiAiA8CJNrlQo9l7/N1i9Z2zBg9ZQCM3FopRH
+DSZHV/twaXafxmpa1DWDp6uClRZnSpzRriUkFpifAON5zeM0883xia8uDw==
+
+------4EBFED96C98A4A79528E3EB3089F2577--
+

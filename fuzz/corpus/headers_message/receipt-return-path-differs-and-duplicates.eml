@@ -1,0 +1,7 @@
+Return-Path: <bounce@bank.test>
+Return-Path: <>
+Disposition-Notification-To: Eve <eve@evil.test>, EVE@evil.test, eve@evil.test
+Disposition-Notification-To: <a@b>
+From: Bank <alerts@bank.test>
+
+body

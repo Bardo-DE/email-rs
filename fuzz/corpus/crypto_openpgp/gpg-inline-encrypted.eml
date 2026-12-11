@@ -1,0 +1,15 @@
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP MESSAGE-----
+
+hF4D4dekq/Ls1sISAQdAWJtMUyYsjYmX/t3vxjtG99RTEixhgH5I2M38akqguCEw
+pfjyXI8DeSPo1nXAXlK/4jYpen2qULEoHotbmCRGQP4odKXTglqT52UC3uKtLvlv
+0mABb1dS1oTjdjDgqfomTkOv20G6Ve8WhbxUxdIw87H6888YGYWvENaKuhDsDMVR
+NgXi3UIRuPwfaD7+f8spZJ5RdXy2tlWZFLvOIwNA+X77LjZeb1t4fcMNjUYdHYY6
+F+o=
+=5Jyz
+-----END PGP MESSAGE-----

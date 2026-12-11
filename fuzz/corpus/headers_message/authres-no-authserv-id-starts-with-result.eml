@@ -1,0 +1,4 @@
+Authentication-Results: dkim=pass header.d=bank.test; spf=pass smtp.mailfrom=bank.test
+From: Bank <alerts@bank.test>
+
+body

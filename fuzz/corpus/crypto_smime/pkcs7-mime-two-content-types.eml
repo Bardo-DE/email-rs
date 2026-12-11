@@ -1,0 +1,5 @@
+Content-Type: text/plain
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data
+Content-Transfer-Encoding: base64
+
+MA==

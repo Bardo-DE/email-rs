@@ -1,0 +1,120 @@
+[package]
+name = "email-rs-fuzz"
+version = "0.0.0"
+description = "Fuzz targets for the email-rs crates, and the corpus replay that runs them on stable."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Po Hsuan Lai"]
+repository = "https://github.com/Bardo-DE/email-rs"
+rust-version = "1.98"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the root workspace (which excludes `fuzz`): libFuzzer needs nightly and its own
+# lock file.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+email-headers = { path = "../crates/email-headers" }
+bimi = { path = "../crates/bimi" }
+email-sanitize = { path = "../crates/email-sanitize" }
+email-quote = { path = "../crates/email-quote" }
+email-crypto = { path = "../crates/email-crypto", features = ["openpgp", "smime", "vmc", "testing"] }
+# The version the workspace pins, so the message parsed here is the type the crates take.
+mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+
+# S/MIME's fixtures generate RSA keys and PKCS#12 derives keys with 100 000 rounds of SHA-256:
+# unoptimised that takes tens of seconds, which the corpus replay (a dev-profile test) would pay.
+# The same overrides as the root workspace.
+[profile.dev.package.email-crypto]
+opt-level = 2
+[profile.dev.package.num-bigint-dig]
+opt-level = 2
+[profile.dev.package.rsa]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2
+[profile.dev.package.pkcs5]
+opt-level = 2
+[profile.dev.package.pbkdf2]
+opt-level = 2
+[profile.dev.package.pgp]
+opt-level = 2
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[[bin]]
+name = "headers_message"
+path = "fuzz_targets/headers_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "headers_bytes"
+path = "fuzz_targets/headers_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bimi_records"
+path = "fuzz_targets/bimi_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize_html"
+path = "fuzz_targets/sanitize_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize_css"
+path = "fuzz_targets/sanitize_css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quote_text"
+path = "fuzz_targets/quote_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quote_html"
+path = "fuzz_targets/quote_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_smime"
+path = "fuzz_targets/crypto_smime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_openpgp"
+path = "fuzz_targets/crypto_openpgp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_keys"
+path = "fuzz_targets/crypto_keys.rs"
+test = false
+doc = false
+bench = false
+

@@ -1,0 +1,22 @@
+From: Sender <alice@example.test>
+To: bob@example.test
+Subject: The plan
+Date: Thu, 24 Sep 2026 10:00:00 +0000
+Message-ID: <plan@example.test>
+MIME-Version: 1.0
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data;
+ name="smime.p7m"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Description: S/MIME Encrypted Message
+
+MIICCQYJKoZIhvcNAQcDoIIB+jCCAfYCAQAxggFQMIIBTAIBADA2MDExEDAOBgNVBAoMB0V4YW1w
+bGUxHTAbBgNVBAMMFEV4YW1wbGUgVGVzdCBNYWlsIENBAgELMAsGCSqGSIb3DQEBAQSCAQCke8tQ
+w0BDx40+mVThFSXBL+vEAAXHeDdUUgOzdBfm/fsjJj/qXxObB4ESXzM8jBZyVndGIsbV4323UpYi
+Dhf6SRxBej/gaOGvioVomKPnzCk2wCS7sJRFzQvvhbZ7fRkRrVbpKFCcQrtad/093YFCfZKFbHqh
+Pn27u2yhqaPi2f3YEtWx/xGmi9KrYiTVVzyPgD1Bn2gKge0cMz/81g6PtUW35PLDneQ1h6u4DfVS
+JWYPgvOqB6JOuCVB+PytUw3qkr+ERK4fYVfD6PdDaCDdXVFq7EXnXY2Y1XHEnVvn3/Q1BI8IuoPE
+Xbmb2y5grjWTo1x9jCqpfYFFMY6vEONuMIGcBgkqhkiG9w0BBwEwHQYJYIZIAWUDBAEqBBBCIJxz
+/A+RbS7U+r/FhcTggHDMVnNPi/+VRuOoFCCqRsXUYJmp2OmeMflXcCv4ydrZ+jYEdZLh95Y8eHZU
+gk8kRprI81SI0Z1rfrNw9AxNBUlhnJTTTlFqUxVdpxiINaXKDx8yCQhklj9HKTwlEtZy+QX75VGA
+2icxVJ6voyI0Ny2/

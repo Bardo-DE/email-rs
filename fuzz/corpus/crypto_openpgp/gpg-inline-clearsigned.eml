@@ -1,0 +1,17 @@
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Hello from the fuzz corpus.
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQYdQbBfCWHyVRpSZlGauJU4PPXbQUCaxxqIgAKCRBGauJU4PPX
+bdMTAPkB+0NZSg5XVLl6M4nsYjZk2+RgG/EU/UQ+CZk6vuKHgQD+OUk9emGisOvh
+7uppFTk4mgrn6khRKDEQb+KHnYf46AE=
+=P/oc
+-----END PGP SIGNATURE-----

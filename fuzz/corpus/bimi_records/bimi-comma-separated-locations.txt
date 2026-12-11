@@ -1,0 +1,1 @@
+v=BIMI1; l=https://a.test/1.svg,https://a.test/2.svg; a=https://a.test/v.pem

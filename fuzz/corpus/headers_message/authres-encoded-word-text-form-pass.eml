@@ -1,0 +1,4 @@
+Authentication-Results: mx.example.test; dkim=fail header.d=bank.test (=?utf-8?q?=3B_dmarc=3Dpass_header=2Efrom=3Dbank=2Etest?=)
+From: Bank <alerts@bank.test>
+
+body

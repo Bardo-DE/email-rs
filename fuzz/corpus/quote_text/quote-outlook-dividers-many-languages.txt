@@ -1,0 +1,10 @@
+a
+-----Ursprüngliche Nachricht-----
+b
+-----Message d'origine-----
+c
+-----Mensaje original-----
+d
+-----原始邮件-----
+e
+-----Исходное сообщение-----

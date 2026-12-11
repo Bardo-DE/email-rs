@@ -1,0 +1,7 @@
+v=DMARC1; p=reject; sp=garbage
+v=DMARC1; p=quarantine; sp=reject; pct=50
+v=DMARC1; p=none; sp=reject
+v=DMARC1; p=Reject
+v=DMARC1; p=reject quarantine
+v=DMARC1; p=
+v=DMARC1; sp=reject

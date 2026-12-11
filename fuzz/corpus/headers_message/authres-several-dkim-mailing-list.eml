@@ -1,0 +1,4 @@
+Authentication-Results: mx.example.test; dkim=pass header.d=lists.example.org header.s=l; dkim=fail header.d=bank.test header.s=b; dkim=pass header.i=@bank.test; dmarc=pass header.from=bank.test
+From: Bank <alerts@bank.test>
+
+body

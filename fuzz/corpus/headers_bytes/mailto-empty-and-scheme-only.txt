@@ -1,0 +1,8 @@
+mailto:
+mailto:?
+mailto:?subject=
+mailto:&
+mailto:%
+  mailto:a@b.test  
+mailto:a@b.test
+https://example.test/

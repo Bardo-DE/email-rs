@@ -1,0 +1,6 @@
+v=BIMI1; l=http://a.test/x.svg
+v=BIMI1; l=javascript:alert(1)
+v=BIMI1; l=data:image/svg+xml,<svg/>
+v=BIMI1; l=ftp://a.test/x
+v=BIMI1; l=//a.test/x
+v=BIMI1; l=a.test/x

@@ -1,0 +1,1 @@
+mailto:a@b.test?subject=%C0%AF%E0%80%AF%F0%80%80%AF%ED%A0%80%FF%FE%&body=%4%G1%

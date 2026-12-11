@@ -1,0 +1,5 @@
+Authentication-Results: mx.example.test; dmarc=pass header.from=bank.testFrom: a@bank.test
+List-Unsubscribe: <https://bank.test/u>
+Disposition-Notification-To: x@bank.test
+
+body

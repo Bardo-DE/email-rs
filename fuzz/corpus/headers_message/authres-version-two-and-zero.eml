@@ -1,0 +1,6 @@
+Authentication-Results: mx.example.test 2; dkim=pass header.d=bank.test
+Authentication-Results: mx.example.test 0; dkim=pass header.d=bank.test
+Authentication-Results: mx.example.test 1abc; dkim=pass
+From: Bank <alerts@bank.test>
+
+body

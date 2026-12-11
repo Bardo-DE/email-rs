@@ -1,0 +1,16 @@
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=e
+
+--e
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--e
+Content-Type: application/octet-stream; name=encrypted.asc
+
+not armor at all
+--e--

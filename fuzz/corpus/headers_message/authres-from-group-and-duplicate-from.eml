@@ -1,0 +1,6 @@
+Authentication-Results: mx.example.test; dmarc=pass header.from=bank.test
+From: undisclosed-recipients:;
+From: a@bank.test, b@other.test
+From: Bank <alerts@bank.test>
+
+body

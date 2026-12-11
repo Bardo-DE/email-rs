@@ -1,0 +1,24 @@
+From: fuzz@example.test
+To: bob@example.test
+Subject: Fuzz
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha512; protocol="application/pgp-signature"; boundary=b
+
+--b
+Content-Type: text/plain
+
+- -----BEGIN PGP SIGNATURE-----  
+-- 
+  
+
+--b
+Content-Type: application/pgp-signature; name=signature.asc
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYKAB0WIQQYdQbBfCWHyVRpSZlGauJU4PPXbQUCaxxqIgAKCRBGauJU4PPX
+bcIQAP4te1ZsNB5iuD09xN7fbu+HwUMAM0Gmc0DnaRxqk0F6pwD/VOGPbn7mlxFF
+PXufmEPsHohW9BLuJSdvbuqhmQNsmAc=
+=ha2O
+-----END PGP SIGNATURE-----
+--b--

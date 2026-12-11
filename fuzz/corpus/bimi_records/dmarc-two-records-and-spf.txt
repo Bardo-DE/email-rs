@@ -1,0 +1,4 @@
+v=DMARC1; p=reject; rua=mailto:d@brand.test
+v=spf1 include:_spf.example.test -all
+v=DMARC1; p=reject; rua=mailto:d@brand.test
+site-verification=abc

@@ -1,0 +1,20 @@
+Autocrypt: addr=alice@example.test; prefer-encrypt=mutual; keydata=
+ xjMEarUQwBYJKwYBBAHaRw8BAQdAsi1XFagmFg/W1f8GxFOmfvdbT81NWFXXKEb+hi2KLmzNGUZ1
+ enogPGFsaWNlQGV4YW1wbGUudGVzdD7CjAQTFggANAUCaxx4HRYhBFJuW/3aIh50kbsQBWjpP7Dw
+ CD7pAhsDAh4BAwsJBwMVCAoDFgIBAScCGQEACgkQaOk/sPAIPukdugD9FYLc2J0yr1jNQtO9pt59
+ N8qV3MCG8sYiQrhTZjNteAYBAMZsPkKXq388vI59Ddvw/bg7SgNNbagOFA2b2cT3Zt0NzjgEarUQ
+ wBIKKwYBBAGXVQEFAQEHQHGHt+lBvGTkN5qAfIpdIiMkgcYENPKZHN80kquc/AAeAwEIB8J4BBgW
+ CAAgBQJrHHgdAhsMFiEEUm5b/doiHnSRuxAFaOk/sPAIPukACgkQaOk/sPAIPunKjAD/ZkbSMeBO
+ T9trKYQFOi6lS4xTAq3L9P6mcs1THq/6FbMBAOuLuA7HBiIoPCGoXs6YW5uj7up775NZoSXKCEI8
+ KB8G
+From: Sender <alice@example.test>
+To: bob@example.test
+Subject: The plan
+Date: Thu, 24 Sep 2026 10:00:00 +0000
+Message-ID: <plan@example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Meet at noon.  
+Bring the map. 

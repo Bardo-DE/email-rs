@@ -1,0 +1,3 @@
+v=BIMI1; l=https://brand.test/logo.svg; a=https://brand.test/vmc.pem
+v=BIMI1; l=https://brand.test/logo.svg; a=https://brand.test/vmc.pem
+v=spf1 -all

@@ -1,0 +1,11 @@
+Received: x
+Resent-Date: old1
+Resent-From: a@b.test
+Resent-Date: older
+Date: author
+X-Date: no
+Date-Sent: no
+Date : spaced
+
+Date: in body
+Resent-Date: in body

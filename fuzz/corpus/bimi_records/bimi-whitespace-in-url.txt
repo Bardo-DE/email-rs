@@ -1,0 +1,4 @@
+v=BIMI1; l=https://a.test/a b.svg
+v=BIMI1; l=https://a.test/a	b.svg
+v=BIMI1; l="https://a.test/x.svg"
+v=BIMI1; l= https://a.test/x.svg 

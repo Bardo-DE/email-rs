@@ -1,0 +1,1 @@
+MaIlTo:a@b.test?SUBJECT=first&subject=second&BoDy=one&body=two&To=c@b.test&TO=d@b.test#fragment?subject=no

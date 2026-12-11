@@ -1,0 +1,14 @@
+v=DMARC1; p=quarantine; pct=256
+v=DMARC1; p=quarantine; pct=1000
+v=DMARC1; p=quarantine; pct=-1
+v=DMARC1; p=quarantine; pct=+50
+v=DMARC1; p=quarantine; pct=0
+v=DMARC1; p=quarantine; pct=100
+v=DMARC1; p=quarantine; pct=99
+v=DMARC1; p=quarantine; pct= 100 
+v=DMARC1; p=quarantine; pct=1e2
+v=DMARC1; p=quarantine; pct=０
+v=DMARC1; p=quarantine; pct=
+v=DMARC1; p=quarantine; pct=100abc
+v=DMARC1; p=quarantine; pct=007
+v=DMARC1; p=quarantine; pct=0100

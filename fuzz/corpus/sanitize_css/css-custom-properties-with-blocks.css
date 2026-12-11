@@ -1,0 +1,1 @@
+:root{--x:{position:fixed};--y:url(https://t.test/x);--z:expression(alert(1))}a{position:var(--x);background:var(--y);width:var(--z,url(x))}b{--w:{a:b;position:fixed}}

@@ -1,0 +1,17 @@
+From: a@example.test
+To: b@example.test
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary=b
+
+--b
+Content-Type: text/plain
+
+Hello
+
+--b
+Content-Type: application/pkcs7-signature; name=smime.p7s
+Content-Transfer-Encoding: base64
+
+!!!! not base64 @@@@
+--b--

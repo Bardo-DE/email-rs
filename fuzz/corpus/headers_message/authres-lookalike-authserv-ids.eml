@@ -1,0 +1,8 @@
+Authentication-Results: evil-example.test; dmarc=pass header.from=bank.test
+Authentication-Results: example.test.evil.test; dmarc=pass header.from=bank.test
+Authentication-Results: EXAMPLE.TEST.; dmarc=pass header.from=bank.test
+Authentication-Results: .example.test; dmarc=pass header.from=bank.test
+Authentication-Results: "mx.example.test"; dmarc=pass header.from=bank.test
+From: Bank <alerts@bank.test>
+
+body
