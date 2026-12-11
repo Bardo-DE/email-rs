@@ -240,14 +240,15 @@ pub mod defaults {}
 ///   is accepted*: the crate's callers are mail clients, the keys are the user's own, there is
 ///   no remote timing channel, and no fixed `rsa` release exists. If you build a service, do not
 ///   use RSA decryption in this crate for ciphertexts you did not expect, and do not report to
-///   the sender how long a step took or which failed. The reasons this crate gives do not: a key
-///   that does not unwrap, a key of the wrong size, padding that does not decode and a tag that
-///   does not hold are all [`Damaged`](crate::smime::UnreadableReason::Damaged); the reason
-///   is the same, the time taken is not (a key that does not unwrap returns before the content
-///   is decrypted, and the `rsa` crate's PKCS#1 v1.5 decryption is not constant time). RSA signing
+///   the sender how long a step took, as the `rsa` crate's decryption is not constant time. The
+///   reasons this crate gives, and the path to them, do not tell the failures apart: a key that
+///   does not unwrap and a key of the wrong size are rejected implicitly (see below), and with
+///   the padding that does not decode and the tag that does not hold they are all
+///   [`Damaged`](crate::smime::UnreadableReason::Damaged). RSA signing
 ///   (S/MIME) is blinded with the random number generator it is given, which closes the timing
 ///   channel of the same advisory for signatures; decryption is not blinded, because opening a
-///   message takes no random number generator to blind it with.
+///   message takes no random number generator to blind it with. What stays is the `rsa` crate's
+///   own non-constant-time decryption, which this crate cannot fix.
 /// - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5, reached through rPGP's X448): non-constant-time
 ///   arithmetic, with the same local-key reasoning as above. It goes when rPGP moves past
 ///   `crypto-bigint` 0.5.
@@ -276,11 +277,14 @@ pub mod defaults {}
 ///   authenticated. A failed tag and CBC padding that does not decode are both
 ///   [`Damaged`](crate::smime::UnreadableReason::Damaged), as is every other failure once the
 ///   content key is looked for: the reason is no oracle.
-///   *Timing is not the same as the reason*: a key that does not unwrap returns before the
-///   content is decrypted, and the `rsa` crate's PKCS#1 v1.5 decryption is not constant time, so
-///   the time of an attempt can tell failures apart. A caller that lets an attacker time many
-///   decryptions should not rely on the reason being alike (the caveat of the Marvin note
-///   above).
+///   Key-unwrap failures are rejected implicitly, as draft-irtf-cfrg-rsa-guidance and OpenSSL 3.2
+///   do for PKCS#1 v1.5: a key that does not unwrap, or unwraps to a size the content algorithm
+///   does not take, is replaced by a stand-in derived from the private key and the wrapped bytes,
+///   and the content is decrypted with it by the same code as with a real key, so it fails at
+///   the padding or the tag with the same reason by the same path (RSAES-OAEP is treated the
+///   same, for uniformity). With several recipient infos for the user's identities, each is tried
+///   in the message's order, which is not secret. The remaining caveat is the one of the Marvin
+///   note above, the `rsa` crate's own decryption.
 /// - OpenPGP: only the integrity-protected packet (SEIPD, RFC 9580 section 5.13) is decrypted.
 ///   Its modification detection code is checked as the content is read to its end, and a failure
 ///   is [`UnreadableReason::Content`](crate::openpgp::UnreadableReason::Content). The obsolete

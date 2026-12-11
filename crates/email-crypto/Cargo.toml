@@ -68,6 +68,9 @@ cbc = { version = "0.1.2", features = ["std"], optional = true }
 aes-gcm = { version = "0.10.3", optional = true }
 sha2 = { workspace = true, features = ["oid"], optional = true }
 hmac = { workspace = true, optional = true }
+# Constant-time selection of the stand-in key in `smime/keys.rs`. Already in the tree through
+# RustCrypto; no new crate.
+subtle = { version = "2.6.1", optional = true }
 # A Verified Mark Certificate carries its logo gzipped (`vmc.rs`). Already in the tree
 # through usvg and reqwest.
 flate2 = { workspace = true, optional = true }
@@ -89,7 +92,7 @@ smime = [
     "dep:mail-parser", "dep:rand", "dep:sha1", "dep:base64",
     "dep:cms", "dep:x509-cert", "dep:der", "dep:spki", "dep:const-oid", "dep:pkcs12", "dep:pkcs5",
     "dep:pkcs8", "dep:des", "dep:rsa", "dep:p256", "dep:p384", "dep:aes", "dep:cbc", "dep:aes-gcm",
-    "dep:sha2", "dep:hmac", "dep:signature",
+    "dep:sha2", "dep:hmac", "dep:signature", "dep:subtle",
 ]
 # The check of a BIMI Verified Mark Certificate (`vmc`): reads a certificate, so it needs `smime`.
 vmc = ["smime", "dep:base64", "dep:flate2"]

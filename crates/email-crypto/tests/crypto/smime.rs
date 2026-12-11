@@ -1215,12 +1215,14 @@ fn every_failure_to_decrypt_is_one_reason() {
         .unwrap()
         .encrypt_padded_vec_mut::<Pkcs7>(INNER);
     // The key transport does not decrypt; the key is the wrong size; the padding does not decode.
-    let cases = [
-        envelope(&[7u8; 256], &good),
-        envelope(&wrap(&[1u8; 7]), &good),
-        envelope(&wrap(&key), &good[..good.len() - 1]),
-    ];
-    for case in cases {
+    let cases = || {
+        [
+            envelope(&[7u8; 256], &good),
+            envelope(&wrap(&[1u8; 7]), &good),
+            envelope(&wrap(&key), &good[..good.len() - 1]),
+        ]
+    };
+    for case in cases() {
         assert_eq!(
             case,
             Encryption::Unreadable {
@@ -1228,6 +1230,9 @@ fn every_failure_to_decrypt_is_one_reason() {
             }
         );
     }
+    // The stand-in for a key that does not unwrap is the same each time (implicit rejection), so
+    // the same bad message fails the same way twice.
+    assert_eq!(cases(), cases());
     assert_eq!(envelope(&wrap(&key), &good), Encryption::Decrypted);
 }
 

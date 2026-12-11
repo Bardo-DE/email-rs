@@ -19,7 +19,7 @@ The first release.
 - Protected headers: those that name people (`From`, `Sender`, `Reply-To`, `To`, `Cc`) replace the outer ones only under a good signature whose signer names the inner `From`.
 - Refuses OpenPGP data without integrity protection, PKCS#12 without a MAC, CBC inside authenticated-enveloped data, and RSA keys outside `Limits::rsa_bits` (2048 to 4096 bits; a signer past it is `Unsupported`, not forged).
 - `Limits` on every reader, with private fields, getters and `with_*` setters, and a bound on the signatures and on the certificates a message carries (`max_signatures`, `max_items`) so that what a message can make a check cost is bounded; no I/O, no panics on any input, `#![forbid(unsafe_code)]`; a `testing` feature with throwaway keys, outside semver.
-- One reason (`UnreadableReason::Damaged`) for every failure to decrypt once the content key is looked for, so the reason is no padding oracle.
+- One reason (`UnreadableReason::Damaged`) for every failure to decrypt once the content key is looked for, so the reason is no padding oracle. A wrapped key that does not unwrap, or is the wrong size, is rejected implicitly: a stand-in key derived from the private key and the wrapped bytes goes through the same content decryption, so the failure takes the same path to the same reason (the only timing left is the `rsa` crate's own, RUSTSEC-2023-0071).
 
 [Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-crypto-v0.1.0...HEAD
 [0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/email-crypto-v0.1.0

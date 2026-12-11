@@ -267,18 +267,29 @@ impl PrivateKey {
         }
     }
 
-    /// The content-encryption key a key-transport recipient info carries, decrypted.
+    /// The content-encryption key a key-transport recipient info carries, decrypted, always
+    /// `key_len` bytes long.
     ///
-    /// RSA only: PKCS#1 v1.5 (RFC 8017 §7.2) or RSAES-OAEP (RFC 8017 §7.1, RFC 4055). The `rsa`
-    /// crate's PKCS#1 v1.5 decryption is not constant-time (RUSTSEC-2023-0071, the Marvin
-    /// attack); that matters to a server answering strangers' ciphertexts, and here the only
-    /// ciphertexts decrypted are the user's own mail, opened on the user's own machine, with no
-    /// answer sent anywhere.
+    /// RSA only: PKCS#1 v1.5 (RFC 8017 §7.2) or RSAES-OAEP (RFC 8017 §7.1, RFC 4055). A key that
+    /// does not unwrap, or unwraps to a size other than `key_len`, is **rejected implicitly**
+    /// (the way of draft-irtf-cfrg-rsa-guidance and OpenSSL 3.2 for PKCS#1 v1.5): it is replaced
+    /// by a stand-in, [`stand_in`], derived from the private key and the wrapped bytes, so the
+    /// caller decrypts the content with it whether the unwrapping worked or not, and the failure
+    /// shows at the padding or the tag, as one reason, and not as an early return. Only what the
+    /// message states in the open (an algorithm or parameters not read, a key that is not RSA)
+    /// is an error here.
+    ///
+    /// What is left is the `rsa` crate's own decryption, which is not constant time
+    /// (RUSTSEC-2023-0071, the Marvin attack) and which this crate cannot change.
     pub(crate) fn unwrap_key(
         &self,
         algorithm: &AlgorithmIdentifierOwned,
         wrapped: &[u8],
+        key_len: usize,
     ) -> Result<Zeroizing<Vec<u8>>, UnreadableReason> {
+        use rsa::traits::PrivateKeyParts;
+        use sha2::Digest;
+        use subtle::{Choice, ConditionallySelectable};
         let Repr::Rsa(key) = &self.repr else {
             return Err(UnreadableReason::NotKeyTransport);
         };
@@ -303,9 +314,82 @@ impl PrivateKey {
                 algorithm: ObjectIdentifier::of(&algorithm.oid),
             });
         };
-        clear
-            .map(Zeroizing::new)
-            .map_err(|_| UnreadableReason::Damaged)
+        let secret = Zeroizing::new(<[u8; 32]>::from(
+            sha2::Sha256::new()
+                .chain_update(STAND_IN_LABEL)
+                .chain_update(Zeroizing::new(key.d().to_bytes_be()).as_slice())
+                .finalize(),
+        ));
+        let stand_in = stand_in(&secret, wrapped, key_len);
+        let clear = Zeroizing::new(clear.unwrap_or_default());
+        let right = Choice::from(u8::from(clear.len() == key_len));
+        let mut padded = Zeroizing::new(Vec::with_capacity(key_len));
+        padded.extend(
+            clear
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(0))
+                .take(key_len),
+        );
+        // An empty unwrapping (a failure) is never of the right size, unless a key of no size is
+        // asked for, and then the stand-in is empty too.
+        Ok(Zeroizing::new(
+            stand_in
+                .iter()
+                .zip(padded.iter())
+                .map(|(stand_in, clear)| u8::conditional_select(stand_in, clear, right))
+                .collect(),
+        ))
+    }
+}
+
+/// What the secret a private key gives the stand-in is hashed under, so it is no other use of
+/// the key's bytes.
+const STAND_IN_LABEL: &[u8] = b"email-crypto S/MIME implicit rejection v1";
+
+/// The key a wrapped key that does not unwrap is replaced by: `len` bytes of HMAC-SHA-256 under
+/// `secret` (a hash of the private key), over the wrapped bytes and a block counter. The same
+/// private key and bytes give the same stand-in, so a bad message fails the same way each time;
+/// without the private key it cannot be told from random.
+fn stand_in(secret: &[u8; 32], wrapped: &[u8], len: usize) -> Zeroizing<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    // HMAC pads a key shorter than the hash's block with zeros; the padded form is the array
+    // the constructor takes.
+    let key: Zeroizing<[u8; 64]> = Zeroizing::new(std::array::from_fn(|at| {
+        secret.get(at).copied().unwrap_or(0)
+    }));
+    let block = |counter: u32| {
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new((&*key).into());
+        mac.update(wrapped);
+        mac.update(&counter.to_be_bytes());
+        mac.finalize().into_bytes()
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(len.next_multiple_of(32)));
+    // A key is at most a few dozen bytes, so the counter does not wrap.
+    (0u32..)
+        .take(len.div_ceil(32))
+        .for_each(|counter| out.extend_from_slice(&block(counter)));
+    out.truncate(len);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stand_in;
+
+    #[test]
+    fn the_stand_in_is_the_size_asked_and_follows_the_secret_and_the_bytes() {
+        let secret = [7u8; 32];
+        for len in [0, 1, 16, 24, 32, 33, 70] {
+            assert_eq!(stand_in(&secret, b"wrapped", len).len(), len);
+        }
+        let first = stand_in(&secret, b"wrapped", 32);
+        assert_eq!(first, stand_in(&secret, b"wrapped", 32));
+        assert_ne!(first, stand_in(&secret, b"wrapped too", 32));
+        assert_ne!(first, stand_in(&[8u8; 32], b"wrapped", 32));
+        // Longer ones do not repeat a block.
+        let long = stand_in(&secret, b"wrapped", 64);
+        assert_ne!(long[..32], long[32..]);
     }
 }
 

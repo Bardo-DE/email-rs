@@ -771,6 +771,7 @@ dependencies = [
  "signature",
  "smallvec",
  "spki",
+ "subtle",
  "thiserror",
  "x509-cert",
  "zeroize",

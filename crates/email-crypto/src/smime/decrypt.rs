@@ -66,8 +66,14 @@ fn decrypt_content(
         (data.recip_infos, data.encrypted_content, None)
     };
     let to = ids(&infos);
-    // Every key the message is wrapped for that an identity given holds, in the message's order:
-    // the first to unwrap is used, and when none does, the last one's reason is the answer.
+    let key_len = content_key_len(&content.content_enc_alg);
+    let (content, auth) = (&content, auth.as_ref());
+    // Every key the message is wrapped for that an identity given holds, in the message's order.
+    // A key that does not unwrap is replaced by a stand-in (implicit rejection, see
+    // `PrivateKey::unwrap_key`) and the content is decrypted with it all the same, so a key that
+    // unwrapped and one that did not take one path to one reason. So the first whose content
+    // decrypts is used, and when none does, the last one's reason is the answer. With several
+    // matching recipients the order of the tries is not secret: it is the message's own.
     match infos
         .0
         .iter()
@@ -81,32 +87,37 @@ fn decrypt_content(
                 .iter()
                 .filter(move |identity| id.identifies(identity.cert()))
                 .map(move |identity| {
-                    identity
-                        .key()
-                        .unwrap_key(&ktri.key_enc_alg, ktri.enc_key.as_bytes())
+                    let cek = identity.key().unwrap_key(
+                        &ktri.key_enc_alg,
+                        ktri.enc_key.as_bytes(),
+                        key_len,
+                    )?;
+                    let ciphertext = content
+                        .encrypted_content
+                        .as_ref()
+                        .map(OctetString::as_bytes)
+                        .ok_or(UnreadableReason::NoContent)?;
+                    content_decrypt(&content.content_enc_alg, &cek, ciphertext, auth, keys)
                 })
         })
         .try_fold(None, |_, attempt| match attempt {
-            Ok(cek) => ControlFlow::Break(cek),
+            Ok(plain) => ControlFlow::Break(plain),
             Err(why) => ControlFlow::Continue(Some(why)),
         }) {
-        ControlFlow::Break(cek) => {
-            let ciphertext = content
-                .encrypted_content
-                .as_ref()
-                .map(OctetString::as_bytes)
-                .ok_or_else(|| unreadable(UnreadableReason::NoContent))?;
-            content_decrypt(
-                &content.content_enc_alg,
-                &cek,
-                ciphertext,
-                auth.as_ref(),
-                keys,
-            )
-            .map_err(unreadable)
-        }
+        ControlFlow::Break(plain) => Ok(plain),
         ControlFlow::Continue(Some(why)) => Err(unreadable(why)),
         ControlFlow::Continue(None) => Err(Encryption::CannotDecrypt { to }.into()),
+    }
+}
+
+/// The size of the key `algorithm` takes, for the stand-in a key that does not unwrap is
+/// replaced by. An algorithm not read here is refused by [`content_decrypt`] whatever the key is,
+/// so its size is any.
+fn content_key_len(algorithm: &AlgorithmIdentifierOwned) -> usize {
+    match algorithm.oid {
+        asn1::AES128_CBC | asn1::AES128_GCM => 16,
+        asn1::AES192_CBC | asn1::AES192_GCM | asn1::DES_EDE3_CBC => 24,
+        _ => 32,
     }
 }
 
