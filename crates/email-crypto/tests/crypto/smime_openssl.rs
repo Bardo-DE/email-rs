@@ -9,6 +9,7 @@
 use email_crypto::smime::{self, Identity, Keys, Options};
 use email_crypto::smime::{Encryption, Verification};
 use email_crypto::testing::smime::*;
+use email_crypto::{ErrorKind, Format};
 use std::path::Path;
 use std::process::Command;
 
@@ -283,7 +284,15 @@ fn pkcs12_files_go_both_ways() {
             // way out named.
             match read {
                 Ok(read) => assert_eq!(read.cert(), alice().cert()),
-                Err(e) => assert!(e.to_string().contains("export it again"), "{e}"),
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Unsupported(Format::Pkcs12), "{e}");
+                    let why = std::error::Error::source(&e).map(ToString::to_string);
+                    assert!(
+                        why.as_deref()
+                            .is_some_and(|why| why.contains("export it again")),
+                        "{why:?}"
+                    );
+                }
             }
         }
     }
