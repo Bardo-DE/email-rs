@@ -1,0 +1,1 @@
+doc-valid-idents = ["OpenPGP", "OpenSSL", "PKCS", "BIMI", "DMARC", "DKIM", "S/MIME", "GnuPG", "rPGP", "RustCrypto", "IETF", ".."]

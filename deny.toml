@@ -1,0 +1,38 @@
+# cargo deny check — advisories, licences, bans and sources for the published crates.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # Marvin: RSA decryption timing. No fixed rsa release. See SECURITY.md.
+    { id = "RUSTSEC-2023-0071", reason = "no fix; local-key decryption offers no remote timing oracle" },
+    # crypto-bigint 0.5 via rPGP's X448. No rPGP release past it. See SECURITY.md.
+    { id = "RUSTSEC-2026-0387", reason = "no fix through pgp; X448 runs on the caller's own key" },
+    # curve25519-dalek 4's AVX-512 backend, selected only on nightly Rust. See SECURITY.md.
+    { id = "RUSTSEC-2026-0620", reason = "no fix through pgp; the AVX-512 backend needs nightly" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    # Weak, file-level copyleft (cssparser and html5ever's family): fine to depend on.
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
