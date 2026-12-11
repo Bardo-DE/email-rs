@@ -300,19 +300,22 @@ fn read_declarations(
                 let custom = property
                     .as_deref()
                     .is_some_and(|name| name.starts_with("--"));
-                let in_value = value_from.is_some();
-                if !in_value {
-                    // A rule's block (or a nested rule's): what came before was its prelude.
+                // Only a custom property takes a `{}` block as its value. Anywhere else, CSS
+                // Syntax gives up on the declaration and reads it again as a nested rule: what came
+                // before the block is the rule's prelude (`position:x{...}` is a rule whose
+                // selector is `position:x`), and the block holds declarations.
+                let custom_value = value_from.is_some() && custom;
+                if !custom_value {
                     property = None;
+                    value_from = None;
                 }
-                let descend = !(in_value && custom);
                 let _ = parser.parse_nested_block(|inner| {
-                    if descend {
+                    if !custom_value {
                         read_declarations(inner, true, found);
                     }
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
-                if !in_value {
+                if !custom_value {
                     at_start = in_list;
                 }
             }
@@ -429,6 +432,12 @@ mod tests {
             names("a{--x:{position:fixed}}", false)
                 .iter()
                 .all(|d| !d.starts_with("position"))
+        );
+        // A `{}` block in an ordinary property's value makes it a nested rule, not a
+        // declaration: the selector here is `position:x`, and `color` is inside it.
+        assert_eq!(
+            names("a{position:x{color:red}y:z}", false),
+            ["color:red", "y:z"]
         );
     }
 }
