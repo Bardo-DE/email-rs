@@ -13,6 +13,21 @@ fn limit_of(result: email_sanitize::Result<email_sanitize::Sanitized>) -> Option
     }
 }
 
+/// Markup that looks deep but that the parser builds flat is not refused: a `<table>` inside a
+/// table closes the one before it, and a formatting element reopened in each paragraph is the same
+/// entry every round, so the parser keeps at most three of them (the "Noah's Ark" clause).
+#[test]
+fn markup_the_parser_builds_flat_is_sanitized() {
+    let sanitizer = sanitizer(Css::Removed);
+    for html in [
+        "<table>".repeat(100_000),
+        "<font><p></font>".repeat(20_000),
+        "<i><p></i>".repeat(20_000),
+    ] {
+        assert!(sanitizer.sanitize(&html).is_ok(), "{}", &html[..12]);
+    }
+}
+
 /// A hundred thousand nested elements is refused before a tree is built of them, as an error
 /// and not a stack overflow, in every way of nesting and with every kind of end tag.
 #[test]
@@ -24,12 +39,16 @@ fn markup_nested_past_the_limit_is_refused_not_built() {
         // End tags no parser would honour must not keep the count down.
         "<div></span>".repeat(100_000),
         "<div></p></b>".repeat(100_000),
-        "<table>".repeat(100_000),
         "<b><i>".repeat(60_000),
         "<table><td>".repeat(100_000),
     ];
     for html in &shapes {
-        assert_eq!(limit_of(sanitizer.sanitize(html)), Some(Limit::Depth));
+        assert_eq!(
+            limit_of(sanitizer.sanitize(html)),
+            Some(Limit::Depth),
+            "{}",
+            &html[..12]
+        );
     }
 }
 
@@ -67,9 +86,9 @@ fn the_depth_limit_is_the_callers_to_set() {
         .expect("a sanitizer");
     let ok = "<div><div><div><div>x</div></div></div></div>";
     let too_deep = "<div><div><div><div><div>x</div></div></div></div></div>";
-    // Short markup is under the limit by its length alone; pad it past the shortcut.
     let pad = "<!-- ".to_owned() + &"-".repeat(200) + " -->";
     assert!(sanitizer.sanitize(&format!("{pad}{ok}")).is_ok());
+    assert!(sanitizer.sanitize(ok).is_ok());
     assert_eq!(
         limit_of(sanitizer.sanitize(&format!("{pad}{too_deep}"))),
         Some(Limit::Depth)
@@ -107,16 +126,14 @@ fn css_nested_past_the_limit_is_dropped_and_the_stack_survives() {
 }
 
 /// A parser repairs misnested formatting elements by cloning them, nesting each round one level
-/// deeper (`<a><div></a>`), at a cost quadratic in the rounds. The depth is bounded before the
-/// parse, so these are refused as nesting, fast.
+/// deeper (`<a><div></a>`), at a cost quadratic in the rounds. The parse is counted before
+/// ammonia sees it and stopped within a few kilobytes of it, so these are refused as nesting, fast.
 #[test]
 fn misnested_formatting_elements_are_refused_before_they_are_parsed() {
     let sanitizer = sanitizer(Css::Removed);
     for html in [
         "<a><div></a>".repeat(20_000),
         "<b><div></b>".repeat(20_000),
-        "<font><p></font>".repeat(20_000),
-        "<i><p></i>".repeat(20_000),
         "<a><div></a>".repeat(200_000),
     ] {
         assert_eq!(
@@ -161,7 +178,6 @@ fn a_result_past_the_output_limit_is_refused() {
 /// deep is refused when the limit is the caller's own and small.
 #[test]
 fn the_depth_of_the_built_tree_is_held_to_the_limit() {
-    // Short enough to get past the length shortcut only when padded.
     let pad = "<!-- ".to_owned() + &"-".repeat(400) + " -->";
     let sanitizer = Sanitizer::builder()
         .limits(Limits::default().with_max_depth(8))
@@ -233,4 +249,93 @@ fn void_elements_old_and_new_hold_nothing() {
         let html = format!("{pad}<div>{}x</div>", format!("<{tag}>").repeat(50));
         assert!(sanitizer.sanitize(&html).is_ok(), "{tag}");
     }
+}
+
+fn refused_for_size_or_depth(result: email_sanitize::Result<email_sanitize::Sanitized>) -> bool {
+    matches!(limit_of(result), Some(Limit::Depth | Limit::Elements))
+}
+
+/// A formatting element that is never closed is rebuilt in front of the text after each end tag
+/// that pops it from the stack. With a different attribute each time none are alike, so none
+/// are dropped as copies, and the parser builds a quadratic number of elements for a linear
+/// message. The tags a sender wrote do not say so; the parse is counted instead.
+#[test]
+fn formatting_elements_with_unique_attributes_are_refused_before_ammonia_builds_them() {
+    let sanitizer = sanitizer(Css::Removed);
+    let html: String = (0..20_000)
+        .map(|n| format!("<div><b i={n}></div>"))
+        .collect();
+    let started = std::time::Instant::now();
+    assert!(refused_for_size_or_depth(sanitizer.sanitize(&html)));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    // The same with the other formatting elements.
+    for tag in ["i", "font", "strong", "u", "em"] {
+        let html: String = (0..5_000)
+            .map(|n| format!("<div><{tag} k={n}></div>"))
+            .collect();
+        assert!(
+            refused_for_size_or_depth(sanitizer.sanitize(&html)),
+            "{tag}"
+        );
+    }
+}
+
+/// End tags the parser ignores (no such element in scope) close nothing, whatever the tag.
+#[test]
+fn end_tags_the_parser_ignores_do_not_hide_depth() {
+    let sanitizer = sanitizer(Css::Removed);
+    for html in [
+        "<div><object></div>".repeat(100_000),
+        "<div><marquee></div>".repeat(100_000),
+        "<div><applet></div>".repeat(100_000),
+        "<table><td>".repeat(100_000),
+        "<td><table>".repeat(100_000),
+        "<template><div>".repeat(100_000),
+    ] {
+        assert_eq!(
+            limit_of(sanitizer.sanitize(&html)),
+            Some(Limit::Depth),
+            "{}",
+            &html[..24]
+        );
+    }
+}
+
+/// Mail that is large, or deep and legal, is read: the bounds are on what a parser's repair can
+/// build, not on size.
+#[test]
+fn large_and_deep_legal_mail_is_accepted() {
+    for css in [Css::Removed, Css::Scrubbed] {
+        let sanitizer = sanitizer(css);
+        assert!(sanitizer.sanitize(&"<p>a</p>".repeat(50_000)).is_ok());
+        let deep = format!("{}x{}", "<div>".repeat(200), "</div>".repeat(200));
+        assert!(sanitizer.sanitize(&deep).is_ok());
+        let table = format!(
+            "<table>{}</table>",
+            "<tr><td><b>a</b></td><td><i>b</i> <a href=\"https://a.test\">c</a></td></tr>"
+                .repeat(20_000)
+        );
+        assert!(sanitizer.sanitize(&table).is_ok());
+        // Unclosed formatting in every paragraph is rebuilt in each, a few elements for each.
+        let sloppy = "<p><b><i>x</p>".repeat(20_000);
+        assert!(sanitizer.sanitize(&sloppy).is_ok());
+    }
+}
+
+/// A template's contents are a tree of their own, and a message that nests deeply inside one is
+/// refused like any other.
+#[test]
+fn nesting_inside_a_template_counts() {
+    let sanitizer = sanitizer(Css::Removed);
+    let html = format!("<template>{}</template>", "<div>".repeat(1000));
+    assert_eq!(limit_of(sanitizer.sanitize(&html)), Some(Limit::Depth));
+}
+
+#[test]
+fn the_element_limit_has_a_label_of_its_own() {
+    assert_eq!(Limit::Elements.to_string(), "element count");
 }

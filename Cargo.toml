@@ -17,10 +17,11 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 email-headers = { path = "crates/email-headers", version = "0.1.0" }
-ammonia = "4.2.6"
+# One parser generation: ammonia 4.2.x is on html5ever 0.40.x.
+ammonia = ">=4.2.6, <4.3"
 # Pinned to ammonia's own: email-sanitize reads what ammonia wrote with the same parser
 # generation (a parser differential is where mutation XSS lives). Move with ammonia.
-html5ever = "0.40.1"
+html5ever = ">=0.40.1, <0.41"
 base64 = "0.22.1"
 chardetng = "1.0"
 encoding_rs = "0.8.44"

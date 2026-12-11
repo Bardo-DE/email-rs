@@ -45,7 +45,8 @@ impl Limits {
     /// (`<a><div></a>` repeated is nine times larger when it is written back), so what comes out
     /// can be many times what went in. This bounds what is returned and what the second pass
     /// reads. It cannot bound what the first pass builds before it is written: that is bounded by
-    /// `max_input` and the parser's own repair, which clones at most a few elements per end tag.
+    /// `max_input`, [`max_depth`](Limits::max_depth) and the element budget (no more elements
+    /// than the markup has bytes), which the parse is held to before ammonia runs.
     #[must_use]
     pub fn max_output(&self) -> usize {
         self.max_output
@@ -53,11 +54,13 @@ impl Limits {
 
     /// The deepest element nesting one call accepts. Default 256.
     ///
-    /// Read twice. Before anything is parsed, from the start and end tags, with a table counted
-    /// twice for the body it implies (an estimate that does not model how a parser repairs
-    /// misnested formatting elements, which can nest deeper than the tags say). And on the
-    /// markup each cleaning pass wrote, which is balanced and so gives the depth of the tree the
-    /// parser really built. The markup returned is never deeper than this.
+    /// Read from the tree html5ever's own tree builder builds, the one ammonia cleans, so it is
+    /// the real depth, repairs and implied elements (a table's `tbody`) included, and not an
+    /// estimate from the tags. The markup is parsed once before ammonia sees it, in chunks, and
+    /// refused as soon as a chunk takes the tree past this (with [`Limit::Elements`](crate::Limit::Elements)
+    /// bounding what a parser's repair can build in the meantime: more elements than the markup
+    /// has bytes). It is read again on the markup each cleaning pass wrote. The markup returned
+    /// is never deeper than this.
     #[must_use]
     pub fn max_depth(&self) -> usize {
         self.max_depth

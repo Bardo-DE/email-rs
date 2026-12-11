@@ -86,6 +86,9 @@ pub enum Config {
     /// digits and `-`), or one whose content the sanitizer removes with it (`script`, `style`,
     /// `svg`, `iframe`, `title`...).
     StyleAttributeTag(&'static str),
+    /// [`Builder::style_attribute`](crate::Builder::style_attribute) named the same tag twice,
+    /// in one call or two: one tag has one hook, and the second would be a hook that never runs.
+    StyleAttributeTwice(&'static str),
 }
 
 impl fmt::Display for Config {
@@ -102,6 +105,9 @@ impl fmt::Display for Config {
                 "`{tag}` cannot carry a style attribute: it is not a lower-case element name, \
                  or its content is removed with it"
             ),
+            Config::StyleAttributeTwice(tag) => {
+                write!(f, "`{tag}` is given a style hook twice: a tag has one")
+            }
         }
     }
 }
@@ -117,6 +123,11 @@ pub enum Limit {
     Output,
     /// [`Limits::max_depth`](crate::Limits::max_depth).
     Depth,
+    /// The number of elements the parser built for the markup: more than the markup has bytes
+    /// (and a small allowance), which only a parser's repair of misnested formatting elements
+    /// makes of so short a message. Not a [`Limits`](crate::Limits) field: the budget is the
+    /// length of the markup read.
+    Elements,
 }
 
 impl fmt::Display for Limit {
@@ -125,6 +136,7 @@ impl fmt::Display for Limit {
             Limit::Input => "input size",
             Limit::Output => "output size",
             Limit::Depth => "element nesting",
+            Limit::Elements => "element count",
         })
     }
 }

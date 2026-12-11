@@ -634,10 +634,15 @@ fn skip_rule(parser: &mut Parser<'_>) {
     .any(|ends| ends);
 }
 
-/// Every `<style>` element's text in markup the sanitizer serialized, scrubbed as a sheet. The
-/// serializer writes a style element's text raw and escapes `<` in attribute values, and the
-/// parser ended the element at the first `</style`, so the text between an opening tag and the
-/// next `</style>` is the whole sheet.
+/// Every `<style>` element's text in markup the sanitizer serialized, scrubbed as a sheet.
+///
+/// The serializer writes a style element's text raw, and escapes `<` in the text of every other
+/// element and in attribute values, so `<style` in the markup opens a style element and nothing
+/// else. The text ends where the parser that reads it back ends it: at `</style` followed by a
+/// tab, a line feed, a form feed, a carriage return, a space, `/` or `>` (the tokenizer's rule
+/// for the end of RAWTEXT), or at the end of the markup. A `</style` followed by anything else
+/// (`</stylex>`, `</style1>`) is text of the sheet, and the sheet goes on past it: ending it
+/// there would leave the rest unscrubbed, which a browser reads as the same sheet.
 pub(crate) fn scrub_style_elements(html: &str, cx: &Settings<'_>) -> String {
     std::iter::successors(Some(cut_style(html, cx)), |cut| {
         cut.rest.map(|rest| cut_style(rest, cx))
@@ -657,9 +662,10 @@ struct StyleCut<'a> {
     rest: Option<&'a str>,
 }
 
-/// `markup` cut at its first `<style>` element's opening tag and the next `</style>`.
+/// `markup` cut at its first `<style>` element's opening tag and the end of its text (see
+/// [`scrub_style_elements`]).
 fn cut_style<'a>(markup: &'a str, cx: &Settings<'_>) -> StyleCut<'a> {
-    let tag_end = find_ci(markup, "<style").and_then(|open| {
+    let tag_end = find_tag(markup, "<style", false).and_then(|open| {
         markup
             .get(open..)
             .and_then(|tail| tail.find('>'))
@@ -673,7 +679,7 @@ fn cut_style<'a>(markup: &'a str, cx: &Settings<'_>) -> StyleCut<'a> {
         },
         Some(tag_end) => {
             let body = markup.get(tag_end..).unwrap_or("");
-            let close = find_ci(body, "</style").unwrap_or(body.len());
+            let close = find_tag(body, "</style", true).unwrap_or(body.len());
             StyleCut {
                 head: markup.get(..tag_end).unwrap_or(""),
                 sheet: scrub(body.get(..close).unwrap_or(""), Context::Rules, cx),
@@ -683,13 +689,25 @@ fn cut_style<'a>(markup: &'a str, cx: &Settings<'_>) -> StyleCut<'a> {
     }
 }
 
-/// Where `needle` (ASCII) first occurs in `hay`, ignoring ASCII case. One pass over the bytes,
-/// and it stops at the first match: a document of many style elements is read once in all.
-fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    let needle = needle.as_bytes();
-    hay.as_bytes()
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
+/// Where `name` (ASCII, `<style` or `</style`) first occurs in `hay`, ignoring ASCII case, as the
+/// start of a tag of that name: followed by a tab, a line feed, a form feed, a carriage return, a
+/// space, `/` or `>`, or by the end of `hay` when `at_end` says that is a tag too. A hit followed
+/// by anything else is passed over. One pass over the bytes, and it stops at the first match: a
+/// document of many style elements is read once in all.
+fn find_tag(hay: &str, name: &str, at_end: bool) -> Option<usize> {
+    let bytes = hay.as_bytes();
+    let name = name.as_bytes();
+    bytes
+        .windows(name.len())
+        .enumerate()
+        .find_map(|(at, window)| {
+            let named = window.eq_ignore_ascii_case(name);
+            let ends = match bytes.get(at + name.len()) {
+                None => at_end,
+                Some(next) => matches!(next, b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>'),
+            };
+            (named && ends).then_some(at)
+        })
 }
 
 #[cfg(test)]

@@ -14,7 +14,12 @@ The first release.
 
 - An allowlist HTML sanitizer for email on ammonia, with remote images blocked by default and every remote fetch reported.
 - A CSS scrub for `style` attributes and `<style>` elements that drops everything that fetches, runs or escapes its frame.
-- A linear pre-parse depth check that refuses markup html5ever would repair in quadratic time.
+- A bound on the real parse: the markup is parsed by html5ever's own tree builder into a counting sink, in chunks, and refused (`Limit::Depth`, `Limit::Elements`) as soon as the tree is deeper than `max_depth` or has more elements than the markup has bytes, so markup that makes the parser repair its way into a quadratic tree is refused before ammonia builds it.
+- `<style>` text ends where the HTML tokenizer ends it (`</style` and a delimiter), so a `</stylex>` in a sheet cannot leave the rest of it unscrubbed.
+- `blocked_remote()` and `remote_fetches()` count only the URLs of elements and attributes that stay in the output, and `remote_fetches()` is deduplicated in linear time.
+- `noscript` is removed with its content.
+- `Builder::style_attribute` named twice for one tag is `Config::StyleAttributeTwice` at `build()`.
+- `ammonia` is held to `>=4.2.6, <4.3` and `html5ever` to `>=0.40.1, <0.41`, one parser generation.
 - `Limits` on input, output, depth and CSS nesting; no I/O, no panics on any input.
 
 [Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-sanitize-v0.1.0...HEAD

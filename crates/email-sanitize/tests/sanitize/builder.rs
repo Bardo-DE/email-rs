@@ -44,7 +44,7 @@ fn a_style_hook_is_for_a_sanitizer_that_removes_css() {
 fn a_style_hook_on_a_tag_that_cannot_carry_one_is_a_config_error() {
     let tags = [
         "svg", "script", "style", "title", "iframe", "template", "xml", "noembed", "noframes",
-        "audio", "video", "canvas", "select", "datalist", "option", "P", "", "a b",
+        "noscript", "audio", "video", "canvas", "select", "datalist", "option", "P", "", "a b",
     ];
     for tag in tags {
         let error = Sanitizer::builder()
@@ -247,4 +247,35 @@ fn the_default_sanitizer_blocks_remote_images_and_removes_css() {
     assert_eq!(safe.blocked_remote(), 1);
     assert_eq!(safe.to_string(), safe.as_str());
     assert_eq!(String::from(safe.clone()), safe.into_string());
+}
+
+/// A tag has one hook. A second, in the same call or another, would never run, so it is refused
+/// when the sanitizer is built.
+#[test]
+fn a_style_hook_named_twice_for_one_tag_is_a_config_error() {
+    let kinds = [
+        Sanitizer::builder()
+            .style_attribute(&["p"], |style| Some(style.to_owned()))
+            .style_attribute(&["span", "p"], |_| None)
+            .build(),
+        Sanitizer::builder()
+            .style_attribute(&["p", "p"], |style| Some(style.to_owned()))
+            .build(),
+    ];
+    for built in kinds {
+        let error = built.expect_err("a tag with two hooks");
+        assert_eq!(
+            error.kind(),
+            &ErrorKind::Config(Config::StyleAttributeTwice("p"))
+        );
+        assert!(error.to_string().contains("twice"), "{error}");
+    }
+    // Two tags, two hooks, is what the call is for.
+    assert!(
+        Sanitizer::builder()
+            .style_attribute(&["p"], |style| Some(style.to_owned()))
+            .style_attribute(&["span"], |_| None)
+            .build()
+            .is_ok()
+    );
 }

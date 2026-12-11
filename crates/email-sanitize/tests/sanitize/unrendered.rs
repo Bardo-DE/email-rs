@@ -80,12 +80,14 @@ const SAMPLES: &[Sample] = &[
         html: "<table><tr><td><svg><title>Logo</title></svg></td><td><title>Stray</title>Hello</td></tr></table>",
         shown: "Hello",
     },
-    // What a mail client does draw stays.
     Sample {
-        name: "noscript, since no mail client runs script",
-        html: "<noscript>Open this in a browser.</noscript><p>Body</p>",
-        shown: "Open this in a browser. Body",
+        // The parser reads it as raw text with scripting on, so what is left of it would come out
+        // as escaped markup in the letter.
+        name: "noscript, a fallback for a page that runs script",
+        html: "<noscript><p>Open this in a browser.</p><a href=\"https://example.test/x\">here</a></noscript><p>Body</p>",
+        shown: "Body",
     },
+    // What a mail client does draw stays.
     Sample {
         name: "an object's fallback, shown where the plugin is not",
         html: "<object data=\"https://example.test/o\">The chart</object><p>Body</p>",

@@ -17,8 +17,14 @@
 //!   own code, and [`Builder::build`] refuses the one configuration that would make ammonia
 //!   assert. A panic inside a hook the caller gives to [`Builder::style_attribute`] is the
 //!   caller's, and leaves the sanitizer usable.
-//! - **Bounded work.** Input size, output size and element nesting are held to [`Limits`]; see
-//!   [Untrusted input](#untrusted-input).
+//! - **Bounded work.** Input size, output size, element nesting and the number of elements the
+//!   parser builds are held to [`Limits`] and to the length of the markup, before ammonia builds a
+//!   tree; see [Untrusted input](#untrusted-input).
+//! - **Shown in a sandbox.** The output is safe to put in a frame that is sealed (no scripts, its own
+//!   network policy) or in a box that contains its painting (`contain: paint`, or an iframe with
+//!   `sandbox`). Under [`Css::Scrubbed`] a sender's `position: absolute` and animations are kept,
+//!   and they reach no further than the box they are drawn in; a program that puts the output in
+//!   its own page without one of those lets a sender's element cover the program's interface.
 //! - **Refuses rather than guesses.** What cannot be shown safely is removed, not repaired into
 //!   something that might be safe; markup past a limit is an error, not a truncation.
 //! - **Reads back as itself.** The markup is cleaned twice, so that what is returned parses to
@@ -100,7 +106,7 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! |---|---|---|
-//! | [HTML Living Standard, parsing](https://html.spec.whatwg.org/multipage/parsing.html) | Parsing and serializing is html5ever's, through ammonia. This crate reads markup with html5ever's tokenizer (no tree) to bound nesting before and after the parse, and to read the first `<body>` tag. Void elements are those of the [standard](https://html.spec.whatwg.org/#void-elements) plus five legacy ones html5ever's tree builder still takes as void (`basefont`, `bgsound`, `frame`, `keygen`, `param`). | implemented, by html5ever |
+//! | [HTML Living Standard, parsing](https://html.spec.whatwg.org/multipage/parsing.html) | Parsing and serializing is html5ever's, through ammonia. This crate parses markup once more with html5ever's tree builder, into a sink that keeps no content, to count the elements it builds and how deep they nest before and after the cleaning; reads the first `<body>` tag with html5ever's tokenizer; and finds the end of a `<style>` element's text by the tokenizer's rule for RAWTEXT. | implemented, by html5ever |
 //! | [CSS Syntax Level 3](https://www.w3.org/TR/css-syntax-3/), tokenizing | The scrub reads CSS with cssparser's tokenizer, so an escape such as `u\72l(` decodes as an engine decodes it, and writes tokens back one by one. It does not parse properties or values beyond the ones named under [What the CSS scrub keeps and drops](#what-the-css-scrub-keeps-and-drops). | partial: the tokenizer and block structure only |
 //! | [RFC 2392](https://www.rfc-editor.org/rfc/rfc2392) `cid:` URLs | A `cid:` URL is a part of the same message and never a fetch: it is kept on `src` and `href`, not counted, not listed in [`Sanitized::remote_fetches`]. The crate does not resolve it: the program embeds the part itself after sanitizing. The Content-ID syntax is not checked. | partial: the scheme is recognized, resolution is the caller's |
 //! | Remote image policy ([`RemoteImages`]) | `http` and `https` addresses of what the page fetches when drawn (`src`, `srcset`, `poster`, `background`) are removed and counted by default, and kept and listed only after the caller asks. | implemented (this crate's own policy) |
@@ -159,9 +165,15 @@
 //! out as loose text above or inside the letter: `title`, `template`, `xml` (Outlook's and
 //! Word's settings), `svg`, `iframe`, `noembed`, `noframes`, `audio`, `video`, `canvas`,
 //! `select`, `datalist`, `option`, and ammonia's own `script` and `style` (the latter kept as a
-//! sheet under [`Css::Scrubbed`]). `noscript`, `object`, `embed`, `textarea`, `button` and `math`
-//! are not on that list because a mail client does draw their content; the element itself is
-//! still removed.
+//! sheet under [`Css::Scrubbed`]), and `noscript` (no mail client runs script, and the parser
+//! reads its content as raw text, so it would come out as escaped markup). `object`, `embed`,
+//! `textarea`, `button` and `math` are not on that list because a mail client does draw their
+//! content; the element itself is still removed.
+//!
+//! `math` is removed with the MathML elements in it, and ammonia's own namespace check removes,
+//! with its subtree, any element inside a MathML (or SVG) subtree that the parser would read in
+//! another namespace than the element it is under. The text of the MathML elements stays as plain
+//! text, not as formatted math.
 //!
 //! ## Not supported, and why
 //!
@@ -193,55 +205,69 @@
 //! |---|---|---|---|
 //! | [`max_input`](Limits::max_input) | bytes of markup one call reads | 16 MiB | `sanitize` returns [`ErrorKind::LimitExceeded`] with [`Limit::Input`] before reading any of it |
 //! | [`max_output`](Limits::max_output) | bytes of markup written, checked on each of the two passes | 32 MiB | [`ErrorKind::LimitExceeded`] with [`Limit::Output`] |
-//! | [`max_depth`](Limits::max_depth) | element nesting, before the parse and on each pass's output | 256 | [`ErrorKind::LimitExceeded`] with [`Limit::Depth`] |
+//! | [`max_depth`](Limits::max_depth) | element nesting of the tree the parser builds, counted before ammonia runs and on each pass's output | 256 | [`ErrorKind::LimitExceeded`] with [`Limit::Depth`] |
+//! | (none: the length of the markup) | elements the parser builds, counted with the nesting | one for each byte read, and 256 | [`ErrorKind::LimitExceeded`] with [`Limit::Elements`] |
 //! | [`max_css_depth`](Limits::max_css_depth) | nesting of brackets and functions in one run of CSS | 64 | the declaration or rule holding it is dropped; no error |
 //!
 //! [`scrub_declarations`] and [`scrub_stylesheet`] apply `max_css_depth` only.
 //!
-//! ## The nesting check
+//! ## The nesting and element check
 //!
-//! The HTML parser and serializer under ammonia recurse with the nesting of the markup, so a
-//! message of a hundred thousand `<div>`s would take the stack with it. Nesting is therefore read
-//! with html5ever's tokenizer, which builds no tree: it keeps a stack of the open element names
-//! and stops at the first start tag that passes the limit. It is read twice.
+//! A parser can build a far larger tree than the markup says. It repairs misnested formatting
+//! elements by cloning them: in `<a><div></a>` it keeps the `div` open and re-opens a clone of the
+//! `a` inside it, so repeating that nests one level deeper each round; and a formatting element
+//! left open is rebuilt in front of the text after each end tag that popped it, so a run of
+//! `<div><b i=0></div><div><b i=1></div>`, each with an attribute of its own, builds a number of
+//! elements quadratic in the length. And an end tag the parser ignores (no `object`, `table`,
+//! `marquee`, `applet`, `template`, `td`, `th` or `select` in scope for it to close) closes nothing,
+//! so no count of the tags a sender wrote bounds either.
 //!
-//! **Before the parse** the count is a model of the parser, not the parser. An end tag closes
-//! the nearest open element of its name and what is inside it, and an end tag with no match
-//! closes nothing, so a sender cannot keep the count down with end tags the parser would ignore.
-//! A `<table>` counts twice, for the body its rows imply. Void elements (the standard's, and the
-//! five legacy ones above) open nothing.
+//! The bound is on the real parse. Before ammonia sees the markup, it is parsed by html5ever's
+//! own tree builder (the one ammonia uses, with its options and context) into a sink that stores
+//! the shape of the tree and nothing of its content: which element is whose child, and how many
+//! elements there are. The markup is fed in chunks of 4 KiB, and after each chunk the parse stops
+//! and the message is refused if the tree has more elements than the markup has bytes (and 256)
+//! ([`Limit::Elements`]), or nests deeper than `max_depth` ([`Limit::Depth`], which is also
+//! reported when a message refused for its element count is deeper than the limit). What the
+//! parser does between two checks is bounded by the square of a chunk, not of the message, so a
+//! message built to make it spend quadratic time is refused after a few kilobytes of it. Ordinary
+//! mail builds fewer elements than it has bytes by a wide margin (a tag is at least three bytes),
+//! and sloppy mail (`<b><p>x</b></p>`, `<p><b>x</p>`) rebuilds a few elements for each paragraph,
+//! not more.
 //!
-//! The model includes the parser's repair of misnested formatting elements. In `<a><div></a>`
-//! html5ever's adoption agency algorithm keeps the `div` open and re-opens a clone of the `a`
-//! inside it, so repeating that nests one level deeper each round, and each end tag costs the
-//! parser a walk of its stack of open elements: quadratic time in the number of rounds. In the
-//! model, an end tag for a formatting element (`a`, `b`, `i`, `font`, `strong`...) with a
-//! non-formatting element still open inside it closes only that element and re-opens a clone on
-//! top, so the depth does not fall. Such input reaches `max_depth` within that many rounds and is
-//! refused in linear time, before the parser sees it. Ordinary sloppy mail (`<b><p>x</b></p>`,
-//! `<p><b>x</p>`) closes in the end and stays within the limit. The model over-counts (any
-//! non-formatting element counts as a block, and a start tag does not close an open `a`); it is
-//! meant never to under-count the nesting the parser can reach.
+//! The depth is that of the tree after the parser's repairs, read from parent links when a chunk
+//! says it may be too deep and once at the end; the document's root element the fragment parse
+//! adds is not counted. The contents of a `<template>` are a tree of their own under the
+//! template, and count.
 //!
-//! **After each cleaning pass** the same count is exact. The markup ammonia wrote is the tree it
-//! built, every element closed by its own end tag, so the stack is that tree's. This is the check
-//! that holds: the markup this crate returns is never deeper than `max_depth`.
+//! The same count is made of what each cleaning pass wrote, before the second pass reads the first
+//! one's output and on the final markup, so the markup this crate returns is never deeper than
+//! `max_depth`.
+//!
+//! The parser's tree builder, ammonia's walk of the tree, the serializer and the tree's drop are
+//! iterative, so a deep message does not overflow this crate's stack; the bound is for the
+//! program that reads the output (a renderer recurses with nesting) and for the time and memory
+//! the repair costs. The count itself keeps about 32 bytes for each element built, at most one for each byte of the input.
 //!
 //! ## The output limit
 //!
 //! Cleaning does not copy. A parser repairs misnested formatting elements by cloning them, so
 //! `<a><div></a>` repeated is about nine times larger when it is written back. `max_output`
 //! bounds what is returned and what the second pass reads. It cannot bound what the first pass
-//! builds before it writes it; that is bounded by `max_input`, the nesting check, and the
-//! parser's own repair, which clones at most a few elements per end tag.
+//! builds before it writes it; that is bounded by `max_input`, the nesting and element check
+//! (no more elements than the markup has bytes, nowhere deeper than `max_depth`), which holds the
+//! parse before ammonia runs.
 //!
 //! ## Time, memory and panics
 //!
-//! - The size and nesting checks are one pass over the markup with a stack of at most `max_depth`
-//!   entries, and each end tag walks at most that stack: time proportional to the input times
-//!   `max_depth`, memory a copy of the input (the tokenizer reads from its own buffer) and a
-//!   stack of `max_depth` names. Markup short enough that it cannot be
-//!   `max_depth` deep (three bytes a level) skips the walk.
+//! - The size check reads a length. The nesting and element check is one more parse of the markup,
+//!   by the tree builder into a sink that keeps the shape of the tree, stopped at the first chunk
+//!   of 4 KiB that takes it past a bound: time that of the parser over the input, plus a read of
+//!   the parent links when a chunk may have taken it too deep, and memory about 32 bytes for each
+//!   element built (at most one for each byte of the input). It is made of the input and of what
+//!   each of the two cleaning passes wrote. Text, comments and attributes are not kept, and the
+//!   text of a `<style>` or a `<textarea>` is text to the tree builder, so a sheet that holds
+//!   `<div>`s does not count as nesting.
 //! - Cleaning is ammonia's: the parse and the serialization, each pass, over input held by the
 //!   checks above. Peak memory is the input, the parser's tree for it, and up to two output
 //!   strings of at most `max_output`. This crate does not bound the parser's own constant
@@ -293,6 +319,7 @@
 //! # Crate features
 //!
 //! None. The crate has no optional behaviour.
+#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),
@@ -306,8 +333,8 @@
 #![warn(missing_docs)]
 
 mod body;
+mod count;
 mod css;
-mod depth;
 mod error;
 mod limits;
 mod sanitizer;

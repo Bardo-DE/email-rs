@@ -44,7 +44,9 @@ fn main() -> Result<(), email_sanitize::Error> {
 ```
 
 Build a `Sanitizer` once and share it: it is `Send + Sync` and cheap to clone. Markup past a
-size or nesting limit is refused with an error, and the caller shows the message as text. The
+size, nesting or element-count limit is refused with an error (the parse is counted before the
+cleaning runs, so markup built to make the parser blow up is refused early), and the caller shows
+the message as text. Show the output in a sealed frame or a box that contains its painting. The
 documentation on [docs.rs](https://docs.rs/email-sanitize) covers what is kept and dropped and
 why, the standards followed, how hostile input is bounded, and the defaults.
 

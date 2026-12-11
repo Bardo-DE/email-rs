@@ -9,5 +9,7 @@ mod adversarial;
 mod builder;
 mod limits;
 mod policy;
+mod removed;
+mod style;
 mod threads;
 mod unrendered;

@@ -1,7 +1,6 @@
 use crate::css::{self, Context, Prefix, Settings};
-use crate::depth::Reading;
 use crate::vocabulary::{BGCOLOR, CID, CLASS, HTTP, HTTPS, ID, STYLE};
-use crate::{Config, Error, ErrorKind, Limits, Result, body, depth};
+use crate::{Config, Error, ErrorKind, Limits, Result, body, count};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -124,6 +123,10 @@ impl Builder {
     /// nothing left in it removes the attribute: a hook rewrites a value, it cannot let through
     /// what a sender could not.
     ///
+    /// A tag has one hook: naming it again, in this call or another, makes
+    /// [`build`](Builder::build) fail with [`Config::StyleAttributeTwice`] (the second would
+    /// never run, and picking one silently is a guess about which the program meant).
+    ///
     /// The hook runs on the thread that called [`Sanitizer::sanitize`], and must not call a
     /// sanitizer: such a call is refused with [`ErrorKind::Reentrant`]. It may be called more than
     /// once for one element (every message is cleaned in two passes, and the second reads what
@@ -165,7 +168,8 @@ impl Builder {
     ///
     /// [`ErrorKind::Config`] for a reserved prefix that is not one ([`Config::ReservedPrefix`]),
     /// a style hook under [`Css::Scrubbed`] ([`Config::StyleHookWithScrubbedCss`]), or a style
-    /// hook on a tag that cannot carry a `style` attribute ([`Config::StyleAttributeTag`]).
+    /// hook on a tag that cannot carry a `style` attribute ([`Config::StyleAttributeTag`]), or a
+    /// tag given a hook twice ([`Config::StyleAttributeTwice`]).
     pub fn build(self) -> Result<Sanitizer> {
         let prefix = match &self.prefix {
             Some(raw) => Some(Prefix::new(raw).ok_or(Error::config(Config::ReservedPrefix))?),
@@ -173,6 +177,11 @@ impl Builder {
         };
         if self.css == Css::Scrubbed && !self.styles.is_empty() {
             return Err(Error::config(Config::StyleHookWithScrubbedCss));
+        }
+        // One hook per tag: the filter finds the first, so a second would never run.
+        let mut hooked = HashSet::new();
+        if let Some((tag, _)) = self.styles.iter().find(|(tag, _)| !hooked.insert(*tag)) {
+            return Err(Error::config(Config::StyleAttributeTwice(tag)));
         }
         // Ammonia asserts (panics) when a tag whose content it removes is given an attribute.
         if let Some((tag, _)) = self.styles.iter().find(|(tag, _)| !can_carry_style(tag)) {
@@ -261,7 +270,7 @@ impl Sanitizer {
         // Before anything is counted: a call from inside a hook must not reset the outer one's.
         let _running = Running::enter()?;
         self.limits.check_input(html.len())?;
-        depth::check(html, &self.limits, Reading::Sender)?;
+        count::check(html, &self.limits)?;
         // What the filter saw is this call's alone: cleared before and taken after, on this
         // thread, which is the one ammonia calls the filter on.
         SEEN.with_borrow_mut(|seen| *seen = Seen::default());
@@ -271,16 +280,18 @@ impl Sanitizer {
         // `<p>`). The second pass cleans the tree that markup is, so what is returned reads back
         // as itself.
         //
-        // Each pass is held to the output and depth limits where it is written: the parser can
-        // make a tree larger and deeper than the markup says (see `Limits::max_output`), and the
-        // second pass reads only what passed.
+        // The markup is parsed once more before ammonia sees it, by a sink that only counts (see
+        // `count.rs`), so that a message built to make the parser repair its way into a huge tree
+        // is refused before ammonia builds that tree. Each pass is held to the output and depth
+        // limits where it is written: the parser can make a tree larger and deeper than the
+        // markup says (see `Limits::max_output`), and the second pass reads only what passed.
         let first = cleaner.clean(html).to_string();
         self.limits.check_output(first.len())?;
-        depth::check(&first, &self.limits, Reading::Serialized)?;
+        count::check(&first, &self.limits)?;
         let cleaned = cleaner.clean(&first).to_string();
         drop(first);
         self.limits.check_output(cleaned.len())?;
-        depth::check(&cleaned, &self.limits, Reading::Serialized)?;
+        count::check(&cleaned, &self.limits)?;
         let seen = SEEN.with_borrow_mut(std::mem::take);
         let cx = Settings {
             prefix: self.prefix.as_ref(),
@@ -354,7 +365,9 @@ impl Sanitized {
     }
 
     /// How many remote fetches were removed: `http` and `https` addresses of what the page
-    /// would have loaded as it is shown.
+    /// would have loaded as it is shown, on the elements and attributes that stay in the markup:
+    /// the `src` of a `<script>` or an `<iframe>` that was removed is not counted, because
+    /// nothing in what is returned would have fetched it.
     ///
     /// Zero under [`RemoteImages::Allowed`] by construction: nothing is blocked when nothing is
     /// being blocked.
@@ -364,7 +377,7 @@ impl Sanitized {
     }
 
     /// Every `http`/`https` URL this markup will fetch as it is shown, in document order and
-    /// without repeats, as the URL parser writes it (`as_str`): the address a renderer
+    /// without repeats (found in time linear in the list), as the URL parser writes it (`as_str`): the address a renderer
     /// requests, with the host in lower case, spaces escaped and tabs and newlines gone, not
     /// the sender's spelling of it.
     ///
@@ -383,8 +396,8 @@ impl Sanitized {
     ///
     /// The text is written for the inside of a quoted `style="..."` attribute: `&`, `<`, `>`,
     /// `"` and `'` are character references (`&quot;`), so it can be put between the quotes as
-    /// it is and cannot end the attribute or open a tag. To use it as CSS text where no HTML
-    /// parser reads it, decode those five.
+    /// it is and cannot end the attribute or open a tag. It is not CSS text as it stands (a
+    /// string in it reads `&quot;`): to use it where no HTML parser reads it, decode those five.
     ///
     /// Read with a tokenizer that does not know the text of a `<textarea>` or `<style>` is not
     /// markup, so a `<body>` written there is read as the body's; what it gives is scrubbed like
@@ -418,7 +431,10 @@ impl From<Sanitized> for String {
 #[derive(Debug, Default)]
 struct Seen {
     blocked: usize,
+    /// In document order.
     remote: Vec<String>,
+    /// What `remote` holds, to see a repeat without reading the list.
+    listed: HashSet<String>,
 }
 
 thread_local! {
@@ -482,6 +498,9 @@ fn compile(
     }
     let reserved = prefix.clone();
     let max_depth = limits.max_css_depth();
+    // The elements that stay, as the allowlist stands now: the filter below is also called on
+    // the attributes of elements that go.
+    let allowed = builder.clone_tags();
     builder
         .url_schemes(HashSet::from(URL_SCHEMES))
         .url_relative(ammonia::UrlRelative::Deny)
@@ -513,6 +532,7 @@ fn compile(
                 };
             }
             if fetches_on_render(attribute) {
+                let survives = allowed.contains(element);
                 let url = ammonia::Url::parse(value).ok();
                 let kept = url.as_ref().is_some_and(|url| match url.scheme() {
                     CID => true,
@@ -523,13 +543,18 @@ fn compile(
                 // `javascript:` or `data:` src is not something to offer, and counting it would
                 // put the button in front of a user whose answer can only make things worse.
                 if let Some(url) = url.filter(|url| matches!(url.scheme(), HTTP | HTTPS)) {
-                    SEEN.with_borrow_mut(|seen| {
-                        if !kept {
-                            seen.blocked += 1;
-                        } else if !seen.remote.iter().any(|it| it == url.as_str()) {
-                            seen.remote.push(url.as_str().to_owned());
-                        }
-                    });
+                    // Only an element that stays in the output fetches anything: ammonia runs this
+                    // filter on the attributes of the elements it removes as well (a `script`'s
+                    // `src`, an `iframe`'s), whose addresses are neither blocked nor offered.
+                    if survives {
+                        SEEN.with_borrow_mut(|seen| {
+                            if !kept {
+                                seen.blocked += 1;
+                            } else if seen.listed.insert(url.as_str().to_owned()) {
+                                seen.remote.push(url.as_str().to_owned());
+                            }
+                        });
+                    }
                 }
                 kept.then_some(Cow::Borrowed(value))
             } else {
@@ -572,17 +597,20 @@ fn not_reserved<'a>(value: &'a str, prefix: &Prefix) -> Option<Cow<'a, str>> {
 /// - `svg`: a drawing, whose `<title>`, `<desc>` and `<text>` are the picture's, not the letter's;
 /// - `iframe`, `noembed`, `noframes`, `audio`, `video`, `canvas`: what each shows only where it
 ///   cannot play;
+/// - `noscript`: no mail client runs script, so what a browser shows only where script is off is
+///   a fallback for a page, not the letter; and the parser reads its content as markup or as raw
+///   text by whether scripting is on, so what is left of it would be written as escaped markup;
 /// - `select`, `datalist`, `option`: a form's choices, drawn as a control, never as loose words.
 ///
 /// `script` and `style` are already ammonia's own (and `style` is kept as a sheet under
-/// [`Css::Scrubbed`]). Not here, because a mail client does draw their content: `noscript` (no
-/// mail client runs script), `object` and `embed` (whose content is the fallback shown when the
-/// plugin is not), and `textarea`, `button` and `math`. Nor `head`: mail is parsed as a
+/// [`Css::Scrubbed`]). Not here, because a mail client does draw their content: `object` and
+/// `embed` (whose content is the fallback shown when the plugin is not), and `textarea`, `button`
+/// and `math`. Nor `head`: mail is parsed as a
 /// fragment, where `<head>` is no element and what was in it (a `<style>` kept under
 /// [`Css::Scrubbed`] among it) stands on its own.
-const UNRENDERED: [&str; 13] = [
-    "title", "template", "xml", "svg", "iframe", "noembed", "noframes", "audio", "video", "canvas",
-    "select", "datalist", "option",
+const UNRENDERED: [&str; 14] = [
+    "title", "template", "xml", "svg", "iframe", "noembed", "noframes", "noscript", "audio",
+    "video", "canvas", "select", "datalist", "option",
 ];
 
 /// The elements kept beyond ammonia's own with [`Css::Scrubbed`]: `style`, so a sender's sheets

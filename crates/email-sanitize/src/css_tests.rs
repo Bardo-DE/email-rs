@@ -386,3 +386,37 @@ fn only_the_text_inside_style_elements_is_scrubbed() {
         "<style>p{background:none}</style><p>url(y)</p><STYLE media=\"all\"></STYLE>"
     );
 }
+
+/// The sheet ends where the parser ends it: at `</style` and a delimiter, not at any `</style`.
+#[test]
+fn a_style_end_tag_needs_its_delimiter_to_end_the_sheet() {
+    let cx = settings(None, DEPTH);
+    for tail in ["x", "1", "-", "_", "stylesheet", "\u{e9}"] {
+        let html = format!(
+            "<style>/*</style{tail}>*/p{{background:url(https://t.test/x)}}@import url(//t.test/s.css);p{{position:fixed}}</style><p>hi</p>"
+        );
+        let out = scrub_style_elements(&html, &cx);
+        for bad in ["url(", "@import", "fixed"] {
+            assert!(!out.contains(bad), "{bad} survived in {out}");
+        }
+        assert!(out.ends_with("</style><p>hi</p>"), "{out}");
+    }
+    // Each delimiter ends it, in any case.
+    for end in [
+        "</style>",
+        "</STYLE\t>",
+        "</style\n",
+        "</style\r",
+        "</style\u{c}",
+        "</style ",
+        "</style/>",
+    ] {
+        let html = format!("<style>p{{margin:0}}{end}<p>url(y)</p>");
+        assert_eq!(scrub_style_elements(&html, &cx), html, "ended by {end:?}");
+    }
+    // At the end of the markup, with nothing after.
+    assert_eq!(
+        scrub_style_elements("<style>a{b:url(x)}</style", &cx),
+        "<style>a{b:none}</style"
+    );
+}
