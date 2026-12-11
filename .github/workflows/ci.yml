@@ -45,7 +45,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
       - uses: Swatinem/rust-cache@v2
-      - run: cargo hack check --workspace --feature-powerset --no-dev-deps --locked
+      # --no-dev-deps edits Cargo.toml while it runs, which --locked would refuse.
+      - run: cargo hack check --workspace --feature-powerset --no-dev-deps
       - run: cargo hack test --workspace --each-feature --lib --locked
 
   interop:
