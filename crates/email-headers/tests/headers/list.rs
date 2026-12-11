@@ -346,6 +346,46 @@ fn a_header_with_thousands_of_uris_is_read_for_the_first_few() {
     assert_eq!(found.unsubscribe.len(), 1);
 }
 
+/// The URIs of one header name are counted over all its fields, `List-Unsubscribe` and
+/// `List-Post` alike.
+#[test]
+fn the_uri_limit_counts_all_the_fields_of_a_header_name() {
+    let limits = Limits::default().with_max_uris(2);
+    let found = from_message_with(
+        &message(
+            "List-Unsubscribe: <https://example.test/u/1>\r\n\
+             List-Unsubscribe: <https://example.test/u/2>\r\n\
+             List-Unsubscribe: <https://example.test/u/3>\r\n",
+        ),
+        &limits,
+    );
+    assert_eq!(
+        found.unsubscribe,
+        vec![
+            web("https://example.test/u/1"),
+            web("https://example.test/u/2")
+        ]
+    );
+    // The mailto: is the third `List-Post` URI, past the limit, whichever field it is in.
+    let found = from_message_with(
+        &message(
+            "List-Post: <https://example.test/p/1>\r\n\
+             List-Post: <https://example.test/p/2>\r\n\
+             List-Post: <mailto:list@example.test>\r\n",
+        ),
+        &limits,
+    );
+    assert!(found.post_to.is_empty());
+    let found = from_message_with(
+        &message(
+            "List-Post: <https://example.test/p/1>\r\n\
+             List-Post: <mailto:list@example.test>\r\n",
+        ),
+        &limits,
+    );
+    assert_eq!(found.post_to, vec!["list@example.test".to_owned()]);
+}
+
 #[test]
 fn a_uri_past_the_length_limit_is_skipped_and_the_rest_are_kept() {
     let long = format!("<https://example.test/{}>", "a".repeat(20_000));

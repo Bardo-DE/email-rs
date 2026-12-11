@@ -118,13 +118,14 @@ pub const ONE_CLICK: &str = "List-Unsubscribe=One-Click";
 
 impl ListHeaders {
     /// Read the list headers of a parsed message's `headers`, with the bounds in `limits`: at
-    /// most [`Limits::max_uris`] URIs of each field, none longer than [`Limits::max_uri`].
+    /// most [`Limits::max_uris`] URIs of each header name, none longer than [`Limits::max_uri`].
     ///
     /// Never fails. A message with no list headers, or with ones that are malformed, has no way
     /// out to offer, which is an empty [`ListHeaders`] rather than an error.
     ///
-    /// The URIs of `List-Unsubscribe` are counted together: past [`Limits::max_uris`] the rest
-    /// are ignored. `List-Post` is bounded the same way per value.
+    /// The URIs of `List-Unsubscribe` are counted together over all its fields: past
+    /// [`Limits::max_uris`] the rest are ignored. `List-Post` is bounded the same way, over all
+    /// its fields.
     ///
     /// ```
     /// use email_headers::mail_parser::MessageParser;
@@ -163,7 +164,13 @@ impl ListHeaders {
             unsubscribe: methods(&uris, one_click, limits),
             post_to: values(HeaderName::ListPost)
                 .iter()
-                .flat_map(|value| posts_to(value, limits))
+                .scan(limits.max_uris(), |budget, value| {
+                    let uris: Vec<String> =
+                        uris_of(value, limits).into_iter().take(*budget).collect();
+                    *budget -= uris.len();
+                    Some(uris)
+                })
+                .flat_map(|uris| posts_to(&uris, limits))
                 .collect(),
         }
     }
@@ -179,12 +186,11 @@ fn phrase(value: &[u8]) -> String {
         .map_or_else(|| value_text(value), str::to_owned)
 }
 
-/// The addresses one `List-Post` value posts to: those of the first `mailto:` among its URIs that
+/// The addresses one `List-Post` value posts to: those of the first `mailto:` among its `uris` that
 /// names any, since the URIs are alternatives (RFC 2369 §3.4), its `cc` and `bcc` dropped for the
 /// reason [`Unsubscribe::Mailto`] drops them. `NO` has no URI and so none.
-fn posts_to(value: &str, limits: &Limits) -> Vec<String> {
-    uris_of(value, limits)
-        .iter()
+fn posts_to(uris: &[String], limits: &Limits) -> Vec<String> {
+    uris.iter()
         .find_map(|uri| {
             let (scheme, rest) = uri.split_once(':')?;
             if !scheme.eq_ignore_ascii_case(MAILTO) {

@@ -76,8 +76,8 @@ impl BimiRecord {
     /// [`ErrorKind::NotBimi`] when it does not open with `v=BIMI1`; then
     /// [`ErrorKind::TooLong`] past [`Limits::max_record_len`], [`ErrorKind::Malformed`] for a
     /// part that is not `name=value`, [`ErrorKind::Repeated`] for a tag given twice and
-    /// [`ErrorKind::NotHttps`] for a URL that is not acceptable, or is longer than
-    /// [`Limits::max_url_len`].
+    /// [`ErrorKind::NotHttps`] for a URL that is not acceptable, and [`ErrorKind::TooLong`] for
+    /// one longer than [`Limits::max_url_len`].
     ///
     /// # Examples
     ///
@@ -190,11 +190,11 @@ fn https_or_empty(value: &str, limits: &Limits) -> Result<Option<Uri>> {
     if value.is_empty() {
         return Ok(None);
     }
+    if value.len() > limits.max_url_len() {
+        return Err(Error::new(ErrorKind::TooLong));
+    }
     let bad = || Error::new(ErrorKind::NotHttps(value.to_owned()));
-    if value.len() > limits.max_url_len()
-        || value.contains(',')
-        || value.chars().any(char::is_whitespace)
-    {
+    if value.contains(',') || value.chars().any(char::is_whitespace) {
         return Err(bad());
     }
     let uri = value.parse::<Uri>().map_err(|_| bad())?;
@@ -208,6 +208,11 @@ fn https_or_empty(value: &str, limits: &Limits) -> Result<Option<Uri>> {
     } else {
         Err(bad())
     }
+}
+
+/// `pct`'s ABNF, `1*3DIGIT` (RFC 7489 §6.3): one to three ASCII digits, no sign.
+fn is_percent_digits(text: &str) -> bool {
+    (1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// `name=value; name=value`, names lower case and values trimmed. An error when the text is past
@@ -297,7 +302,7 @@ pub struct DmarcRecord {
     /// §6.3), as it does for an `sp` that is not a policy word.
     pub subdomain_policy: Option<DmarcPolicy>,
     /// `pct`: the share of failing mail the policy applies to, 0 to 100; 100 when absent or not
-    /// a number in that range (RFC 7489 §6.3 ignores such a tag).
+    /// one to three digits with a value in that range (RFC 7489 §6.3 ignores such a tag).
     pub percent: u8,
 }
 
@@ -325,7 +330,8 @@ impl DmarcRecord {
     ///
     /// [`ErrorKind::NotDmarc`] when it does not open with `v=DMARC1`; then
     /// [`ErrorKind::TooLong`] past [`Limits::max_record_len`], [`ErrorKind::Malformed`] for a part
-    /// that is not `name=value`, and [`ErrorKind::NoPolicy`] when `p` is missing or not a policy
+    /// that is not `name=value`, [`ErrorKind::Repeated`] for a `p`, `sp` or `pct` given twice
+    /// (RFC 7489 §6.3), and [`ErrorKind::NoPolicy`] when `p` is missing or not a policy
     /// word (§6.6.3 would read a missing `p` as `none` in some cases; as far as a logo is
     /// concerned that is the same answer).
     ///
@@ -344,6 +350,13 @@ impl DmarcRecord {
             return Err(Error::new(ErrorKind::NotDmarc));
         }
         let tags = tag_list(txt, limits)?;
+        // RFC 7489 §6.3: a tag given twice makes the record invalid, not its first value the answer.
+        if let Some(tag) = [POLICY_TAG, SUBDOMAIN_POLICY_TAG, PERCENT_TAG]
+            .into_iter()
+            .find(|tag| tags.iter().skip(1).filter(|(name, _)| name == tag).count() > 1)
+        {
+            return Err(Error::new(ErrorKind::Repeated(tag.to_owned())));
+        }
         let find = |tag: &str| {
             tags.iter()
                 .skip(1)
@@ -356,6 +369,7 @@ impl DmarcRecord {
         let subdomain_policy =
             find(SUBDOMAIN_POLICY_TAG).and_then(|word| word.parse::<DmarcPolicy>().ok());
         let percent = find(PERCENT_TAG)
+            .filter(|n| is_percent_digits(n))
             .and_then(|n| n.parse::<u8>().ok())
             .filter(|n| *n <= FULL_PERCENT)
             .unwrap_or(FULL_PERCENT);
@@ -583,15 +597,20 @@ mod tests {
     }
 
     #[test]
-    fn a_url_past_the_limit_is_refused() {
+    fn a_url_past_the_limit_is_too_long_not_not_https() {
         let txt = format!(
             "v=BIMI1; l=https://brand.example/{}",
             "a".repeat(Limits::default().max_url_len())
         );
-        assert!(matches!(
+        assert_eq!(
             txt.parse::<BimiRecord>().unwrap_err().kind(),
-            ErrorKind::NotHttps(_)
-        ));
+            &ErrorKind::TooLong
+        );
+        let evidence = txt.replace("l=", "a=");
+        assert_eq!(
+            evidence.parse::<BimiRecord>().unwrap_err().kind(),
+            &ErrorKind::TooLong
+        );
     }
 
     #[test]
@@ -683,6 +702,9 @@ mod tests {
             ("v=DMARC1; p=reject; pct=abc", dmarc(D::Reject, None, 100)),
             ("v=DMARC1; p=reject; pct=-1", dmarc(D::Reject, None, 100)),
             ("v=DMARC1; p=reject; pct=", dmarc(D::Reject, None, 100)),
+            ("v=DMARC1; p=reject; pct=+50", dmarc(D::Reject, None, 100)),
+            ("v=DMARC1; p=reject; pct=0050", dmarc(D::Reject, None, 100)),
+            ("v=DMARC1; p=reject; pct=050", dmarc(D::Reject, None, 50)),
             ("v=DMARC1; p=reject; sp=maybe", dmarc(D::Reject, None, 100)),
             (
                 "v=DMARC1; p=quarantine; sp=; pct=x",
@@ -696,6 +718,33 @@ mod tests {
         for (txt, want) in cases {
             assert_eq!(&txt.parse::<DmarcRecord>().unwrap(), want, "{txt}");
         }
+    }
+
+    #[test]
+    fn a_repeated_p_sp_or_pct_voids_the_record() {
+        for (txt, tag) in [
+            ("v=DMARC1; p=reject; p=none", "p"),
+            ("v=DMARC1; p=reject; sp=none; sp=reject", "sp"),
+            ("v=DMARC1; p=reject; pct=10; pct=100", "pct"),
+        ] {
+            assert_eq!(
+                txt.parse::<DmarcRecord>().unwrap_err().kind(),
+                &ErrorKind::Repeated(tag.to_owned()),
+                "{txt}"
+            );
+        }
+        // A tag the reader does not use may repeat.
+        assert!(
+            "v=DMARC1; p=reject; rua=a; rua=b"
+                .parse::<DmarcRecord>()
+                .is_ok()
+        );
+        // `select` treats it as a record with no policy.
+        let txts = ["v=DMARC1; p=reject; p=none"];
+        assert!(matches!(
+            DmarcRecord::select(txts, &Limits::default()),
+            Some(Err(_))
+        ));
     }
 
     #[test]

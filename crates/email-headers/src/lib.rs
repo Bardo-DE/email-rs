@@ -155,20 +155,20 @@
 //! # Untrusted input
 //!
 //! Each bound is a field of [`Limits`]; build one from [`Limits::default`] with the `with_`
-//! setters. A [`Limit`] names each.
+//! setters. A [`Limit`] names the two that make a function fail; the others stop a reader silently.
 //!
 //! | Limit | Default | Bounds | When hit |
 //! | --- | --- | --- | --- |
 //! | [`max_headers`](Limits::max_headers) | 1 MiB | header bytes [`decode_headers`] repairs | the block is cut at the last whole line within it; the rest is copied unrepaired. No error. |
-//! | [`max_uris`](Limits::max_uris) | 32 | URIs read from `List-Unsubscribe` (all fields together) and from each `List-Post` value | the rest are ignored. No error. |
-//! | [`max_uri`](Limits::max_uri) | 16 KiB | the length of a list URI, of the part of a `mailto:` after its scheme, of an [`HttpsUrl`] | a list URI is skipped; [`MailtoUri::parse`] and [`HttpsUrl::parse`] return [`ErrorKind::LimitExceeded`] with [`Limit::Uri`]. |
+//! | [`max_uris`](Limits::max_uris) | 32 | URIs read from `List-Unsubscribe` and from `List-Post`, each counted over all its fields together | the rest are ignored. No error. |
+//! | [`max_uri`](Limits::max_uri) | 16 KiB | the length of a list URI, of a `mailto:` URI as written (scheme included), of an [`HttpsUrl`] | a list URI is skipped; [`MailtoUri::parse`] and [`HttpsUrl::parse`] return [`ErrorKind::LimitExceeded`] with [`Limit::Uri`]. |
 //! | [`max_recipients`](Limits::max_recipients) | 100 | `to`, `cc` and `bcc` of one `mailto:` together | [`ErrorKind::LimitExceeded`] with [`Limit::Recipients`]; in a list header the URI is dropped. |
 //! | [`max_auth_fields`](Limits::max_auth_fields) | 8 | `Authentication-Results` fields looked at, topmost first | later fields are not looked at, so a trusted field below them is not found: `None`. |
 //! | [`max_notify_to`](Limits::max_notify_to) | 4 | distinct addresses in `Disposition-Notification-To` | read as no request: [`ReceiptRequest::from_message`] returns `None`. |
 //! | [`max_charset_probe`](Limits::max_charset_probe) | 64 KiB | bytes the charset detector is shown, and the start of the message the declared charset and sender domain are read from | the rest is not shown to it. The result is still a decode, only a less informed guess. |
 //!
-//! Only [`Limit::Uri`] and [`Limit::Recipients`] are ever reported in an error; the other
-//! variants name a bound for a caller that wants to talk about it.
+//! Only [`Limit::Uri`] and [`Limit::Recipients`] are reported in an error, and so they are all
+//! [`Limit`] has; the other bounds never fail a call.
 //!
 //! Time is linear in the bytes read, with these exceptions: de-duplicating the URIs of a list
 //! header is quadratic in their number, at most [`Limits::max_uris`]. Memory is a small constant

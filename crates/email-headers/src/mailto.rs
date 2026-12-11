@@ -74,6 +74,9 @@ impl MailtoUri {
     /// [`Limits::max_uri`], or with [`Limit::Recipients`] when it names more than
     /// [`Limits::max_recipients`] recipients.
     pub fn parse(uri: &str, limits: &Limits) -> Result<Self, Error> {
+        if uri.len() > limits.max_uri() {
+            return Err(Error::limit(Limit::Uri));
+        }
         let (scheme, rest) = uri
             .trim()
             .split_once(':')
@@ -89,9 +92,6 @@ impl MailtoUri {
     /// A field that appears twice: the address lists gather every occurrence, the subject and
     /// body keep the first, so a second one cannot quietly replace what the first said.
     pub(crate) fn after_scheme(rest: &str, limits: &Limits) -> Result<Self, Error> {
-        if rest.len() > limits.max_uri() {
-            return Err(Error::limit(Limit::Uri));
-        }
         // A fragment is not part of a `mailto:` (RFC 6068 §2 has none); drop it rather than
         // write it into the last field.
         let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
@@ -417,6 +417,21 @@ mod tests {
         );
         let fits = format!("mailto:{}", vec!["a@example.org"; 100].join(","));
         assert_eq!(fits.parse::<MailtoUri>().unwrap().to.len(), 100);
+    }
+
+    #[test]
+    fn the_length_limit_measures_the_whole_uri() {
+        let limits = Limits::default().with_max_uri(30);
+        // 30 bytes as written, 23 after `mailto:`: at the limit it is read.
+        let at = format!("mailto:a@example.org?body={}", "x".repeat(4));
+        assert_eq!(at.len(), 30);
+        assert!(MailtoUri::parse(&at, &limits).is_ok());
+        // 24 bytes after the scheme, 31 as written: refused.
+        let past = format!("mailto:a@example.org?body={}", "x".repeat(5));
+        assert_eq!(
+            MailtoUri::parse(&past, &limits).unwrap_err().kind(),
+            ErrorKind::LimitExceeded(Limit::Uri)
+        );
     }
 
     #[test]

@@ -52,8 +52,9 @@ impl Limits {
         self
     }
 
-    /// The most URIs one `List-Unsubscribe` or `List-Post` value is read for; the rest are ignored.
-    /// Default 32.
+    /// The most URIs read from one header name, counted over all its fields together: the
+    /// `List-Unsubscribe` URIs of a message, and the `List-Post` URIs of a message. The rest are
+    /// ignored; nothing fails. Default 32.
     #[must_use]
     pub fn max_uris(&self) -> usize {
         self.max_uris
@@ -66,8 +67,8 @@ impl Limits {
         self
     }
 
-    /// The longest URI read, in bytes, for a `mailto:` link, an [`HttpsUrl`](crate::HttpsUrl) or a
-    /// list URI. A longer one is refused (a link) or skipped (a list header). Default 16 KiB.
+    /// The longest URI read, in bytes, as written, for a `mailto:` link, an
+    /// [`HttpsUrl`](crate::HttpsUrl) or a list URI. A longer one is refused (a link) or skipped (a list header). Default 16 KiB.
     #[must_use]
     pub fn max_uri(&self) -> usize {
         self.max_uri

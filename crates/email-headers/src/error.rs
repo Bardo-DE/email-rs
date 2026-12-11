@@ -71,31 +71,17 @@ pub enum ErrorKind {
 
 /// Which of a [`Limits`](crate::Limits)'s bounds an input went past.
 ///
-/// One for each bound. Only a reader that can fail reports one, as
-/// [`ErrorKind::LimitExceeded`]; a reader that never fails (a header block, a list of URIs) stops
-/// at its bound instead, and the kind is there for a caller that wants to name the bound.
+/// Only a bound that makes a function fail is named here: [`Limits::max_uri`](crate::Limits::max_uri)
+/// and [`Limits::max_recipients`](crate::Limits::max_recipients). The other bounds stop a reader
+/// silently (a header block, a list of URIs, the `Authentication-Results` fields, a receipt
+/// request, the charset probe), and the table in the crate docs says what each does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum Limit {
-    /// [`Limits::max_headers`](crate::Limits::max_headers).
-    #[error("header block length")]
-    Headers,
-    /// [`Limits::max_uris`](crate::Limits::max_uris).
-    #[error("URIs in a field")]
-    Uris,
     /// [`Limits::max_uri`](crate::Limits::max_uri).
     #[error("URI length")]
     Uri,
     /// [`Limits::max_recipients`](crate::Limits::max_recipients).
     #[error("recipients")]
     Recipients,
-    /// [`Limits::max_auth_fields`](crate::Limits::max_auth_fields).
-    #[error("Authentication-Results fields")]
-    AuthFields,
-    /// [`Limits::max_notify_to`](crate::Limits::max_notify_to).
-    #[error("receipt addresses")]
-    NotifyTo,
-    /// [`Limits::max_charset_probe`](crate::Limits::max_charset_probe).
-    #[error("charset probe length")]
-    CharsetProbe,
 }

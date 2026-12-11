@@ -85,7 +85,7 @@
 //! | Specification | What this crate does with it | Status |
 //! | --- | --- | --- |
 //! | BIMI specification (draft-brand-indicators-for-message-identification), assertion record | The record at `default._bimi.<domain>`: `v=BIMI1` first and exact, `l` (logo) and `a` (evidence) at most once each, empty or one `https:` URL. | implemented for those tags |
-//! | [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489#section-6.3) §6.3 | The DMARC record's `v`, `p`, `sp` and `pct`; a malformed `sp` or `pct` is ignored and takes its default. | partial: other tags (`rua`, `ruf`, `adkim`, `aspf`, `fo`, `rf`, `ri`) are read past and dropped |
+//! | [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489#section-6.3) §6.3 | The DMARC record's `v`, `p`, `sp` and `pct`; a malformed `sp` or `pct` (`pct` is one to three digits, 0 to 100) is ignored and takes its default; a `p`, `sp` or `pct` given twice is [`ErrorKind::Repeated`]. | partial: other tags (`rua`, `ruf`, `adkim`, `aspf`, `fo`, `rf`, `ri`) are read past and dropped |
 //! | [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3) §6.6.3 | Record selection: every string starting `v=DMARC1` is a candidate; none or several means no policy. Which record governs an author domain below the organizational domain ([`AuthorDomain`]). | partial: the caller finds the organizational domain and does the lookups |
 //!
 //! ## Not supported, and why
@@ -112,7 +112,7 @@
 //! | --- | --- | --- | --- |
 //! | [`max_record_len`](Limits::max_record_len) | 4096 bytes | one TXT string | a candidate over it is [`ErrorKind::TooLong`], before its tags are looked at; a string that is not a candidate is skipped whatever its length. |
 //! | [`max_records`](Limits::max_records) | 64 | the TXT strings looked at in one `select` | a name with more is read as having no record: `select` returns `None`. |
-//! | [`max_url_len`](Limits::max_url_len) | 2048 bytes | one `l=` or `a=` URL | [`ErrorKind::NotHttps`]. |
+//! | [`max_url_len`](Limits::max_url_len) | 2048 bytes | one `l=` or `a=` URL | [`ErrorKind::TooLong`]. |
 //!
 //! `select` takes the strings from any iterator and stops after [`Limits::max_records`] plus one
 //! of them. To see whether a string is a candidate, it reads only up to the first `;`. Time is
@@ -125,7 +125,9 @@
 //!
 //! - **A malformed `sp` or `pct` does not void a DMARC record.** RFC 7489 §6.3 says to ignore
 //!   such a tag; `sp` then follows `p` and `pct` is 100. Only a missing or unknown `p` is an
-//!   error ([`ErrorKind::NoPolicy`]), which for a logo is the same answer as no enforcement.
+//!   error ([`ErrorKind::NoPolicy`]), which for a logo is the same answer as no enforcement. A `p`,
+//!   `sp` or `pct` given twice is not malformed but ambiguous, and voids the record
+//!   ([`ErrorKind::Repeated`]) rather than letting the first one win.
 //! - **Several candidates are no record, and are counted before any is parsed.** A record that
 //!   does not parse cannot make another look like the only one.
 //! - **A candidate is any string that opens with the version tag**, whatever follows and

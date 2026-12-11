@@ -56,8 +56,8 @@ impl Limits {
         self
     }
 
-    /// The longest `l=` or `a=` URL accepted, in bytes. A longer one is refused as not an
-    /// acceptable URL. Default 2048.
+    /// The longest `l=` or `a=` URL accepted, in bytes. A longer one is refused as
+    /// [`ErrorKind::TooLong`](crate::ErrorKind::TooLong). Default 2048.
     #[must_use]
     pub fn max_url_len(&self) -> usize {
         self.max_url_len
