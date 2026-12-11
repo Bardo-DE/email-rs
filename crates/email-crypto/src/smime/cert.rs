@@ -46,6 +46,31 @@ impl std::fmt::Debug for Certificate {
 /// Within `limits`: [`Limits::max_input`] bytes, [`Limits::max_items`] certificates,
 /// [`Limits::rsa_bits`] for an RSA key. A PEM block that is cut short is an error, and so is any
 /// one that is not a certificate.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit),
+/// [`Limit::Items`](crate::Limit) or [`Limit::RsaBits`](crate::Limit);
+/// [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::Smime`](crate::Format) for a
+/// certificate that does not parse or a PEM block cut short.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "smime", feature = "testing"))]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::smime::read_certs;
+/// use email_crypto::testing::smime::pki;
+/// use email_crypto::Limits;
+///
+/// let root = pki().root.cert.clone();
+/// let read = read_certs(root.to_pem()?.as_bytes(), &Limits::default())?;
+/// assert_eq!(read, [root]);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn read_certs(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>> {
     limits.check_input(bytes.len())?;
     let text = String::from_utf8_lossy(bytes);
@@ -100,6 +125,12 @@ impl TryFrom<&[u8]> for Certificate {
 impl Certificate {
     /// A certificate from its DER encoding, within `limits`: [`Limits::max_input`] bytes, and
     /// [`Limits::rsa_bits`] for an RSA key.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LimitExceeded`](crate::ErrorKind) past a limit;
+    /// [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::Smime`](crate::Format) for bytes
+    /// that are not a certificate.
     pub fn from_der(der: &[u8], limits: &Limits) -> Result<Certificate> {
         limits.check_input(der.len())?;
         let inner = X509::from_der(der).map_err(|e| smime_error("a certificate", e))?;
@@ -130,6 +161,10 @@ impl Certificate {
     }
 
     /// The certificate as a PEM block.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind) if it cannot be encoded.
     pub fn to_pem(&self) -> Result<String> {
         der::pem::encode_string("CERTIFICATE", der::pem::LineEnding::LF, &self.der)
             .map_err(|e| smime_error("a certificate", e))

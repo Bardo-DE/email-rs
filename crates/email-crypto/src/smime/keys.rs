@@ -103,6 +103,13 @@ impl PrivateKey {
 
     /// From PKCS#8 `PrivateKeyInfo`, DER, within `limits`: an RSA key must be within
     /// [`Limits::rsa_bits`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LimitExceeded`] with [`Limit::Input`](crate::Limit) or
+    /// [`Limit::RsaBits`](crate::Limit); [`ErrorKind::Malformed`] with
+    /// [`Format::Smime`] for a key that does not parse; [`ErrorKind::Unsupported`] for a key that
+    /// is not RSA, P-256 or P-384.
     pub fn from_pkcs8_der(der: &[u8], limits: &Limits) -> Result<PrivateKey> {
         use pkcs8::DecodePrivateKey;
         use rsa::traits::PublicKeyParts as _;
@@ -142,6 +149,11 @@ impl PrivateKey {
     }
 
     /// From a PKCS#8 PEM block (`BEGIN PRIVATE KEY`), as a key store holds it, within `limits`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PrivateKey::from_pkcs8_der`], and [`ErrorKind::Malformed`] for PEM that does not decode
+    /// or has another label.
     pub fn from_pkcs8_pem(pem: &str, limits: &Limits) -> Result<PrivateKey> {
         limits.check_input(pem.len())?;
         let (label, der) =
@@ -156,7 +168,11 @@ impl PrivateKey {
         PrivateKey::from_pkcs8_der(&der, limits)
     }
 
-    /// PKCS#8 `PrivateKeyInfo`, DER.
+    /// PKCS#8 `PrivateKeyInfo`, DER. Wiped when dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`] if the key cannot be encoded.
     pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>> {
         use pkcs8::EncodePrivateKey;
         let document = match &self.repr {
@@ -168,7 +184,11 @@ impl PrivateKey {
         Ok(Zeroizing::new(document.as_bytes().to_vec()))
     }
 
-    /// A PKCS#8 PEM block, as a key store keeps it.
+    /// A PKCS#8 PEM block, as a key store keeps it. Wiped when dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`PrivateKey::to_pkcs8_der`].
     pub fn to_pkcs8_pem(&self) -> Result<Zeroizing<String>> {
         let der = self.to_pkcs8_der()?;
         der::pem::encode_string("PRIVATE KEY", der::pem::LineEnding::LF, &der)
@@ -325,6 +345,10 @@ pub struct Identity {
 impl Identity {
     /// An identity from its parts. Refused with [`ErrorKind::KeyCertMismatch`] when the key is
     /// not the certificate's. `chain` is the issuers' certificates, nearest first.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::KeyCertMismatch`].
     pub fn new(key: PrivateKey, cert: Certificate, chain: Vec<Certificate>) -> Result<Identity> {
         // Both are encoded once when made and are never empty, so two empty ones cannot "match".
         if key.public_spki_der().is_empty() || key.public_spki_der() != cert.spki_der() {

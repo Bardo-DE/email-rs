@@ -109,6 +109,46 @@ fn dating(cert: &Certificate, at: SystemTime) -> Result<()> {
 /// `pem` is the BIMI record's `a=` file: the mark certificate first, then the issuers it chains
 /// through. `anchors` are the trust anchors. The file is read within [`MAX_PEM`] bytes and
 /// [`MAX_CERTIFICATES`] certificates; the failure is an [`ErrorKind::MarkCertificate`].
+///
+/// The checks run in this order, and the first to fail names the [`MarkProblem`]: the PEM reads
+/// ([`MarkProblem::Unreadable`]); the mark certificate's dates at `at`
+/// ([`Expired`](MarkProblem::Expired), [`NotYetValid`](MarkProblem::NotYetValid)); its extended
+/// key usage names marks ([`NotForMarks`](MarkProblem::NotForMarks)); a `dNSName` of its subject
+/// alternative name equals `domain` whole, ignoring case and a trailing dot
+/// ([`NotForDomain`](MarkProblem::NotForDomain), so a parent domain does not match); a chain of
+/// at most 8 reaches one of `anchors` ([`Untrusted`](MarkProblem::Untrusted)) with every issuer in
+/// its dates ([`Expired`](MarkProblem::Expired)); the logotype extension holds an
+/// `image/svg+xml` `data:` URL ([`NoLogo`](MarkProblem::NoLogo)); and a SHA-256, SHA-384 or
+/// SHA-512 hash the certificate states matches the bytes ([`LogoHash`](MarkProblem::LogoHash)).
+/// The SVG is returned gunzipped when the certificate holds it gzipped.
+///
+/// No revocation is asked (see [`manual::security`](crate::manual::security)), the logo is not
+/// checked to be a safe SVG, and a trust anchor's own dates are not checked.
+///
+/// # Errors
+///
+/// [`ErrorKind::MarkCertificate`] with the [`MarkProblem`] above.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "vmc", feature = "testing"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::testing::bimi::{LOGO, Mark, authority, now, pem};
+/// use email_crypto::vmc;
+///
+/// let authority = authority("Example", 10);
+/// let file = pem(&authority, &Mark::new(&["brand.example"], LOGO.as_bytes()));
+/// let anchors = [authority.root.clone()];
+///
+/// let svg = vmc::verify(&file, "brand.example", &anchors, now())?;
+/// assert_eq!(svg, LOGO.as_bytes());
+/// assert!(vmc::same_logo(LOGO.as_bytes(), &svg));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "vmc", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn verify(
     pem: &[u8],
     domain: &str,

@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The last second RFC 5322 can write, 9999-12-31T23:59:59Z: a year has four digits.
 const LAST: i64 = 253_402_300_799;
 
-/// `message` with its `Date` header field saying `at`, and every other byte as it was.
+/// `message` with its `Date` header field saying `at` ([RFC 5322 §3.6.1](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.1)),
+/// and every other byte as it was.
 ///
 /// The date is written in UTC (`+0000`), to the second. A moment before 1970-01-01T00:00:00Z
 /// is written as that instant, and one after 9999-12-31T23:59:59Z (the last second a four-digit
@@ -116,10 +117,16 @@ fn is_resent_field(field: &[u8]) -> bool {
     })
 }
 
-/// Whether `message` is a redirect (RFC 5322 §3.6.6): its header has a `Resent-` field.
+/// Whether `message` is a redirect ([RFC 5322 §3.6.6](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.6)):
+/// its header has a `Resent-` field.
 ///
 /// Fields of other names above it, such as `Received` and `Return-Path`, which a mail system
 /// adds on top of the redirect's own, do not matter.
+///
+/// ```
+/// assert!(email_headers::date::is_resent(b"Received: x\r\nResent-From: a@example.test\r\n\r\n"));
+/// assert!(!email_headers::date::is_resent(b"From: a@example.test\r\n\r\n"));
+/// ```
 #[must_use]
 pub fn is_resent(message: &[u8]) -> bool {
     let (head, _) = split_head(message);

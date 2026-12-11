@@ -47,6 +47,15 @@ impl HttpsUrl {
     /// `raw`, if it is an `https:` URL with a host and no credentials, no longer than
     /// [`Limits::max_uri`].
     ///
+    /// ```
+    /// use email_headers::{ErrorKind, HttpsUrl, Limit, Limits};
+    ///
+    /// let limits = Limits::default().with_max_uri(24);
+    /// assert!(HttpsUrl::parse("https://example.test/a", &limits).is_ok());
+    /// let err = HttpsUrl::parse("https://example.test/a/very/long/path", &limits).unwrap_err();
+    /// assert_eq!(err.kind(), ErrorKind::LimitExceeded(Limit::Uri));
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::NotHttpsUrl`] when `raw` is not such a URL;

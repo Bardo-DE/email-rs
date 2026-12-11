@@ -1,4 +1,186 @@
-#![doc = include_str!("../README.md")]
+//! Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that
+//! introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in the languages of its
+//! word list.
+//!
+//! A program that shows a thread calls [`text_tail`] or [`html_tail`] with a message body and
+//! gets back the byte range of the quoted part at its end, to fold behind a toggle, strip or
+//! count. [`is_attribution`] is the matcher for the introducing line, for a program that reads
+//! quotes itself.
+//!
+//! # Design claims
+//!
+//! - **No I/O, no `unsafe`, no runtime dependencies.** The functions are pure; the crate is
+//!   `#![forbid(unsafe_code)]`. The word lists are read when the crate is built (`build.rs`
+//!   reads `attribution.toml` and `clients.toml` and writes them out as tables), so nothing is
+//!   parsed when it runs. The build fails on a phrase that is not lower case or is listed twice,
+//!   and on a language whose example holds none of its phrases.
+//! - **No panic on any input.** The crate denies `unwrap`, `expect`, `panic!` and indexing in
+//!   its own code, and tests run hostile text and markup through both readers.
+//! - **Bounded work.** Input size and markup nesting are held to [`Limits`]; see
+//!   [Untrusted input](#untrusted-input).
+//! - **`None` is always the safe answer.** Finding a quote is a heuristic; when the input is not
+//!   clearly a reply with a quoted tail, nothing is found and nothing should be folded. There is
+//!   no error to return.
+//! - **A range is a slice.** The range starts at the start of a line (text) or at a tag boundary
+//!   (HTML), and runs to the end of the input (text) or of the element that holds it (HTML), so
+//!   wrapping it keeps markup well formed.
+//!
+//! # Getting started
+//!
+//! Plain text: the quote, and the line that introduces it.
+//!
+//! ```
+//! use email_quote::{Limits, text_tail};
+//!
+//! let text = "Sounds good.\n\nOn Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n";
+//! let tail = text_tail(text, &Limits::default()).expect("a quoted tail");
+//! assert_eq!(&text[tail], "On Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n");
+//! ```
+//!
+//! HTML: a client's quote container, with its introduction.
+//!
+//! ```
+//! use email_quote::{Limits, html_tail};
+//!
+//! let html = "<p>Sounds good.</p>\
+//!             <div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:</div>\
+//!             <blockquote>Ten?</blockquote></div>";
+//! let tail = html_tail(html, &Limits::default()).expect("a quoted tail");
+//! assert!(html[tail].starts_with("<div class=\"gmail_quote\">"));
+//! ```
+//!
+//! The introducing line, in any language of the list:
+//!
+//! ```
+//! use email_quote::{is_attribution, languages};
+//!
+//! assert!(is_attribution("Le 3 mars, Bea a écrit :"));
+//! assert!(!is_attribution("See what Ada wrote below"));
+//! assert!(languages().iter().any(|language| language.name == "German"));
+//! ```
+//!
+//! # What is a tail
+//!
+//! Only a tail: the last thing a message holds, when it is a quote. A quote with the reply
+//! written under it or between its parts is not a tail, and a message that is nothing but a quote
+//! has nothing above it to read, so neither is found.
+//!
+//! **Plain text** ([`text_tail`]). The tail is the earliest of:
+//!
+//! - a run of lines starting with `>` (after leading white space) at the end of the text, with
+//!   blank lines among and after them, together with the line above it when that line is an
+//!   introduction ([`is_attribution`]), or the two lines above it when a client wrapped the
+//!   introduction (the line above starts with `<` or a lower-case letter, and the line before it
+//!   is unfinished: it does not end in `.`, `!`, `?` or a colon);
+//! - Outlook's divider line (`-----Original Message-----`, with its title in the language of the
+//!   client, taken from the `dividers` of the word list) and everything under it, wherever the
+//!   first one is.
+//!
+//! **HTML** ([`html_tail`]). The last thing said in the markup (blank lines, `<br>`, and empty
+//! `div`, `p`, `span`, `font` and `center` elements do not count as saying anything), looked for
+//! down through the blocks that hold blocks (`body`, `div`, `section`, `article`, `main`,
+//! `center`, `font`). The tail is one of:
+//!
+//! - a `<blockquote>`, or an element whose `class` is one of `quote_classes` in `clients.toml`;
+//! - Outlook's reply header, an element whose `id` is one of `outlook_ids`, and everything that
+//!   follows it as siblings, with the `<hr>` rule drawn just above it.
+//!
+//! The introduction goes with a quote when the sibling before it is either marked by one of
+//! `attribution_classes`, or is a short line that [`is_attribution`] accepts. The text of an
+//! element is read up to what an introduction can be long, and the readable entities are
+//! `&nbsp;`, `&#160;`, `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`; an introduction written with
+//! another entity is not recognized.
+//!
+//! The HTML is read as [ammonia](https://docs.rs/ammonia) serializes it: attributes quoted with
+//! `"`, elements closed, no comments. Run `email-sanitize` first, as a program showing mail
+//! should anyway. Other markup is read as well as it can be: an element left open ends where the
+//! markup does, a stray end tag closes nothing, comments and declarations are skipped, and the
+//! text of `style`, `script`, `textarea` and `title` is not read as markup. An attribute that is
+//! unquoted or single-quoted is not seen, so a `class` written that way does not mark a quote.
+//!
+//! # Standards
+//!
+//! There is no standard for where a quote starts; this crate follows what mail clients write.
+//!
+//! | Specification | What this crate does with it | Status |
+//! |---|---|---|
+//! | [RFC 3676](https://www.rfc-editor.org/rfc/rfc3676#section-4.5) §4.5, quoting in `format=flowed` | A line starting with `>` is a quoted line, as the RFC's quote marker is. The text is not otherwise read as flowed: soft line breaks (trailing space), space stuffing, quote depth (`>>`) and the `-- ` signature separator are not looked at. The reader works on the decoded body as it is. | partial: the `>` convention only |
+//! | [HTML Living Standard](https://html.spec.whatwg.org/) §4.4.4 `<blockquote>`; [void elements](https://html.spec.whatwg.org/#void-elements) | A `<blockquote>` is a quote. Void elements have no content and no end tag. The five legacy void elements html5ever knows (`basefont`, `bgsound`, `frame`, `keygen`, `param`) are not taken as void: the markup a sanitizer's allowlist keeps holds none. No HTML parsing rules are implemented. | partial: tags only |
+//! | Mail client conventions (`clients.toml`, `attribution.toml`) | The introducing line, Outlook's `-----Original Message-----` divider and its translations, and the `class` and `id` values Gmail (`gmail_quote`, `gmail_attr`), Yahoo (`yahoo_quoted`), Proton Mail (`protonmail_quote`), Thunderbird (`moz-cite-prefix`, `moz-forward-container`) and Outlook (`divRplyFwdMsg`, `appendonsend`) write. These are heuristics read from what clients do, not a specification, and a client may change what it writes. | implemented as heuristics |
+//!
+//! ## Not supported, and why
+//!
+//! - **A quote with the reply written under or between its parts** (bottom-posting, interleaved
+//!   replies). There is no tail to fold: the reply is part of it. This is deliberate; folding it
+//!   would hide the answer.
+//! - **A message that is nothing but a quote.** There is nothing above the quote to read.
+//! - **Signatures, `-- ` separators and footers.** They are not quotes.
+//! - **Nested quote depth (`>>`) and per-level ranges.** The whole tail is returned as one range.
+//! - **Quote starts that have no marker.** A client that writes the date and sender with no verb
+//!   at all (Gmail in some languages) has nothing for the matcher to read, and is recognized
+//!   only by its HTML class. The word list holds forms real clients write, not every language.
+//! - **Outlook's divider in HTML.** In HTML Outlook is found by its header's `id`, not by the
+//!   divider's words.
+//! - **Entities beyond the seven above, and unquoted attributes.** See above.
+//! - **Rewriting or removing the quote.** The crate gives a range; what to do with it is the
+//!   caller's.
+//!
+//! # Untrusted input
+//!
+//! Every byte reaching this crate is a stranger's. The bounds are the fields of [`Limits`]:
+//!
+//! | Field | Bounds | Default | When it is hit |
+//! |---|---|---|---|
+//! | [`max_input`](Limits::max_input) | bytes of text or markup read | 4 MiB | `text_tail` and `html_tail` return `None` without reading it |
+//! | [`max_depth`](Limits::max_depth) | open elements the markup reader follows | 256 | `html_tail` returns `None`; has no effect on `text_tail` |
+//!
+//! Time is linear in the input size for the text reader. The markup reader is linear in the
+//! number of tags and text runs: one pass to build a node for each, one pass to find the nodes
+//! that say nothing, and one descent through the last blocks. Each closing tag searches the open
+//! elements, so the worst case is the input size times `max_depth`. Raw-text elements (`style`, `script`, `textarea`,
+//! `title`) are scanned for their end tag once, and an unclosed one runs to the end. The matcher
+//! reads at most 400 characters of a line and a few words after a phrase, so a very long line is
+//! a paragraph and costs little.
+//!
+//! Memory: the text reader keeps nothing per line (it reads lines from the end, without
+//! collecting them), and lower-cases at most 400 characters of a line to decide about it. The markup reader
+//! keeps a node of about 100 bytes for each tag and text run, and a node is at least three bytes
+//! of input, so at the default limit its memory is bounded by about 140 MB however hostile the
+//! input; lower [`max_input`](Limits::max_input) to bound it tighter. The reader recurses with
+//! the nesting only in the final descent, which `max_depth` bounds.
+//!
+//! No input panics. A range returned is always at a character boundary of the input.
+//!
+//! # Defaults and why
+//!
+//! - **`max_input` is 4 MiB.** A reply a person reads is some tens of kilobytes, and a long
+//!   thread quoted in full a few hundred; 4 MiB is past all of them, and it keeps the markup
+//!   reader's memory bounded.
+//! - **`max_depth` is 256.** The reader recurses with depth, so the bound protects the stack, and
+//!   is far past the nesting of the markup a mail client writes.
+//! - **An introduction ends in a colon.** A line that only mentions what someone wrote ("See what
+//!   Ada wrote below") is text, and folding it would hide the sender's own words. The colon is
+//!   `:` or the full-width `：`.
+//! - **A phrase is matched as a whole word, outside a URL.** `rewrote` is not `wrote`, and a link
+//!   such as `https://example.test/wrote` is not an introduction. The words after the phrase are
+//!   at most four (the name German puts after its verb), and a line past 400 characters is a
+//!   paragraph.
+//! - **Folding needs something above.** Text or markup that starts with the quote has no tail,
+//!   so a message is never folded away to nothing.
+//!
+//! # The languages
+//!
+//! The phrases that end an introduction, and the titles of Outlook's divider, are in
+//! `attribution.toml`, one entry per language: English, French, German, Spanish, Italian,
+//! Swedish/Danish/Norwegian, Dutch, Polish, Portuguese, Finnish, Chinese, Russian, Japanese,
+//! Korean, Turkish, Czech, Slovak, Slovenian, Catalan, Romanian, Greek, Indonesian/Malay and
+//! Vietnamese. [`languages`] lists them as [`Language`] values, with the phrases, dividers and an
+//! example line of each; adding a language is a change to the file, and every reader of a quote
+//! knows it at once. The classes and ids clients mark quotes with are in `clients.toml`.
+//!
+//! # Crate features
+//!
+//! None.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),
@@ -194,3 +376,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

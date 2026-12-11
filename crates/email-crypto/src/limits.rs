@@ -10,6 +10,21 @@ use crate::{Error, Limit, Result};
 /// methods.
 ///
 /// Nesting depth is not here: it is fixed (MIME 16 levels, BER 48, certificate chains 8).
+///
+/// What each field bounds, its default and what happens when it is hit are tabled in the crate
+/// documentation under "Untrusted input".
+///
+/// # Examples
+///
+/// ```
+/// use email_crypto::Limits;
+///
+/// // Mail of up to 8 MiB, with no more than 200 MIME parts.
+/// let limits = Limits::default()
+///     .with_max_input(8 * 1024 * 1024)
+///     .with_max_parts(200);
+/// assert_eq!(limits.max_items, Limits::default().max_items);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Limits {

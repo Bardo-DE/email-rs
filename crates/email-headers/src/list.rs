@@ -50,7 +50,8 @@ pub struct ListHeaders {
     pub post_to: Vec<String>,
 }
 
-/// `List-Id: Description <list.example.test>`.
+/// `List-Id: Description <list.example.test>`
+/// ([RFC 2919 §2](https://www.rfc-editor.org/rfc/rfc2919#section-2)).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ListId {
@@ -71,8 +72,8 @@ impl ListId {
     }
 }
 
-/// One way to leave a list.
-///
+/// One way to leave a list ([RFC 2369 §3.2](https://www.rfc-editor.org/rfc/rfc2369#section-3.2),
+/// [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Unsubscribe {
@@ -111,7 +112,8 @@ impl ListHeaders {
     }
 }
 
-/// The value RFC 8058 requires of `List-Unsubscribe-Post`, and the body the `POST` carries.
+/// The value [RFC 8058 §3.1](https://www.rfc-editor.org/rfc/rfc8058#section-3.1) requires of
+/// `List-Unsubscribe-Post`, and the body the `POST` carries.
 pub const ONE_CLICK: &str = "List-Unsubscribe=One-Click";
 
 impl ListHeaders {
@@ -120,6 +122,20 @@ impl ListHeaders {
     ///
     /// Never fails. A message with no list headers, or with ones that are malformed, has no way
     /// out to offer, which is an empty [`ListHeaders`] rather than an error.
+    ///
+    /// The URIs of `List-Unsubscribe` are counted together: past [`Limits::max_uris`] the rest
+    /// are ignored. `List-Post` is bounded the same way per value.
+    ///
+    /// ```
+    /// use email_headers::mail_parser::MessageParser;
+    /// use email_headers::{Limits, ListHeaders, Unsubscribe};
+    ///
+    /// // Without `List-Unsubscribe-Post`, an `https:` link is only a page.
+    /// let raw = b"List-Unsubscribe: <https://example.test/u/1>\r\n\r\nbody";
+    /// let message = MessageParser::new().parse(raw).unwrap();
+    /// let list = ListHeaders::from_headers(message.root().headers(), &Limits::default());
+    /// assert!(matches!(list.preferred(), Some(Unsubscribe::Web { .. })));
+    /// ```
     #[must_use]
     pub fn from_headers(headers: Headers<'_>, limits: &Limits) -> ListHeaders {
         let values = |name: HeaderName<'static>| -> Vec<String> {

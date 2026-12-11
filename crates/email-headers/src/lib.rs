@@ -1,4 +1,214 @@
-#![doc = include_str!("../README.md")]
+//! What a message's header block says, read from a message you have already parsed.
+//!
+//! This crate answers the questions a mail client asks of headers: did the receiving server
+//! vouch for the sender ([`AuthenticationResults`]), how does the message let a reader leave
+//! its list ([`ListHeaders`]), does it ask for a read receipt ([`ReceiptRequest`]), what does a
+//! `mailto:` link ask for ([`MailtoUri`]). It also repairs header fields written in a legacy
+//! 8-bit charset before a parse ([`decode_headers`]) and sets a message's `Date`
+//! ([`date::replace`]). Every reader returns plain values; the caller decides what to do with
+//! them.
+//!
+//! # Design
+//!
+//! - **No I/O.** Nothing here opens a socket, reads a file, sends a message or resolves a name.
+//!   An unsubscribe link is reported, never fetched; a receipt is asked for, never sent.
+//! - **No unsafe code, and no panic on any input.** Every byte reaching this crate came from a
+//!   stranger. The crate denies `unwrap`, `expect`, `panic!` and slice indexing outside tests.
+//! - **Bounded work.** [`Limits`] bounds what is read (see "Untrusted input" below). Where a
+//!   bound is hit, a reader stops or refuses; none grows with a hostile header.
+//! - **Refuses rather than guesses.** A URI that is not `https:` is not a one-click target. A
+//!   `mailto:` address that could write a second header is dropped. An `Authentication-Results`
+//!   field nobody trusted is not read at all.
+//! - **One parse, read as written.** The caller parses the message once with [`mail_parser`]
+//!   (re-exported here) and hands the readers its [`Headers`](mail_parser::Headers) or
+//!   [`MessageRef`](mail_parser::MessageRef). A reader does not use the parser's decoded value
+//!   of a field. It reads the field's raw bytes ([`Header::raw_value`](mail_parser::Header::raw_value))
+//!   and applies the grammar of that field itself, so the
+//!   [`HeaderForm`](mail_parser::HeaderForm) the caller configured for a field cannot change the
+//!   answer. This matters most for `Authentication-Results`: under
+//!   [`HeaderForm::Text`](mail_parser::HeaderForm::Text) an RFC 2047 encoded word inside a
+//!   comment decodes to plain text, and one that decoded to `; dkim=pass` would write a result
+//!   the server never wrote. Reading the raw bytes, it stays a comment. The same holds for the
+//!   `List-*` URI lists, where a decoded word could write an angle bracket.
+//!
+//!   A field the parser was told to ignore ([`HeaderForm::Ignore`](mail_parser::HeaderForm::Ignore))
+//!   is kept by `mail_parser` with an empty parsed value and its offsets, so its raw value is
+//!   still there and is read just the same. Only `Content-Type`, which mail-parser always
+//!   parses as a content type, is read from its parsed form (to tell a disposition
+//!   notification from a message).
+//!
+//!   The one step that comes before a parse is [`decode_headers`], which repairs raw 8-bit
+//!   headers in bytes a parser would otherwise turn into U+FFFD. It is the caller's to run,
+//!   once, before it parses.
+//!
+//! # Getting started
+//!
+//! Authentication results and list headers, from one parse:
+//!
+//! ```
+//! use email_headers::mail_parser::MessageParser;
+//! use email_headers::{
+//!     AuthResult, AuthenticationResults, Limits, ListHeaders, Trusted, Unsubscribe,
+//! };
+//!
+//! let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=news.test;\r\n \
+//!             dmarc=pass header.from=news.test\r\n\
+//!             From: News <hello@news.test>\r\n\
+//!             List-Unsubscribe: <https://news.test/u/1>, <mailto:leave@news.test>\r\n\
+//!             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+//!             \r\n\
+//!             body\r\n";
+//! let message = MessageParser::new().parse(raw).unwrap();
+//! let headers = message.root().headers();
+//! let limits = Limits::default();
+//!
+//! // Believe only the field the receiving provider wrote.
+//! let trusted = Trusted::authserv_ids(["example.test"]);
+//! let results = AuthenticationResults::from_headers(headers, &trusted, &limits).unwrap();
+//! assert_eq!(results.dkim.as_ref().unwrap().result, AuthResult::Pass);
+//! assert!(results.dmarc_passed_for("news.test"));
+//!
+//! // The ways out of a list: a page is shown, never fetched.
+//! let list = ListHeaders::from_headers(headers, &limits);
+//! assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
+//! ```
+//!
+//! A read-receipt request, from the same kind of parse:
+//!
+//! ```
+//! use email_headers::mail_parser::MessageParser;
+//! use email_headers::{Limits, ReceiptRequest, ReturnPathCheck};
+//!
+//! let raw = b"Return-Path: <bounce@example.test>\r\n\
+//!             Disposition-Notification-To: Ada <ada@example.test>\r\n\r\nbody";
+//! let message = MessageParser::new().parse(raw).unwrap();
+//! let ask = ReceiptRequest::from_message(message.root(), &Limits::default()).unwrap();
+//! assert_eq!(ask.notify_to[0].address, "ada@example.test");
+//! assert_eq!(ask.return_path, ReturnPathCheck::Agrees);
+//! ```
+//!
+//! A `mailto:` link:
+//!
+//! ```
+//! use email_headers::MailtoUri;
+//!
+//! let uri: MailtoUri = "mailto:ada@example.test?subject=Hello%20there".parse().unwrap();
+//! assert_eq!(uri.to, ["ada@example.test"]);
+//! assert_eq!(uri.subject, "Hello there");
+//! ```
+//!
+//! Repairing a legacy-charset message before the parse, and setting its `Date` before it is sent:
+//!
+//! ```
+//! use email_headers::mail_parser::MessageParser;
+//! use email_headers::{Limits, decode_headers};
+//! use std::time::{Duration, UNIX_EPOCH};
+//!
+//! let raw = b"Subject: caf\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nbody";
+//! let repaired = decode_headers(raw, &Limits::default());
+//! // `None` means every field was already UTF-8: parse the original.
+//! let bytes = repaired.as_deref().unwrap_or(raw);
+//! let message = MessageParser::new().parse(bytes).unwrap();
+//! assert_eq!(message.subject(), Some("café"));
+//!
+//! let at = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+//! let out = email_headers::date::replace(b"Date: old\r\nSubject: hi\r\n\r\nbody", at);
+//! assert_eq!(out, b"Date: Mon, 21 Sep 2026 14:13:20 +0000\r\nSubject: hi\r\n\r\nbody");
+//! ```
+//!
+//! # Standards
+//!
+//! | Specification | What this crate does with it | Status |
+//! | --- | --- | --- |
+//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §2.2, §2.5, §2.7 | Reads one `Authentication-Results` field: authserv-id, `authres-version` (only 1), the SPF, DKIM and DMARC results and the domain each was about, result words (with SPF's older `hardfail`). Comments and folding are removed first. | partial: other methods and properties (`reason`, `policy.*`, ...) are skipped |
+//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §5, §7.1 | The trust rule: a field is read only when its authserv-id is one the caller names ([`Trusted`]); the topmost such field only. | implemented |
+//! | [RFC 7208](https://www.rfc-editor.org/rfc/rfc7208), [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376), [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489) | Only the results a server reports in `Authentication-Results`, and the DMARC alignment fact `header.from` against the `From` domain ([`AuthenticationResults::dmarc_passed_for`]). | partial: nothing is verified here |
+//! | [RFC 2369](https://www.rfc-editor.org/rfc/rfc2369) §3.2, §3.4 | `List-Unsubscribe` and `List-Post`: bracketed URI lists (and a bare comma-separated list), `mailto:`, `https:`, `http:`; `NO` for `List-Post`. | partial: `List-Help`, `-Subscribe`, `-Owner`, `-Archive` are not read |
+//! | [RFC 2919](https://www.rfc-editor.org/rfc/rfc2919) §2 | `List-Id`: description (RFC 2047 decoded) and id. | implemented |
+//! | [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058) §3 | One-click unsubscribe is offered when `List-Unsubscribe-Post: List-Unsubscribe=One-Click` is present and an `https:` URI is. Sending the `POST` is the caller's. | implemented (the reading side) |
+//! | [RFC 8098](https://www.rfc-editor.org/rfc/rfc8098) §2, §2.1, §3 | `Disposition-Notification-To` addresses, the comparison with `Return-Path`, no request for a disposition notification itself. | partial: the request only, no receipt is built or answered |
+//! | [RFC 6068](https://www.rfc-editor.org/rfc/rfc6068) §2, §3, §7 | `mailto:` URIs: path and `to`, `cc`, `bcc`, `subject`, `body`; percent-decoding. | partial: every other header field is dropped on purpose |
+//! | [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322) §2.2.3, §3.2.2, §3.6.1, §3.6.6 | Folding and comments; `Date` and `Resent-Date` rewriting in [`date::replace`]. | implemented, for those rules only |
+//! | [RFC 2047](https://www.rfc-editor.org/rfc/rfc2047) | Decoded only in the description of `List-Id` (by [`mail_parser`]); never in a URI list or `Authentication-Results`. | partial, on purpose |
+//! | [RFC 6532](https://www.rfc-editor.org/rfc/rfc6532) | Context for [`decode_headers`]: raw UTF-8 headers are left alone, and only fields that are not UTF-8 are repaired. | context; not a parser of it |
+//!
+//! ## Not supported, and why
+//!
+//! - **Verifying SPF, DKIM or DMARC.** This crate reads what a receiving server wrote down. It
+//!   does not look up DNS or check a signature, and an `Authentication-Results` field nobody
+//!   trusted is ignored.
+//! - **Making the HTTPS request of a one-click unsubscribe, or fetching a page.** Belongs to the
+//!   caller. A program that `POST`s to a sender's URL should refuse private and loopback
+//!   addresses itself, since the URL came from a stranger.
+//! - **Sending a message-disposition notification, or answering one.** RFC 8098 §3 says a
+//!   disposition notification is never answered; the crate reports no request for one, and sends
+//!   nothing.
+//! - **Setting `cc`/`bcc` from an unsubscribe or list-post `mailto:`.** They are dropped: leaving
+//!   a list is a message to the list's software.
+//! - **Header fields of a `mailto:` link other than `to`, `cc`, `bcc`, `subject` and `body`.** A
+//!   link written by a stranger must not set `From`, `In-Reply-To` or a file to attach.
+//! - **Decoding a MIME part's body.** This crate is about the header block only.
+//! - **RFC 2047 in a URI.** An encoded word that decoded to `<` or `>` would write a link the
+//!   sender never bracketed.
+//! - **Signing.** [`date::replace`] changes a field a DKIM signature covers: sign after it.
+//!
+//! # Untrusted input
+//!
+//! Each bound is a field of [`Limits`]; build one from [`Limits::default`] with the `with_`
+//! setters. A [`Limit`] names each.
+//!
+//! | Limit | Default | Bounds | When hit |
+//! | --- | --- | --- | --- |
+//! | [`max_headers`](Limits::max_headers) | 1 MiB | header bytes [`decode_headers`] repairs | the block is cut at the last whole line within it; the rest is copied unrepaired. No error. |
+//! | [`max_uris`](Limits::max_uris) | 32 | URIs read from `List-Unsubscribe` (all fields together) and from each `List-Post` value | the rest are ignored. No error. |
+//! | [`max_uri`](Limits::max_uri) | 16 KiB | the length of a list URI, of the part of a `mailto:` after its scheme, of an [`HttpsUrl`] | a list URI is skipped; [`MailtoUri::parse`] and [`HttpsUrl::parse`] return [`ErrorKind::LimitExceeded`] with [`Limit::Uri`]. |
+//! | [`max_recipients`](Limits::max_recipients) | 100 | `to`, `cc` and `bcc` of one `mailto:` together | [`ErrorKind::LimitExceeded`] with [`Limit::Recipients`]; in a list header the URI is dropped. |
+//! | [`max_auth_fields`](Limits::max_auth_fields) | 8 | `Authentication-Results` fields looked at, topmost first | later fields are not looked at, so a trusted field below them is not found: `None`. |
+//! | [`max_notify_to`](Limits::max_notify_to) | 4 | distinct addresses in `Disposition-Notification-To` | read as no request: [`ReceiptRequest::from_message`] returns `None`. |
+//! | [`max_charset_probe`](Limits::max_charset_probe) | 64 KiB | bytes the charset detector is shown, and the start of the message the declared charset and sender domain are read from | the rest is not shown to it. The result is still a decode, only a less informed guess. |
+//!
+//! Only [`Limit::Uri`] and [`Limit::Recipients`] are ever reported in an error; the other
+//! variants name a bound for a caller that wants to talk about it.
+//!
+//! Time is linear in the bytes read, with these exceptions: de-duplicating the URIs of a list
+//! header is quadratic in their number, at most [`Limits::max_uris`]. Memory is a small constant
+//! multiple of the bytes read. [`decode_headers`] allocates a copy of the message, and a legacy
+//! charset can take up to three bytes of UTF-8 for one byte of input in the repaired fields.
+//! [`date::replace`] takes no limit: it copies the whole message once and reads only the header
+//! block. The caller bounds the size of the message it passes it.
+//!
+//! The readers that take a parsed view ([`ListHeaders`], [`AuthenticationResults`],
+//! [`ReceiptRequest`]) work on what the caller's parser kept, so the caller's parser bounds how
+//! much header there is to see.
+//!
+//! No function here panics on any input.
+//!
+//! # Defaults and why
+//!
+//! - **[`Trusted::Topmost`] reads the topmost field, whatever it names.** It is for a caller that
+//!   does not know its receiving provider. A receiving server prepends its field, so the topmost
+//!   is the nearest to the reader; a message that came straight from a sender who wrote the field
+//!   gets that sender's word. Use [`Trusted::authserv_ids`] when you can name the provider.
+//! - **A read-receipt request to more than four addresses is no request.** The RFC sets no
+//!   bound; a request that names a crowd is a way to make one message mail many strangers.
+//!   [`Limits::with_max_notify_to`] changes it.
+//! - **One-click is `https:` only, with a host and no credentials.** RFC 8058 requires HTTPS and
+//!   forbids credentials in the request; a plain `http:` link is only ever a page.
+//! - **The first `https:` URI is the one-click target** when the message says one-click. A
+//!   second `https:` URI is a page (RFC 8058 §3.1 asks for exactly one target).
+//! - **`mailto:` addresses are checked for injection, not deliverability.** A name with
+//!   whitespace, a control character or `< > , ;` is dropped, so it cannot become a second
+//!   header or recipient once written into a message.
+//! - **`Date` is written in UTC, to the second.** A time before 1970 or after year 9999 is
+//!   clamped, never wrong.
+//! - **Charset repair prefers what the message says about itself**, then a detector's guess.
+//!   UTF-8 and US-ASCII declarations are not trusted for a field already known not to be UTF-8.
+//!
+//! # Crate features
+//!
+//! None. The crate has no cargo features. `mail_parser` (with `full_encoding`, without which
+//! multi-byte charsets in encoded words would decode as UTF-8 and be lost) and `http` are public
+//! dependencies, re-exported as [`mail_parser`] and [`http`].
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),
@@ -10,6 +220,10 @@
     )
 )]
 #![warn(missing_docs)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 mod authres;
 mod charset;

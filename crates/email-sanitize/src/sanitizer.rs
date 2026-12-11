@@ -130,6 +130,23 @@ impl Builder {
     /// the first wrote), so it must be idempotent: its own output, given back, comes out
     /// unchanged. Under [`Css::Scrubbed`] every `style` is scrubbed instead and
     /// [`build`](Builder::build) refuses this setting.
+    ///
+    /// ```
+    /// use email_sanitize::Sanitizer;
+    ///
+    /// # fn main() -> Result<(), email_sanitize::Error> {
+    /// // Keep only a centred paragraph's alignment.
+    /// let sanitizer = Sanitizer::builder()
+    ///     .style_attribute(&["p"], |value| {
+    ///         (value == "text-align:center").then(|| value.to_owned())
+    ///     })
+    ///     .build()?;
+    /// let safe = sanitizer.sanitize(r#"<p style="text-align:center">a</p><p style="color:red">b</p>"#)?;
+    /// assert!(safe.as_str().contains("text-align:center"));
+    /// assert!(!safe.as_str().contains("color"));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn style_attribute(
         mut self,
@@ -197,7 +214,7 @@ impl fmt::Debug for Builder {
 /// button, base, meta, link, svg and every `on*` attribute are absent from it, so they never
 /// reach the output. URLs keep `http`, `https`, `mailto` and `cid` only, relative ones are
 /// refused, links open in a new window with `rel="noopener noreferrer"`, and comments go. See
-/// the README for the full list of what is decided and why.
+/// the [crate docs](crate#what-the-html-sanitizer-keeps-and-drops) for the full list of what is decided and why.
 #[derive(Clone)]
 pub struct Sanitizer {
     cleaner: Arc<ammonia::Builder<'static>>,

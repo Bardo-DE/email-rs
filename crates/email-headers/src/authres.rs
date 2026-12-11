@@ -33,8 +33,10 @@ use std::str::FromStr;
 /// checked (RFC 8601 §2.2, `no-result`).
 const NO_RESULTS: &str = "none";
 
-/// Which server's `Authentication-Results` to believe, by the authserv-id (RFC 8601 §2.5) that
+/// Which server's `Authentication-Results` to believe, by the [authserv-id] (RFC 8601 §2.5) that
 /// opens each field.
+///
+/// [authserv-id]: https://www.rfc-editor.org/rfc/rfc8601#section-2.5
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Trusted {
@@ -48,7 +50,17 @@ pub enum Trusted {
 }
 
 impl Trusted {
-    /// The fields of these domains, lower-cased and without a trailing dot.
+    /// Trust the `Authentication-Results` fields of these domains (the receiving provider's), each
+    /// lower-cased and without a trailing dot. An empty list trusts no field.
+    ///
+    /// ```
+    /// use email_headers::Trusted;
+    ///
+    /// assert_eq!(
+    ///     Trusted::authserv_ids(["Example.COM."]),
+    ///     Trusted::AuthservIds(vec!["example.com".to_owned()])
+    /// );
+    /// ```
     #[must_use]
     pub fn authserv_ids<I>(domains: I) -> Trusted
     where
@@ -70,7 +82,7 @@ impl Trusted {
     }
 }
 
-/// What one method came to, in RFC 8601's result words (§2.7).
+/// What one method came to, in [RFC 8601's result words](https://www.rfc-editor.org/rfc/rfc8601#section-2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthResult {
@@ -192,14 +204,33 @@ pub struct AuthenticationResults {
 
 impl AuthenticationResults {
     /// The results of the one `Authentication-Results` field in `headers` that `trusted`
-    /// believes, or `None` when no field is trusted or the trusted one cannot be read. Only the
-    /// topmost [`Limits::max_auth_fields`] fields are looked at.
+    /// believes ([RFC 8601 §5, §7.1](https://www.rfc-editor.org/rfc/rfc8601#section-7.1)), or
+    /// `None` when no field is trusted or the trusted one cannot be read. Only the topmost
+    /// [`Limits::max_auth_fields`] fields are looked at.
+    ///
+    /// The topmost trusted field is the one read; if it cannot be read (an `authres-version`
+    /// other than 1, nothing parseable) the answer is `None`, not the next field.
     ///
     /// Every field is read from [`Header::raw_value`], so the [`HeaderForm`] the caller's parser
     /// gave `Authentication-Results` (or [`HeaderForm::Ignore`], which keeps the header with an
     /// empty value) changes nothing. The `From` domain is read from the raw `From` the same
     /// way, as an address list. Charset repair of a legacy 8-bit message
     /// ([`decode_headers`](crate::decode_headers)) is the caller's, before it parses.
+    ///
+    /// ```
+    /// use email_headers::mail_parser::MessageParser;
+    /// use email_headers::{AuthResult, AuthenticationResults, Limits, Trusted};
+    ///
+    /// // The second field claims a pass, but it is not the provider's: it is ignored.
+    /// let raw = b"Authentication-Results: mx.example.test; dkim=fail header.d=a.test\r\n\
+    ///             Authentication-Results: mx.evil.test; dkim=pass header.d=a.test\r\n\r\n";
+    /// let message = MessageParser::new().parse(raw).unwrap();
+    /// let trusted = Trusted::authserv_ids(["example.test"]);
+    /// let results =
+    ///     AuthenticationResults::from_headers(message.root().headers(), &trusted, &Limits::default())
+    ///         .unwrap();
+    /// assert_eq!(results.dkim.unwrap().result, AuthResult::Fail);
+    /// ```
     #[must_use]
     pub fn from_headers(
         headers: Headers<'_>,
@@ -229,6 +260,15 @@ impl AuthenticationResults {
     /// anything else that rests on DMARC: DMARC passed, and passed for that domain
     /// (`header.from`, compared whole). Anything less (DMARC not checked, a pass the field does
     /// not tie to a domain, a pass for another domain) is no.
+    ///
+    /// ```
+    /// use email_headers::{AuthResult, AuthenticationResults, Resinfo};
+    ///
+    /// let mut results = AuthenticationResults::default();
+    /// results.dmarc = Some(Resinfo::new(AuthResult::Pass, Some("news.test".to_owned())));
+    /// assert!(results.dmarc_passed_for("News.Test"));
+    /// assert!(!results.dmarc_passed_for("other.test"));
+    /// ```
     #[must_use]
     pub fn dmarc_passed_for(&self, from_domain: &str) -> bool {
         let from_domain = from_domain.trim_end_matches('.');

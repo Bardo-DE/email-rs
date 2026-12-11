@@ -91,6 +91,34 @@ fn finish(outer: &[u8], entity: &[u8]) -> Vec<u8> {
 
 /// `message` — a whole message as a message builder writes it — as S/MIME `multipart/signed`
 /// (RFC 8551 section 3.5.3), signed by `signer` at `now`.
+///
+/// The signature is a detached CMS SignedData over the content entity (its `Content-*` fields and
+/// body, line ends CRLF), by SHA-256 (SHA-384 for a P-384 key), carrying the signer's certificate
+/// and its issuers. The message's own header is not signed.
+///
+/// # Errors
+///
+/// [`ErrorKind::Malformed`] with [`Format::Smime`](crate::Format) when `message` has a header line
+/// that is not a header field or an attribute cannot be encoded; the same kind when the key
+/// fails to sign.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "smime", feature = "testing"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::smime::{self, Options};
+/// use email_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
+///
+/// let alice = identity(pki(), &Person::new("Alice", &["alice@example.test"], 10, 1001));
+/// let raw = message("alice@example.test", "bob@example.test", DATE);
+/// let signed = smime::sign(&raw, &alice, now(), &Options::default(), &mut rng(1))?;
+/// assert!(String::from_utf8_lossy(&signed).contains("multipart/signed"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn sign(
     message: &[u8],
     signer: &Identity,
@@ -112,6 +140,34 @@ pub fn sign(
 /// key usage rules out mail encryption ([`Certificate::can_encrypt`]), or `now` is outside its
 /// validity. `options` is as for [`sign`]; the boundary prefix is not used, since an encrypted
 /// message has no MIME boundary.
+///
+/// Encrypted with AES-256-CBC and the content key wrapped with RSA PKCS#1 v1.5 (see
+/// [`manual::defaults`](crate::manual::defaults) for why). The recipient's trust and revocation
+/// are not asked: whom to encrypt to is the caller's choice.
+///
+/// # Errors
+///
+/// [`ErrorKind::NoRecipients`], [`ErrorKind::CannotEncryptTo`] as above, and
+/// [`ErrorKind::Malformed`] with [`Format::Smime`](crate::Format) for an unreadable `message` or a
+/// failure of the encryption.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "smime", feature = "testing"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::smime::{self, Options};
+/// use email_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
+///
+/// let bob = identity(pki(), &Person::new("Bob", &["bob@example.test"], 11, 1002));
+/// let raw = message("alice@example.test", "bob@example.test", DATE);
+/// let sealed = smime::encrypt(&raw, &[bob.cert().clone()], now(), &Options::default(), &mut rng(2))?;
+/// assert!(String::from_utf8_lossy(&sealed).contains("application/pkcs7-mime"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn encrypt(
     message: &[u8],
     recipients: &[Certificate],
@@ -126,6 +182,10 @@ pub fn encrypt(
 
 /// `message` signed by `signer`, and the signed message then encrypted to `recipients` (RFC 8551
 /// section 3.6).
+///
+/// # Errors
+///
+/// Those of [`sign`] and of [`encrypt`].
 pub fn sign_and_encrypt(
     message: &[u8],
     signer: &Identity,

@@ -14,7 +14,28 @@ use std::str::FromStr;
 
 /// The two URLs to try for one address, advanced method first.
 ///
-/// Made from an address with [`FromStr`]; read with the methods.
+/// Made from an address with [`FromStr`]; read with the methods. The hash in them is the
+/// z-base-32 encoding of the SHA-1 of the lower-cased local part (draft-koch-openpgp-webkey-service
+/// section 3.1); the crate fetches nothing.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp::wkd::Urls;
+///
+/// let urls: Urls = "Joe.Doe@Example.ORG".parse()?;
+/// assert_eq!(urls.advanced_host(), "openpgpkey.example.org");
+/// assert_eq!(
+///     urls.direct(),
+///     "https://example.org/.well-known/openpgpkey/hu/iy9q119eutrkn8s1mk4r39qejnbu3n5q?l=Joe.Doe"
+/// );
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Urls {
@@ -58,6 +79,12 @@ impl FromStr for Urls {
     /// The domain is lower-cased, and must be plain DNS labels (RFC 1035 section 2.3.1) with at
     /// least two of them — an address naming an IP literal or carrying characters a host name
     /// cannot is not one to go asking the web about.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) with
+    /// [`Format::OpenPgp`](crate::Format) when `address` has no `@`, an empty local part, or a
+    /// domain that is not at least two plain DNS labels.
     fn from_str(address: &str) -> Result<Urls, Error> {
         let (local, domain) = address
             .trim()
@@ -110,6 +137,31 @@ fn is_domain(name: &str) -> bool {
 /// The answer is binary and may hold several keys; only one with a user id for `address` is
 /// the address's (the draft's §3.1 says the reader must check). `None` when none is. Within
 /// `limits`: the answer comes from a stranger's web server.
+///
+/// The answer is read with [`read_keys`], so a key whose self-signatures do not bind it, an answer
+/// past `limits`, and bytes that hold no key all give `None`, as does a key none of whose user
+/// ids names `address`. A secret key in the answer is taken as its public half.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp::{self, wkd};
+/// use email_crypto::rand::rngs::OsRng;
+/// use email_crypto::Limits;
+/// use std::time::SystemTime;
+///
+/// let key = openpgp::generate("Ada <ada@example.org>", SystemTime::now(), &mut OsRng)?;
+/// let body = key.public().to_bytes()?;
+/// let found = wkd::key_for_address(&body, "ADA@example.org", &Limits::default());
+/// assert_eq!(found.map(|key| key.fingerprint()), Some(key.fingerprint()));
+/// assert!(wkd::key_for_address(&body, "eve@example.org", &Limits::default()).is_none());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 #[must_use]
 pub fn key_for_address(body: &[u8], address: &str, limits: &Limits) -> Option<PublicKey> {
     let address = address.trim().to_ascii_lowercase();

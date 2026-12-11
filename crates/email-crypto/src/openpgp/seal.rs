@@ -132,6 +132,38 @@ fn split(frozen: &[u8]) -> Result<Split<'_>> {
 
 /// `message` — a whole message as a message builder writes it — as PGP/MIME `multipart/signed`
 /// (RFC 3156 section 5), signed by `signer` at `now`.
+///
+/// The signature is a detached one over the content entity (its `Content-*` fields and body),
+/// SHA-256, with `now` as its creation time. The message's own header is not signed.
+///
+/// # Errors
+///
+/// [`ErrorKind::Malformed`] with [`Format::OpenPgp`](crate::Format) when `message` has a header
+/// line that is not a header field, or rPGP fails;
+/// [`ErrorKind::KeyLocked`] when the signing key needs a passphrase the
+/// [`Unlocking`] does not hold; [`ErrorKind::CannotSign`] when no part of the key is flagged
+/// for signing.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp::{self, Options, Unlocking};
+/// use email_crypto::rand::rngs::OsRng;
+/// use std::time::SystemTime;
+///
+/// let now = SystemTime::now();
+/// let key = openpgp::generate("Ada <ada@example.org>", now, &mut OsRng)?;
+/// let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+///                 MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHello\r\n";
+/// let signed = openpgp::sign(message, &Unlocking::new(key, ""), now, &Options::default(), &mut OsRng)?;
+/// assert!(String::from_utf8_lossy(&signed).contains("multipart/signed"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn sign(
     message: &[u8],
     signer: &Unlocking,
@@ -158,6 +190,37 @@ pub fn sign(
 ///
 /// Fails with [`ErrorKind::NoRecipients`] for none, and [`ErrorKind::CannotEncryptTo`] naming a
 /// key none of whose parts can be encrypted to at `now`.
+///
+/// Encrypted with SEIPD version 1 and AES-256. `Subject` and the other
+/// [`Options::protected_headers`] are carried inside, the outer `Subject` becomes `...`, and
+/// [`Options::gossip`] keys are added (see [`manual::defaults`](crate::manual::defaults)).
+///
+/// # Errors
+///
+/// [`ErrorKind::NoRecipients`], [`ErrorKind::CannotEncryptTo`], or
+/// [`ErrorKind::Malformed`] with [`Format::OpenPgp`](crate::Format) as for [`sign`].
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp::{self, Options};
+/// use email_crypto::rand::rngs::OsRng;
+/// use std::time::SystemTime;
+///
+/// let now = SystemTime::now();
+/// let bob = openpgp::generate("Bob <bob@example.org>", now, &mut OsRng)?;
+/// let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+///                 MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHello\r\n";
+/// let sealed = openpgp::encrypt(message, &[bob.public()], now, &Options::default(), &mut OsRng)?;
+/// let text = String::from_utf8_lossy(&sealed);
+/// assert!(text.contains("multipart/encrypted") && !text.contains("Hello"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn encrypt(
     message: &[u8],
     recipients: &[PublicKey],
@@ -171,6 +234,10 @@ pub fn encrypt(
 /// `message` signed by `signer` and encrypted to `recipients`, in one OpenPGP message (RFC 3156
 /// section 6.2): the signature is inside the encryption, so it is not visible to anyone who
 /// cannot decrypt.
+///
+/// # Errors
+///
+/// Those of [`sign`] and of [`encrypt`].
 pub fn sign_and_encrypt(
     message: &[u8],
     signer: &Unlocking,

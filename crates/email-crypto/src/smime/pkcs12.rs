@@ -71,6 +71,35 @@ impl Identity {
     /// [`ErrorKind::LimitExceeded`] when the file asks for more key-derivation work, all of it
     /// together, than `limits` allows ([`Limits::max_kdf_iterations`]); the file may hold at most
     /// [`Limits::max_input`] bytes and [`Limits::max_items`] bags and certificates.
+    ///
+    /// # Errors
+    ///
+    /// Those named above, and [`ErrorKind::Malformed`] with [`Format::Pkcs12`] for a file that is
+    /// not PKCS#12 or has no key or certificate, and [`ErrorKind::KeyCertMismatch`] when the key
+    /// is not the certificate's. The password is checked through the file's integrity code before
+    /// anything is decrypted when the file has one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(all(feature = "smime", feature = "testing"))]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use email_crypto::smime::Identity;
+    /// use email_crypto::testing::smime::{Person, identity, pki, rng};
+    /// use email_crypto::{ErrorKind, Limits};
+    ///
+    /// let alice = identity(pki(), &Person::new("Alice", &["alice@example.test"], 10, 1001));
+    /// let file = alice.to_pkcs12("correct horse", &mut rng(4))?;
+    ///
+    /// let read = Identity::from_pkcs12(&file, "correct horse", &Limits::default())?;
+    /// assert_eq!(read.cert(), alice.cert());
+    /// let wrong = Identity::from_pkcs12(&file, "wrong", &Limits::default());
+    /// assert!(matches!(wrong.map_err(|e| e.kind()), Err(ErrorKind::WrongPassword)));
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+    /// # fn main() {}
+    /// ```
     pub fn from_pkcs12(
         bytes: &[u8],
         password: impl Into<Passphrase>,
@@ -83,6 +112,10 @@ impl Identity {
     /// This identity as a PKCS#12 file under `password`: the key encrypted (PBES2 with
     /// PBKDF2-HMAC-SHA-256 and AES-256-CBC), the certificates in the clear beside it (they are
     /// public), and an integrity check over both.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`] with [`Format::Pkcs12`] if a structure cannot be encoded.
     pub fn to_pkcs12(
         &self,
         password: impl Into<Passphrase>,

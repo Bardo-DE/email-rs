@@ -36,7 +36,7 @@ const PERCENT_TAG: &str = "pct";
 /// What `pct` is when it is absent or unusable, and the most it can be (RFC 7489 §6.3).
 const FULL_PERCENT: u8 = 100;
 
-/// A domain's BIMI assertion record.
+/// A domain's BIMI assertion record (the BIMI draft's "BIMI Assertion Record Definition").
 ///
 /// The URLs are [`http::Uri`]s (http 1.x is a public dependency of this crate), each checked to
 /// be `https:`, to have a host, to carry no credentials and to be at most
@@ -78,6 +78,18 @@ impl BimiRecord {
     /// part that is not `name=value`, [`ErrorKind::Repeated`] for a tag given twice and
     /// [`ErrorKind::NotHttps`] for a URL that is not acceptable, or is longer than
     /// [`Limits::max_url_len`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bimi::{BimiRecord, ErrorKind, Limits};
+    ///
+    /// let record = BimiRecord::parse("v=BIMI1; l=https://brand.example/logo.svg; a=", &Limits::default()).unwrap();
+    /// assert!(record.location.is_some() && record.evidence.is_none());
+    ///
+    /// let err = BimiRecord::parse("v=BIMI1; l=http://brand.example/logo.svg", &Limits::default()).unwrap_err();
+    /// assert!(matches!(err.kind(), ErrorKind::NotHttps(_)));
+    /// ```
     pub fn parse(txt: &str, limits: &Limits) -> Result<BimiRecord> {
         if !opens_with(txt, BIMI_VERSION) {
             return Err(Error::new(ErrorKind::NotBimi));
@@ -274,7 +286,8 @@ impl fmt::Display for DmarcPolicy {
     }
 }
 
-/// A domain's DMARC policy record: the parts BIMI reads.
+/// A domain's DMARC policy record ([RFC 7489 §6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.3)):
+/// the parts BIMI reads (`p`, `sp`, `pct`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct DmarcRecord {
@@ -315,6 +328,17 @@ impl DmarcRecord {
     /// that is not `name=value`, and [`ErrorKind::NoPolicy`] when `p` is missing or not a policy
     /// word (§6.6.3 would read a missing `p` as `none` in some cases; as far as a logo is
     /// concerned that is the same answer).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bimi::{DmarcPolicy, DmarcRecord, Limits};
+    ///
+    /// let record = DmarcRecord::parse("v=DMARC1; p=quarantine; sp=reject; pct=50", &Limits::default()).unwrap();
+    /// assert_eq!(record.policy, DmarcPolicy::Quarantine);
+    /// assert_eq!(record.subdomain_policy, Some(DmarcPolicy::Reject));
+    /// assert_eq!(record.percent, 50);
+    /// ```
     pub fn parse(txt: &str, limits: &Limits) -> Result<DmarcRecord> {
         if !opens_with(txt, DMARC_VERSION) {
             return Err(Error::new(ErrorKind::NotDmarc));
@@ -342,7 +366,7 @@ impl DmarcRecord {
         })
     }
 
-    /// The DMARC record among the TXT strings at `_dmarc.<domain>`, read: RFC 7489 §6.6.3 takes
+    /// The DMARC record among the TXT strings at `_dmarc.<domain>`, read: [RFC 7489 §6.6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3) takes
     /// every string that begins with `v=DMARC1` as a candidate, and a receiver uses no policy
     /// unless there is exactly one. The candidates are counted before any is parsed, so a record
     /// that does not parse cannot make another look like the only one.
@@ -374,7 +398,8 @@ impl DmarcRecord {
     }
 }
 
-/// The DMARC records that govern a message's author domain, for [`enforced`].
+/// The DMARC records that govern a message's author domain, for [`enforced`]
+/// ([RFC 7489 §6.6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorDomain<'a> {
     /// The author domain is itself the organizational domain; its record is the only one.

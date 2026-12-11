@@ -50,7 +50,6 @@ pub struct ReceiptRequest {
 /// since anyone can write the header and a receipt confirms to its reader that this mailbox
 /// exists and is read. Compared by domain: a list or a newsletter routinely has a `bounce+…`
 /// return path on its own domain, and that is not what the warning is about.
-///
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ReturnPathCheck {
@@ -112,7 +111,8 @@ impl ReceiptRequest {
         }
     }
 
-    /// Whether `message` asks for a read receipt, and to where.
+    /// Whether `message` asks for a read receipt ([RFC 8098 §2](https://www.rfc-editor.org/rfc/rfc8098#section-2)),
+    /// and to where.
     ///
     /// `None` when it does not ask, when every address it names is unusable, when it names
     /// more than [`Limits::max_notify_to`] (a request to a crowd is read as no request at
@@ -123,6 +123,19 @@ impl ReceiptRequest {
     /// Reads only the message's own header fields. A message with raw 8-bit headers in a legacy
     /// charset should be repaired with [`decode_headers`](crate::decode_headers) before it is
     /// parsed; that is the caller's, and nothing here re-reads the bytes.
+    ///
+    /// ```
+    /// use email_headers::mail_parser::MessageParser;
+    /// use email_headers::{Limits, ReceiptRequest};
+    ///
+    /// let raw = b"Disposition-Notification-To: a@example.test\r\n\r\nbody";
+    /// let message = MessageParser::new().parse(raw).unwrap();
+    /// assert!(ReceiptRequest::from_message(message.root(), &Limits::default()).is_some());
+    ///
+    /// let raw = b"Subject: no request\r\n\r\nbody";
+    /// let message = MessageParser::new().parse(raw).unwrap();
+    /// assert!(ReceiptRequest::from_message(message.root(), &Limits::default()).is_none());
+    /// ```
     #[must_use]
     pub fn from_message(message: MessageRef<'_>, limits: &Limits) -> Option<ReceiptRequest> {
         if is_disposition_report(message) {

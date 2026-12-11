@@ -339,6 +339,39 @@ pub struct Opened {
 /// more than [`Limits::max_parts`] MIME parts, or that its parser cut short at its own limit is
 /// an [`ErrorKind::LimitExceeded`](crate::ErrorKind) error rather than a message with nobody in
 /// it.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) as described, with [`Limit::Input`] or
+/// [`Limit::Parts`]; [`ErrorKind::Malformed`](crate::ErrorKind) with
+/// [`Format::OpenPgp`] when the encrypted part has more than one `Content-Type` or
+/// `Content-Transfer-Encoding` field (ambiguous structure is refused). A message that holds no
+/// OpenPGP, or an OpenPGP message that does not parse, is `Ok(None)`.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::mail_parser::MessageParser;
+/// use email_crypto::openpgp::{self, Options};
+/// use email_crypto::rand::rngs::OsRng;
+/// use email_crypto::Limits;
+/// use std::time::SystemTime;
+///
+/// let now = SystemTime::now();
+/// let bob = openpgp::generate("Bob <bob@example.org>", now, &mut OsRng)?;
+/// let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+///                 MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHello\r\n";
+/// let sealed = openpgp::encrypt(message, &[bob.public()], now, &Options::default(), &mut OsRng)?;
+/// let parsed = MessageParser::new().parse(&sealed).ok_or("not a message")?;
+/// let to = openpgp::recipients(parsed.root(), &Limits::default())?.ok_or("not encrypted")?;
+/// assert!(bob.public().key_ids().iter().any(|id| to.contains(id)));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec<KeyId>>> {
     limits.check_input(message.raw().len())?;
     check_parts(message, limits)?;
@@ -370,6 +403,53 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 /// moment the signature says it was made nor at `keys.now` (RFC 9580 sections 5.2.3.13, 5.2.3.29
 /// and 5.2.3.31). Whether the key is the sender's is the caller's to decide from the signer's
 /// fingerprint.
+///
+/// A message that is encrypted and that no key given opens, or that cannot be read, is still
+/// `Ok(Some(..))` with the reason in [`Opened::encryption`]: a verdict, not an error. The
+/// returned [`Opened::message`] is then the original.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`], [`Limit::Parts`] or
+/// [`Limit::Output`]; [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::OpenPgp`] for
+/// ambiguous structure (more than one `Content-Type` or `Content-Transfer-Encoding` field on a
+/// signed or encrypted part, or one of its first two children).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::mail_parser::MessageParser;
+/// use email_crypto::openpgp::{self, Encryption, Keys, Options, Unlocking, Verification};
+/// use email_crypto::rand::rngs::OsRng;
+/// use email_crypto::Limits;
+/// use std::time::SystemTime;
+///
+/// let now = SystemTime::now();
+/// let ada = openpgp::generate("Ada <ada@example.org>", now, &mut OsRng)?;
+/// let bob = openpgp::generate("Bob <bob@example.org>", now, &mut OsRng)?;
+/// let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+///                 MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHello\r\n";
+/// let sealed = openpgp::sign_and_encrypt(
+///     message,
+///     &Unlocking::new(ada.clone(), ""),
+///     &[bob.public(), ada.public()],
+///     now,
+///     &Options::default(),
+///     &mut OsRng,
+/// )?;
+///
+/// let keys = Keys::new(vec![ada.public()], vec![Unlocking::new(bob, "")], now);
+/// let parsed = MessageParser::new().parse(&sealed).ok_or("not a message")?;
+/// let opened = openpgp::open(parsed.root(), &keys, &Limits::default())?.ok_or("no OpenPGP")?;
+/// assert_eq!(opened.encryption, Encryption::Decrypted);
+/// assert!(matches!(opened.verification, Verification::Good { .. }));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn open(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Option<Opened>> {
     limits.check_input(message.raw().len())?;
     check_parts(message, limits)?;

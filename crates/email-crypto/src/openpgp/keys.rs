@@ -113,11 +113,19 @@ impl PublicKey {
     }
 
     /// The transferable public key, binary: what a key store keeps and Autocrypt carries.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.inner.to_bytes().map_err(pgp_error)
     }
 
     /// The key ASCII-armored (RFC 9580 section 6).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_armored_string(&self) -> Result<String> {
         self.inner
             .to_armored_string(ArmorOptions::default())
@@ -153,6 +161,11 @@ impl PublicKey {
 
     /// The first key in `bytes`, armored or binary, within `limits`. A secret key gives its
     /// public half.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_keys`], and [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) when there is
+    /// no key in `bytes`.
     pub fn from_bytes(bytes: &[u8], limits: &Limits) -> Result<PublicKey> {
         match read_keys(bytes, limits)?.into_iter().next() {
             Some(Transferable::Public(key)) => Ok(*key),
@@ -227,6 +240,10 @@ impl SecretKey {
     /// in the clear for a key that is not [locked](SecretKey::is_locked).
     ///
     /// The text is wiped when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot serialize it.
     pub fn to_armored_string(&self) -> Result<Zeroizing<String>> {
         self.inner
             .to_armored_string(ArmorOptions::default())
@@ -236,6 +253,10 @@ impl SecretKey {
 
     /// This key with its secret material locked by `passphrase` — the primary key and every
     /// subkey — for handing to another program.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if rPGP cannot lock a part of the key.
     pub fn with_passphrase(
         &self,
         passphrase: impl Into<Passphrase>,
@@ -261,6 +282,11 @@ impl SecretKey {
     }
 
     /// Read back what [`SecretKey::to_armored_string`] wrote, within `limits`.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_keys`], and [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) when the first
+    /// key is a public one or there is none.
     pub fn from_armored_str(text: &str, limits: &Limits) -> Result<SecretKey> {
         match read_keys(text.as_bytes(), limits)?.into_iter().next() {
             Some(Transferable::Secret(secret)) => Ok(*secret),
@@ -288,6 +314,33 @@ impl FromStr for SecretKey {
 /// neither of the two lengths a [`Fingerprint`] has).
 ///
 /// Within `limits`: [`Limits::max_input`] bytes and [`Limits::max_items`] keys.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) past a limit;
+/// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) with [`Format::OpenPgp`](crate::Format)
+/// for bytes that hold no key, a key that does not parse, a key not bound by its own signatures,
+/// or one whose fingerprint is not of version 4 or 6.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp::{self, Transferable};
+/// use email_crypto::rand::rngs::OsRng;
+/// use email_crypto::Limits;
+/// use std::time::SystemTime;
+///
+/// let key = openpgp::generate("Ada <ada@example.org>", SystemTime::now(), &mut OsRng)?;
+/// let armored = key.public().to_armored_string()?;
+/// let read = openpgp::read_keys(armored.as_bytes(), &Limits::default())?;
+/// assert!(matches!(read.as_slice(), [Transferable::Public(found)] if found.fingerprint() == key.fingerprint()));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn read_keys(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
     limits.check_input(bytes.len())?;
     // With no armor in it, the whole input is one binary keyring.
@@ -371,6 +424,29 @@ pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// with [`SecretKey::with_passphrase`] to store or export it protected. The algorithms are this
 /// crate's choice, fixed here; a caller that wants others builds the key with another tool and
 /// reads it with [`read_keys`].
+///
+/// # Errors
+///
+/// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) with [`Format::OpenPgp`](crate::Format)
+/// when rPGP cannot build or generate the key (for example a user id it cannot encode).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> email_crypto::Result<()> {
+/// use email_crypto::openpgp;
+/// use email_crypto::rand::rngs::OsRng;
+/// use std::time::SystemTime;
+///
+/// let key = openpgp::generate("Ada <ada@example.org>", SystemTime::now(), &mut OsRng)?;
+/// assert_eq!(key.public().emails(), ["ada@example.org"]);
+/// assert!(!key.is_locked());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 pub fn generate(user_id: &str, now: SystemTime, rng: &mut impl Rng) -> Result<SecretKey> {
     let created = timestamp(now);
     let encrypting = SubkeyParamsBuilder::default()

@@ -4,7 +4,7 @@
 //! `cbc`, `aes-gcm`, `sha2` — all MIT OR Apache-2.0 and pure. Like the rest of this crate: the
 //! random number generator and every instant are arguments, keys and trust anchors arrive as
 //! values, and nothing here reads a keyring, a store, the system's certificate bundle or a
-//! socket. the caller decides which certificates and keys to hand in, and reads the
+//! socket. The caller decides which certificates and keys to hand in, and reads the
 //! keyring and the system's trust anchors.
 //!
 //! Sending is [`sign`], [`encrypt`] and [`sign_and_encrypt`]; reading is [`open`]; identities

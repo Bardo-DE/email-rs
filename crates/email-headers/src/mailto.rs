@@ -51,9 +51,21 @@ impl FromStr for MailtoUri {
 }
 
 impl MailtoUri {
-    /// Read `uri`, which must start with the `mailto:` scheme (in any case).
+    /// Read `uri`, which must start with the `mailto:` scheme (in any case)
+    /// ([RFC 6068 §2](https://www.rfc-editor.org/rfc/rfc6068#section-2)).
     ///
-    /// Refused, not truncated, when it cannot be used whole.
+    /// Refused, not truncated, when it cannot be used whole. A `#` fragment is dropped; an
+    /// address that is not plausible (see the crate docs) is left out of its list rather than
+    /// refused.
+    ///
+    /// ```
+    /// use email_headers::{ErrorKind, Limits, MailtoUri};
+    ///
+    /// let uri = MailtoUri::parse("mailto:a@example.test?cc=b@example.test", &Limits::default()).unwrap();
+    /// assert_eq!(uri.cc, ["b@example.test"]);
+    /// let err = MailtoUri::parse("https://example.test/", &Limits::default()).unwrap_err();
+    /// assert_eq!(err.kind(), ErrorKind::NotMailto);
+    /// ```
     ///
     /// # Errors
     ///

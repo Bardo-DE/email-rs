@@ -201,6 +201,36 @@ fn is_pkcs7(part: MessagePart<'_>) -> bool {
 /// `message` is the message the caller parsed. A message larger than [`Limits::max_input`], or
 /// with more than [`Limits::max_parts`] MIME parts, or that its parser cut short, is an
 /// [`ErrorKind::LimitExceeded`](crate::ErrorKind) error, not a message with nobody in it.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit) or
+/// [`Limit::Parts`](crate::Limit); [`ErrorKind::Malformed`](crate::ErrorKind) with
+/// [`Format::Smime`] for a `application/pkcs7-mime` part with more than one `Content-Type` or
+/// `Content-Transfer-Encoding` field.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "smime", feature = "testing"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::mail_parser::MessageParser;
+/// use email_crypto::smime::{self, Options};
+/// use email_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
+/// use email_crypto::Limits;
+///
+/// let bob = identity(pki(), &Person::new("Bob", &["bob@example.test"], 11, 1002));
+/// let raw = message("alice@example.test", "bob@example.test", DATE);
+/// let sealed = smime::encrypt(&raw, &[bob.cert().clone()], now(), &Options::default(), &mut rng(2))?;
+///
+/// let parsed = MessageParser::new().parse(&sealed).ok_or("not a message")?;
+/// let to = smime::recipients(parsed.root(), &Limits::default())?.ok_or("not encrypted")?;
+/// assert!(to.iter().any(|id| id.identifies(bob.cert())));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec<RecipientId>>> {
     limits.check_input(message.raw().len())?;
     check_parts(message, limits)?;
@@ -240,6 +270,52 @@ pub(super) fn ids(infos: &RecipientInfos) -> Vec<RecipientId> {
 /// parser cut short at its own limit), or decrypting to more than [`Limits::max_output`] bytes is
 /// an [`ErrorKind::LimitExceeded`](crate::ErrorKind) error rather than a message with nothing in
 /// it. The decrypted content is read with the same limits as the message it came out of.
+///
+/// A message that is encrypted to no identity given, or whose content cannot be read, is still
+/// `Ok(Some(..))` with the reason in [`Opened::encryption`]: a verdict, not an error.
+///
+/// # Errors
+///
+/// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit),
+/// [`Limit::Parts`](crate::Limit) or [`Limit::Output`](crate::Limit);
+/// [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::Smime`] for ambiguous structure
+/// (more than one `Content-Type` or `Content-Transfer-Encoding` field on a signed or enveloped
+/// part, or one of a `multipart/signed`'s two parts).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(all(feature = "smime", feature = "testing"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::mail_parser::MessageParser;
+/// use email_crypto::smime::{self, Encryption, Keys, Options, Verification};
+/// use email_crypto::testing::smime::{DATE, Person, identity, message, now, pki, rng};
+/// use email_crypto::Limits;
+///
+/// let alice = identity(pki(), &Person::new("Alice", &["alice@example.test"], 10, 1001));
+/// let bob = identity(pki(), &Person::new("Bob", &["bob@example.test"], 11, 1002));
+/// let raw = message("alice@example.test", "bob@example.test", DATE);
+/// let sealed = smime::sign_and_encrypt(
+///     &raw,
+///     &alice,
+///     &[bob.cert().clone()],
+///     now(),
+///     &Options::default(),
+///     &mut rng(3),
+/// )?;
+///
+/// let anchors = [pki().root.cert.clone()];
+/// let me = [bob];
+/// let keys = Keys::new(&me, &[], &anchors, now());
+/// let parsed = MessageParser::new().parse(&sealed).ok_or("not a message")?;
+/// let opened = smime::open(parsed.root(), &keys, &Limits::default())?.ok_or("no S/MIME")?;
+/// assert_eq!(opened.encryption, Encryption::Decrypted);
+/// assert!(matches!(opened.verification, Verification::Good { .. }));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "smime", feature = "testing")))]
+/// # fn main() {}
+/// ```
 pub fn open(message: MessageRef<'_>, keys: &Keys<'_>, limits: &Limits) -> Result<Option<Opened>> {
     limits.check_input(message.raw().len())?;
     check_parts(message, limits)?;

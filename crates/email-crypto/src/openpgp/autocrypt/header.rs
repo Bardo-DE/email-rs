@@ -9,7 +9,38 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mail_parser::{HeaderName, Headers};
 
-/// One usable Autocrypt or Autocrypt-Gossip header.
+/// One usable Autocrypt or Autocrypt-Gossip header (Autocrypt Level 1).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "openpgp")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use email_crypto::mail_parser::MessageParser;
+/// use email_crypto::openpgp::autocrypt::{Header, PreferEncrypt};
+/// use email_crypto::openpgp;
+/// use email_crypto::rand::rngs::OsRng;
+/// use email_crypto::Limits;
+/// use std::time::SystemTime;
+///
+/// let key = openpgp::generate("Ada <ada@example.org>", SystemTime::now(), &mut OsRng)?;
+/// let header = Header::new("ada@example.org", PreferEncrypt::Mutual, key.public());
+///
+/// // Written as a header field of a message from Ada...
+/// let mut raw = header.to_field()?;
+/// raw.extend_from_slice(b"From: ada@example.org\r\nSubject: Hi\r\n\r\nHello\r\n");
+///
+/// // ...and read back from the message the caller parsed once.
+/// let parsed = MessageParser::new().parse(&raw).ok_or("not a message")?;
+/// let read = Header::from_message(parsed.headers(), "ada@example.org", &Limits::default())
+///     .ok_or("no usable Autocrypt header")?;
+/// assert_eq!(read.prefer_encrypt, PreferEncrypt::Mutual);
+/// assert_eq!(read.key.fingerprint(), key.fingerprint());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "openpgp"))]
+/// # fn main() {}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Header {
@@ -68,11 +99,19 @@ impl Header {
 
     /// The header field `Autocrypt: addr=…; [prefer-encrypt=mutual;] keydata=…`, folded, ending
     /// CRLF: what a message from `addr` carries on the outside.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if the key cannot be serialized.
     pub fn to_field(&self) -> Result<Vec<u8>> {
         self.field(HeaderName::Autocrypt.as_str())
     }
 
     /// The same as an `Autocrypt-Gossip:` field, for inside an encrypted part.
+    ///
+    /// # Errors
+    ///
+    /// As [`Header::to_field`].
     pub fn to_gossip_field(&self) -> Result<Vec<u8>> {
         self.field(wire::AUTOCRYPT_GOSSIP)
     }
