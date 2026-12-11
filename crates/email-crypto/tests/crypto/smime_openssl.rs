@@ -78,7 +78,7 @@ fn openssl_verifies_and_decrypts_what_this_client_sends() {
         &message(ALICE, BOB, DATE),
         &alice(),
         now(),
-        &Options::default().with_boundary_prefix("mailo"),
+        &Options::default().with_boundary_prefix("example"),
         &mut rng(1),
     )
     .unwrap();
@@ -102,7 +102,7 @@ fn openssl_verifies_and_decrypts_what_this_client_sends() {
         &alice(),
         &[bob().cert().clone()],
         now(),
-        &Options::default().with_boundary_prefix("mailo"),
+        &Options::default().with_boundary_prefix("example"),
         &mut rng(2),
     )
     .unwrap();

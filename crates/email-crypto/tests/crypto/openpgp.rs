@@ -88,7 +88,7 @@ fn sealing<'a>(op: Op, signer: Option<&'a Unlocking>, to: &'a [PublicKey]) -> Se
 /// in the real API; here it is a panic, which is what such a test would be.
 fn seal(frozen: &[u8], how: &Sealing<'_>, rng: &mut impl Rng) -> Result<Vec<u8>> {
     let options = Options::default()
-        .with_boundary_prefix("mailo")
+        .with_boundary_prefix("example")
         .with_gossip(how.gossip);
     match (how.op, how.signer) {
         (Op::Sign, Some(signer)) => openpgp::sign(frozen, signer, at(), &options, rng),
@@ -190,7 +190,7 @@ fn a_signed_message_is_pgp_mime_with_the_content_as_its_first_part() {
     );
     assert_eq!(head.matches("MIME-Version:").count(), 1);
     // RFC 3156 §5: the first part is the content with its own type, the second the signature.
-    let parts: Vec<&str> = body.split("\r\n--mailo-pgp-").skip(1).collect();
+    let parts: Vec<&str> = body.split("\r\n--example-pgp-").skip(1).collect();
     assert_eq!(parts.len(), 3, "two parts and the closing boundary: {body}");
     assert!(
         parts[0].contains("Content-Type: text/plain"),

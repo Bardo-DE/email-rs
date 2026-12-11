@@ -1,7 +1,7 @@
 //! `List-Unsubscribe` and `List-Unsubscribe-Post`, read from whole messages.
 //!
 //! Each case is the header block of a message and the methods it should offer. The message is
-//! otherwise ordinary, because the parser is handed whole messages in the app too.
+//! otherwise ordinary, because the parser is handed whole messages in use too.
 
 use email_headers::{HttpsUrl, Limits, ListHeaders, ListId, MailtoUri, Unsubscribe};
 

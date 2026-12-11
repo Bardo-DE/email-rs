@@ -57,5 +57,4 @@ A phrase is matched as a whole word, outside a URL, followed by at most a short 
 
 None.
 
-Part of [mailo](https://github.com/Bardo-DE/mailo). Licensed under MIT or Apache-2.0, at your
-option.
+Licensed under MIT or Apache-2.0, at your option.

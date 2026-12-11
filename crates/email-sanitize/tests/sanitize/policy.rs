@@ -384,9 +384,8 @@ mod what_was_blocked {
 
 /// What the sanitized markup will fetch, as the sanitizer kept it.
 ///
-/// The reader's Original frame on Blitz fetches nothing the app does not answer, and the app
-/// answers only what this list names for the message the reader consented to. So the list must
-/// be exactly the kept fetch attributes: a link is a click, not a fetch, and `cid:` is the
+/// A viewer that fetches only what this list names, for a message whose reader consented, must
+/// see every fetch the markup can make. So the list must be exactly the kept fetch attributes: a link is a click, not a fetch, and `cid:` is the
 /// message's own part.
 mod what_will_be_fetched {
     use super::*;

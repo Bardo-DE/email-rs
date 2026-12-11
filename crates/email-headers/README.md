@@ -48,5 +48,4 @@ assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
 Never a panic: every byte reaching this crate came from a stranger. Errors are one [`Error`]
 with a [`kind`](Error::kind) to branch on.
 
-Part of [mailo](https://github.com/Bardo-DE/mailo). Licensed under MIT or Apache-2.0, at your
-option.
+Licensed under MIT or Apache-2.0, at your option.

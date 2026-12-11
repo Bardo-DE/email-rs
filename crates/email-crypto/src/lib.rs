@@ -44,7 +44,7 @@ pub mod vmc;
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 pub use common::Rng;
 pub use coverage::Coverage;
-pub use error::{Error, ErrorKind, Format, Limit, Result};
+pub use error::{Error, ErrorKind, Format, Limit, Recipient, Result};
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 pub use jiff::Timestamp;
 pub use limits::Limits;

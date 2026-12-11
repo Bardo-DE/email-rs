@@ -1,14 +1,11 @@
-//! Setting a message's `Date` to the moment it leaves.
+//! Setting a message's `Date` to the moment it is submitted.
 //!
-//! The bytes of a message are frozen when the user presses Send, so that an edit made while the
-//! outbox waits cannot change what goes out. The `Date` written then is the moment it was
-//! frozen — and for a send the user asked to go at nine tomorrow, that is today, which the
-//! recipient's client would file it under. RFC 5322 §3.6.1 makes `Date` the moment the message
-//! was ready to enter the mail system, and a scheduled message is not ready until its time.
+//! RFC 5322 §3.6.1 makes `Date` the moment the message was ready to enter the mail system. A
+//! client that builds a message's bytes ahead of time (to queue it, or to send it later) has a
+//! `Date` from when it was built, and [`replace`] sets it to the moment it actually goes.
 //!
-//! So the field is replaced as the message is handed over, and nothing else is touched. That is
-//! only safe because nothing here signs the bytes: a DKIM signature added by the caller would
-//! cover `Date` and break. Signing, when it exists, has to happen after this.
+//! Only `Date` (or a redirect's newest `Resent-Date`) changes. A signature over the header, such
+//! as DKIM, covers `Date`, so sign after this, never before.
 
 use crate::header::{self, fields, split_head};
 use jiff::Timestamp;

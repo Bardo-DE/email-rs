@@ -2,8 +2,8 @@
 //! with certificates issued under them, all made here from seeded generators. No real
 //! certificate or key is involved, and nothing is read from disk.
 //!
-//! Behind the `testing` feature, which `mail-mime`'s own tests and `mail-app`'s turn on, so both
-//! build their fixtures the same way.
+//! Behind the `testing` feature, so a crate built over this one can make its test fixtures the
+//! same way.
 
 use crate::smime::{Certificate, Identity, PrivateKey};
 use der::asn1::{Ia5String, OctetString, SetOfVec};

@@ -3,8 +3,8 @@
 //! is involved, and nothing is read from disk.
 //!
 //! The logotype extension is written by hand from RFC 3709 §4.1's module (implicit tags), the
-//! shape a mark certificate carries its logo in. Shared by `mail-mime`'s tests and
-//! `mail_core::runtime`'s, through the `testing` feature.
+//! shape a mark certificate carries its logo in. Behind the `testing` feature, for the tests of a
+//! crate built over this one.
 
 use crate::smime::Certificate;
 use der::asn1::Ia5String;

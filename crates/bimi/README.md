@@ -31,5 +31,4 @@ assert!(enforced(Some(&dmarc), Some(&dmarc), true));
 - A TXT string longer than [`MAX_RECORD_LEN`] is refused unread, and a name with more than
   [`MAX_RECORDS`] strings is read as having no record.
 
-Part of [mailo](https://github.com/Bardo-DE/mailo). Licensed under MIT or Apache-2.0, at your
-option.
+Licensed under MIT or Apache-2.0, at your option.

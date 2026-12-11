@@ -126,10 +126,10 @@ pub enum ErrorKind {
     NoRecipients,
     /// A recipient's key or certificate cannot be encrypted to: revoked, expired, sign-only, or
     /// of a kind this crate does not encrypt with.
-    #[error("{fingerprint} cannot be encrypted to")]
+    #[error("{recipient} cannot be encrypted to")]
     CannotEncryptTo {
-        /// The key's or certificate's fingerprint, in upper-case hex.
-        fingerprint: String,
+        /// The key or certificate, by its fingerprint.
+        recipient: Recipient,
     },
     /// A PKCS#12 file's password is wrong.
     #[error("that password does not open the PKCS#12 file")]
@@ -140,6 +140,25 @@ pub enum ErrorKind {
     /// The input is larger or deeper than a [`Limits`](crate::Limits) allows.
     #[error("the input is past a limit: {0}")]
     LimitExceeded(Limit),
+}
+
+/// A recipient's key or certificate, by the fingerprint its format gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Recipient {
+    /// An OpenPGP key (RFC 9580).
+    OpenPgp(Fingerprint),
+    /// An S/MIME certificate.
+    Smime(crate::smime::Fingerprint),
+}
+
+impl fmt::Display for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Recipient::OpenPgp(fingerprint) => write!(f, "the OpenPGP key {fingerprint}"),
+            Recipient::Smime(fingerprint) => write!(f, "the S/MIME certificate {fingerprint}"),
+        }
+    }
 }
 
 /// Which format an error is about.

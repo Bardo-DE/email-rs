@@ -18,7 +18,7 @@ use super::keys::Identity;
 use super::sign::DigestAlg;
 use super::smime_error;
 use crate::entity::{Entity, crlf, is_content_field};
-use crate::{Error, ErrorKind, Result, Rng, Timestamp};
+use crate::{Error, ErrorKind, Recipient, Result, Rng, Timestamp};
 use cms::builder::{
     ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyEncryptionInfo,
     KeyTransRecipientInfoBuilder,
@@ -303,7 +303,7 @@ fn enveloped(entity: &[u8], recipients: &[Certificate], rng: &mut impl Rng) -> R
         let public = cert.rsa_public().ok_or_else(|| {
             Error::with_source(
                 ErrorKind::CannotEncryptTo {
-                    fingerprint: cert.fingerprint().to_string(),
+                    recipient: Recipient::Smime(cert.fingerprint()),
                 },
                 format!(
                     "the certificate for {} has no RSA key, and mail is only encrypted to RSA here",

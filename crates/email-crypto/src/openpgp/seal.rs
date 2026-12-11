@@ -17,7 +17,7 @@ use super::autocrypt::Header;
 use super::keys::{PublicKey, live, newest, timestamp};
 use super::rpgp::pgp_error;
 use crate::entity::{Entity, crlf, is_content_field};
-use crate::{Error, ErrorKind, Result, Rng, Timestamp};
+use crate::{Error, ErrorKind, Recipient, Result, Rng, Timestamp};
 use email_headers::header::{field_name, fields};
 use pgp::composed::{
     ArmorOptions, DetachedSignature, MessageBuilder, SignedPublicKey, SignedPublicSubKey,
@@ -353,7 +353,7 @@ fn encrypt_armored(
         let targets = encryption_keys(cert, now);
         if targets.is_empty() {
             return Err(Error::new(ErrorKind::CannotEncryptTo {
-                fingerprint: cert.fingerprint().to_string(),
+                recipient: Recipient::OpenPgp(cert.fingerprint()),
             }));
         }
         for target in targets {

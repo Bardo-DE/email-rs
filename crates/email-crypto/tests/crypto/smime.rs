@@ -48,7 +48,7 @@ enum Op {
 }
 
 fn sealed(op: Op, signer: Option<&Identity>, to: &[Certificate], raw: &[u8]) -> Vec<u8> {
-    let options = Options::default().with_boundary_prefix("mailo");
+    let options = Options::default().with_boundary_prefix("example");
     match (op, signer) {
         (Op::Sign, Some(signer)) => smime::sign(raw, signer, now(), &options, &mut rng(7)),
         (Op::Encrypt, _) => smime::encrypt(raw, to, &mut rng(7)),

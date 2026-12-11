@@ -36,15 +36,5 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "headers"
 path = "tests/headers/main.rs"
 
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-missing_debug_implementations = "warn"
-unused_lifetimes = "warn"
-redundant_lifetimes = "warn"
-trivial_numeric_casts = "warn"
-
-[lints.clippy]
-allow_attributes_without_reason = "warn"
-clone_on_ref_ptr = "warn"
-unused_result_ok = "warn"
+[lints]
+workspace = true

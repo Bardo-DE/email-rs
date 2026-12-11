@@ -115,5 +115,4 @@ XSS lives. This crate pins it to match.
 
 None.
 
-Part of [mailo](https://github.com/Bardo-DE/mailo). Licensed under MIT or Apache-2.0, at your
-option.
+Licensed under MIT or Apache-2.0, at your option.

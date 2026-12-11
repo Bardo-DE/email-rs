@@ -2,7 +2,7 @@
 //!
 //! Handles PGP/MIME (RFC 3156) — `multipart/encrypted` and `multipart/signed`, at the top or,
 //! for a signature, nested inside something else — and inline PGP in a plain-text message as a
-//! read-only fallback. What comes back is a whole message again, ready for a message parser (mailo's is `mail_mime::parse`):
+//! read-only fallback. What comes back is a whole message again, ready for a message parser such as `mail-parser`:
 //! the decrypted or signed content under the original header, with any protected headers from
 //! inside the encrypted part in place of the outer ones.
 
@@ -174,7 +174,7 @@ impl fmt::Display for UnreadableReason {
 #[non_exhaustive]
 pub struct Opened {
     /// The message as the reader should show it: decrypted, or with the signature part taken
-    /// off, under the original header. Parse it with a message parser (mailo's is `mail_mime::parse`). Plaintext: not to be
+    /// off, under the original header. Parse it with a message parser such as `mail-parser`. Plaintext: not to be
     /// stored, and it is kept nowhere by this crate.
     pub message: Vec<u8>,
     /// Whether and how the message was encrypted.
