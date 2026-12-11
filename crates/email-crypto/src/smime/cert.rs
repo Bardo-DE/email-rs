@@ -5,9 +5,9 @@ use super::asn1;
 use super::smime_error;
 use crate::{Error, Limits, Result};
 use der::{Decode, Encode};
-use jiff::Timestamp;
 use rsa::traits::PublicKeyParts as _;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use x509_cert::Certificate as X509;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName};
@@ -20,6 +20,9 @@ use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, Subject
 pub struct Certificate {
     pub(crate) inner: X509,
     der: Vec<u8>,
+    /// The subject public key info, DER, encoded once when the certificate was read: what a
+    /// private key is matched to it by.
+    spki: Vec<u8>,
 }
 
 impl std::hash::Hash for Certificate {
@@ -39,7 +42,8 @@ impl std::fmt::Debug for Certificate {
 
 /// Every certificate in `bytes`: one DER certificate, or any number of PEM blocks.
 ///
-/// At most [`Limits::default`]'s input size and certificate count; see [`read_certs_with`].
+/// At most [`Limits::default`]'s input size and certificate count; see [`read_certs_with`]. A
+/// PEM block that is cut short is an error, and so is any one that is not a certificate.
 pub fn read_certs(bytes: &[u8]) -> Result<Vec<Certificate>> {
     read_certs_with(bytes, &Limits::default())
 }
@@ -72,29 +76,40 @@ pub fn read_certs_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>
     Ok(vec![Certificate::from_der_with(bytes, limits)?])
 }
 
-impl Certificate {
-    /// A certificate from its DER encoding.
-    pub fn from_der(der: &[u8]) -> Result<Certificate> {
+impl TryFrom<&[u8]> for Certificate {
+    type Error = Error;
+
+    /// A certificate from its DER encoding, within [`Limits::default`]; see
+    /// [`Certificate::from_der_with`].
+    fn try_from(der: &[u8]) -> Result<Certificate> {
         Certificate::from_der_with(der, &Limits::default())
     }
+}
 
-    pub(crate) fn from_der_with(der: &[u8], limits: &Limits) -> Result<Certificate> {
+impl Certificate {
+    /// A certificate from its DER encoding, within `limits`: [`Limits::max_input`] bytes, and
+    /// [`Limits::rsa_bits`] for an RSA key.
+    pub fn from_der_with(der: &[u8], limits: &Limits) -> Result<Certificate> {
         limits.check_input(der.len())?;
         let inner = X509::from_der(der).map_err(|e| smime_error("a certificate", e))?;
-        // Kept as re-encoded, which for a DER certificate is the bytes given.
-        let der = inner
-            .to_der()
-            .map_err(|e| smime_error("a certificate", e))?;
-        let certificate = Certificate { inner, der };
+        let certificate = Certificate::from_parsed(inner)
+            .ok_or_else(|| Error::smime("a certificate that cannot be encoded again"))?;
         if let Some(key) = certificate.rsa_public() {
             limits.check_rsa_bits(key.size() * 8)?;
         }
         Ok(certificate)
     }
 
+    /// `inner` with the bytes it encodes to, which for a DER certificate are the bytes it was
+    /// read from. `None` when it does not encode.
     pub(crate) fn from_parsed(inner: X509) -> Option<Certificate> {
         let der = inner.to_der().ok()?;
-        Some(Certificate { inner, der })
+        let spki = inner
+            .tbs_certificate
+            .subject_public_key_info
+            .to_der()
+            .ok()?;
+        Some(Certificate { inner, der, spki })
     }
 
     /// The certificate, DER.
@@ -104,10 +119,9 @@ impl Certificate {
     }
 
     /// The certificate as a PEM block.
-    #[must_use]
-    pub fn to_pem(&self) -> String {
+    pub fn to_pem(&self) -> Result<String> {
         der::pem::encode_string("CERTIFICATE", der::pem::LineEnding::LF, &self.der)
-            .unwrap_or_default()
+            .map_err(|e| smime_error("a certificate", e))
     }
 
     /// SHA-256 over the DER encoding.
@@ -135,16 +149,24 @@ impl Certificate {
         hex::encode_upper(self.inner.tbs_certificate.serial_number.as_bytes())
     }
 
-    #[must_use]
     /// The start of its validity.
-    pub fn not_before(&self) -> Timestamp {
-        instant(self.inner.tbs_certificate.validity.not_before)
+    #[must_use]
+    pub fn not_before(&self) -> SystemTime {
+        self.inner
+            .tbs_certificate
+            .validity
+            .not_before
+            .to_system_time()
     }
 
-    #[must_use]
     /// The end of its validity.
-    pub fn not_after(&self) -> Timestamp {
-        instant(self.inner.tbs_certificate.validity.not_after)
+    #[must_use]
+    pub fn not_after(&self) -> SystemTime {
+        self.inner
+            .tbs_certificate
+            .validity
+            .not_after
+            .to_system_time()
     }
 
     /// The addresses it is for, lower-cased: the subject alternative name's `rfc822Name`s, and
@@ -232,7 +254,7 @@ impl Certificate {
         usage && self.email_purpose()
     }
 
-    /// Whether mail may be encrypted to it: an RSA key (the only kind this client encrypts to),
+    /// Whether mail may be encrypted to it: an RSA key (the only kind this crate encrypts to),
     /// a key usage, if stated, with `keyEncipherment`, and the mail purpose.
     #[must_use]
     pub fn can_encrypt(&self) -> bool {
@@ -266,12 +288,8 @@ impl Certificate {
     }
 
     /// Its subject public key info, DER: what a private key is matched to it by.
-    pub(crate) fn spki_der(&self) -> Vec<u8> {
-        self.inner
-            .tbs_certificate
-            .subject_public_key_info
-            .to_der()
-            .unwrap_or_default()
+    pub(crate) fn spki_der(&self) -> &[u8] {
+        &self.spki
     }
 
     /// Its subject key identifier, when it states one.
@@ -283,13 +301,4 @@ impl Certificate {
             .flatten()
             .map(|(_, id)| id.0.as_bytes().to_vec())
     }
-}
-
-fn instant(time: x509_cert::time::Time) -> Timestamp {
-    let since = time.to_unix_duration();
-    Timestamp::new(
-        i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
-        i32::try_from(since.subsec_nanos()).unwrap_or(0),
-    )
-    .unwrap_or(Timestamp::MAX)
 }

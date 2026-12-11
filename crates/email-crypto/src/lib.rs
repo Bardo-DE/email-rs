@@ -37,6 +37,10 @@ pub mod smime;
 pub mod testing;
 #[cfg(feature = "serde")]
 mod text;
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+mod time;
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+mod transfer;
 #[cfg(feature = "vmc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vmc")))]
 pub mod vmc;
@@ -45,7 +49,5 @@ pub mod vmc;
 pub use common::Rng;
 pub use coverage::Coverage;
 pub use error::{Error, ErrorKind, Format, Limit, Recipient, Result};
-#[cfg(any(feature = "openpgp", feature = "smime"))]
-pub use jiff::Timestamp;
 pub use limits::Limits;
 pub use passphrase::Passphrase;

@@ -6,21 +6,24 @@
 //! this module holds a key whose parts were stitched together by someone else.
 
 use super::rpgp::{convert_fingerprint, convert_key_id, pgp_error};
+use super::standing;
 use super::{Fingerprint, KeyId};
+use crate::time::{from_unix_secs, unix_secs};
 use crate::{Error, Limits, Passphrase, Result, Rng};
-use jiff::{SignedDuration, Timestamp};
 use pgp::composed::{
     ArmorOptions, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder, SignedPublicKey,
-    SignedPublicSubKey, SignedSecretKey, SubkeyParamsBuilder,
+    SignedSecretKey, SubkeyParamsBuilder,
 };
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::Signature;
 use pgp::ser::Serialize as _;
 use pgp::types::{CompressionAlgorithm, KeyDetails, Password, Timestamp as PgpTimestamp};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::str::FromStr;
+use std::time::SystemTime;
+use zeroize::Zeroizing;
 
 /// A public key — a correspondent's, or the public half of the user's own.
 ///
@@ -28,6 +31,8 @@ use std::hash::{Hash, Hasher};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKey {
     pub(super) inner: SignedPublicKey,
+    /// Checked to be representable when the key was read or made, so it never has to be guessed.
+    fingerprint: Fingerprint,
 }
 
 impl Hash for PublicKey {
@@ -44,6 +49,7 @@ impl Hash for PublicKey {
 #[derive(Clone)]
 pub struct SecretKey {
     pub(super) inner: SignedSecretKey,
+    fingerprint: Fingerprint,
 }
 
 impl fmt::Debug for SecretKey {
@@ -55,10 +61,10 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-/// One key read from a file: public, or secret.
+/// One transferable key (RFC 9580 section 10) read from a file: public, or secret.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum Key {
+pub enum Transferable {
     /// A public key.
     Public(Box<PublicKey>),
     /// A secret key.
@@ -66,9 +72,15 @@ pub enum Key {
 }
 
 impl PublicKey {
+    fn new(inner: SignedPublicKey) -> Result<PublicKey> {
+        let fingerprint = fingerprint_of(&inner.primary_key.fingerprint())?;
+        Ok(PublicKey { inner, fingerprint })
+    }
+
     /// The key's fingerprint.
+    #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
-        fingerprint_of(&self.inner.primary_key.fingerprint())
+        self.fingerprint
     }
 
     /// The primary key's id and every subkey's.
@@ -105,12 +117,8 @@ impl PublicKey {
     }
 
     /// The transferable public key, binary: what a key store keeps and Autocrypt carries.
-    ///
-    /// Serializing a key that was parsed or built by the library does not fail: the only error
-    /// path is the writer, and a `Vec` does not refuse bytes.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.inner.to_bytes().unwrap_or_default()
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.inner.to_bytes().map_err(pgp_error)
     }
 
     /// The key ASCII-armored (RFC 9580 section 6).
@@ -122,47 +130,63 @@ impl PublicKey {
 
     /// When the primary key was made.
     #[must_use]
-    pub fn created_at(&self) -> Timestamp {
-        let secs = self.inner.primary_key.created_at().as_secs();
-        Timestamp::from_second(i64::from(secs)).unwrap_or_default()
+    pub fn created_at(&self) -> SystemTime {
+        from_unix_secs(u64::from(self.inner.primary_key.created_at().as_secs()))
     }
 
     /// When the key expires, by its newest self-signature — a direct-key signature or a user id
     /// binding. `None` when it does not.
     #[must_use]
-    pub fn expires_at(&self) -> Option<Timestamp> {
-        let details = &self.inner.details;
-        let newest = details
-            .direct_signatures
-            .iter()
-            .chain(details.users.iter().flat_map(|u| u.signatures.iter()))
-            .max_by_key(|sig| sig.created().map(PgpTimestamp::as_secs).unwrap_or(0))?;
-        // RFC 9580 §5.2.3.13: no subpacket, or zero, is a key that does not expire.
-        let secs = newest.key_expiration_time().and_then(|d| d.as_secs())?;
-        Some(self.created_at() + SignedDuration::from_secs(i64::from(secs)))
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        standing::primary(&self.inner).expires().map(from_unix_secs)
     }
 
-    /// Whether some part of this key can be encrypted to at `now`.
+    /// Whether a revocation signature on the primary key holds (RFC 9580 section 5.2.1,
+    /// signature type 0x20).
     #[must_use]
-    pub fn can_encrypt_at(&self, now: Timestamp) -> bool {
+    pub fn is_revoked(&self) -> bool {
+        standing::primary(&self.inner).is_revoked()
+    }
+
+    /// Whether some part of this key can be encrypted to at `now`: the primary key is neither
+    /// expired nor revoked, and it or one of its subkeys is flagged for encryption and is neither.
+    #[must_use]
+    pub fn can_encrypt_at(&self, now: SystemTime) -> bool {
         !super::seal::encryption_keys(self, now).is_empty()
     }
 
-    /// The first key in `bytes`, armored or binary: what a key store holds. A secret key
-    /// gives its public half.
-    pub fn from_bytes(bytes: &[u8]) -> Result<PublicKey> {
-        match read_keys(bytes)?.into_iter().next() {
-            Some(Key::Public(key)) => Ok(*key),
-            Some(Key::Secret(secret)) => Ok(secret.public()),
+    /// The first key in `bytes`, armored or binary, within `limits`. A secret key gives its
+    /// public half.
+    pub fn from_bytes_with(bytes: &[u8], limits: &Limits) -> Result<PublicKey> {
+        match read_keys_with(bytes, limits)?.into_iter().next() {
+            Some(Transferable::Public(key)) => Ok(*key),
+            Some(Transferable::Secret(secret)) => Ok(secret.public()),
             None => Err(Error::openpgp("no key in the bytes")),
         }
     }
 }
 
+impl TryFrom<&[u8]> for PublicKey {
+    type Error = Error;
+
+    /// The first key in `bytes`, armored or binary: what a key store holds. A secret key
+    /// gives its public half. At most [`Limits::default`]'s size; see
+    /// [`PublicKey::from_bytes_with`].
+    fn try_from(bytes: &[u8]) -> Result<PublicKey> {
+        PublicKey::from_bytes_with(bytes, &Limits::default())
+    }
+}
+
 impl SecretKey {
+    fn new(inner: SignedSecretKey) -> Result<SecretKey> {
+        let fingerprint = fingerprint_of(&inner.primary_key.fingerprint())?;
+        Ok(SecretKey { inner, fingerprint })
+    }
+
     /// The key's fingerprint.
+    #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
-        fingerprint_of(&self.inner.primary_key.fingerprint())
+        self.fingerprint
     }
 
     /// The public half.
@@ -170,6 +194,7 @@ impl SecretKey {
     pub fn public(&self) -> PublicKey {
         PublicKey {
             inner: self.inner.to_public_key(),
+            fingerprint: self.fingerprint,
         }
     }
 
@@ -205,9 +230,12 @@ impl SecretKey {
 
     /// The key ASCII-armored (RFC 9580 section 6). Secret material is included as it is held:
     /// in the clear for a key that is not [locked](SecretKey::is_locked).
-    pub fn to_armored_string(&self) -> Result<String> {
+    ///
+    /// The text is wiped when it is dropped.
+    pub fn to_armored_string(&self) -> Result<Zeroizing<String>> {
         self.inner
             .to_armored_string(ArmorOptions::default())
+            .map(Zeroizing::new)
             .map_err(pgp_error)
     }
 
@@ -230,30 +258,46 @@ impl SecretKey {
                 .set_password(&mut *rng, &password)
                 .map_err(pgp_error)?;
         }
-        Ok(SecretKey { inner })
+        Ok(SecretKey {
+            inner,
+            fingerprint: self.fingerprint,
+        })
     }
 
-    /// Read back what [`SecretKey::to_armored_string`] wrote.
-    pub fn from_armored_str(text: &str) -> Result<SecretKey> {
-        match read_keys(text.as_bytes())?.into_iter().next() {
-            Some(Key::Secret(secret)) => Ok(*secret),
-            Some(Key::Public(_)) | None => Err(Error::openpgp("there is no secret key in it")),
+    /// Read back what [`SecretKey::to_armored_string`] wrote, within `limits`.
+    pub fn from_armored_str_with(text: &str, limits: &Limits) -> Result<SecretKey> {
+        match read_keys_with(text.as_bytes(), limits)?.into_iter().next() {
+            Some(Transferable::Secret(secret)) => Ok(*secret),
+            Some(Transferable::Public(_)) | None => {
+                Err(Error::openpgp("there is no secret key in it"))
+            }
         }
+    }
+}
+
+impl FromStr for SecretKey {
+    type Err = Error;
+
+    /// Read back what [`SecretKey::to_armored_string`] wrote, within [`Limits::default`].
+    fn from_str(text: &str) -> Result<SecretKey> {
+        SecretKey::from_armored_str_with(text, &Limits::default())
     }
 }
 
 /// Every key in `bytes`: an armored block, several concatenated, or a binary keyring.
 ///
 /// Each key's self-signatures are checked; a key whose user ids or subkeys are not bound by its
-/// own signature is refused, named by its fingerprint, rather than imported half-trusted.
+/// own signature is refused, named by its fingerprint, rather than imported half-trusted. So is a
+/// key whose fingerprint this crate cannot represent (a version 3 key, whose MD5 fingerprint is
+/// neither of the two lengths a [`Fingerprint`] has).
 /// At most [`Limits::default`]'s input size and key count; see [`read_keys_with`].
-pub fn read_keys(bytes: &[u8]) -> Result<Vec<Key>> {
+pub fn read_keys(bytes: &[u8]) -> Result<Vec<Transferable>> {
     read_keys_with(bytes, &Limits::default())
 }
 
 /// As [`read_keys`], within `limits`: [`Limits::max_input`] bytes and [`Limits::max_items`]
 /// keys.
-pub fn read_keys_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Key>> {
+pub fn read_keys_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
     limits.check_input(bytes.len())?;
     let blocks = armor_blocks(bytes);
     let mut out = Vec::new();
@@ -270,7 +314,7 @@ pub fn read_keys_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Key>> {
     Ok(out)
 }
 
-fn read_block(bytes: &[u8], out: &mut Vec<Key>, limits: &Limits) -> Result<()> {
+fn read_block(bytes: &[u8], out: &mut Vec<Transferable>, limits: &Limits) -> Result<()> {
     let (keys, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
     for key in keys {
         limits.check_items(out.len() + 1)?;
@@ -281,13 +325,12 @@ fn read_block(bytes: &[u8], out: &mut Vec<Key>, limits: &Limits) -> Result<()> {
                 PublicOrSecret::Secret(k) => k.primary_key.fingerprint(),
             };
             return Err(Error::openpgp(format!(
-                "key {} is not bound by its own signatures: {e}",
-                fingerprint_of(&fingerprint)
+                "key {fingerprint:X} is not bound by its own signatures: {e}"
             )));
         }
         out.push(match key {
-            PublicOrSecret::Public(inner) => Key::Public(Box::new(PublicKey { inner })),
-            PublicOrSecret::Secret(inner) => Key::Secret(Box::new(SecretKey { inner })),
+            PublicOrSecret::Public(inner) => Transferable::Public(Box::new(PublicKey::new(inner)?)),
+            PublicOrSecret::Secret(inner) => Transferable::Secret(Box::new(SecretKey::new(inner)?)),
         });
     }
     Ok(())
@@ -332,7 +375,7 @@ pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// with [`SecretKey::with_passphrase`] to store or export it protected. The algorithms are this
 /// crate's choice, fixed here; a caller that wants others builds the key with another tool and
 /// reads it with [`read_keys`].
-pub fn generate(user_id: &str, now: Timestamp, rng: &mut impl Rng) -> Result<SecretKey> {
+pub fn generate(user_id: &str, now: SystemTime, rng: &mut impl Rng) -> Result<SecretKey> {
     let created = timestamp(now);
     let encrypting = SubkeyParamsBuilder::default()
         .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
@@ -362,19 +405,22 @@ pub fn generate(user_id: &str, now: Timestamp, rng: &mut impl Rng) -> Result<Sec
         .build()
         .map_err(|e| Error::openpgp(e.to_string()))?;
     let inner = params.generate(rng).map_err(pgp_error)?;
-    Ok(SecretKey { inner })
+    SecretKey::new(inner)
 }
 
-pub(super) fn timestamp(at: Timestamp) -> PgpTimestamp {
-    // OpenPGP times are unsigned 32-bit seconds; outside that range is not a time a message is
-    // sent at, and clamping keeps a broken clock from failing a send.
-    PgpTimestamp::from_secs(u32::try_from(at.as_second().max(0)).unwrap_or(u32::MAX))
+pub(super) fn timestamp(at: SystemTime) -> PgpTimestamp {
+    // OpenPGP times are unsigned 32-bit seconds; past that is not a time a message is sent at,
+    // and clamping keeps a broken clock from failing a send.
+    PgpTimestamp::from_secs(u32::try_from(unix_secs(at)).unwrap_or(u32::MAX))
 }
 
-fn fingerprint_of(fp: &pgp::types::Fingerprint) -> Fingerprint {
-    // A parsed key's fingerprint is 20 or 32 bytes by construction; anything else is a key
-    // version this library would not have parsed.
-    convert_fingerprint(fp).unwrap_or(Fingerprint::V4([0; 20]))
+fn fingerprint_of(fp: &pgp::types::Fingerprint) -> Result<Fingerprint> {
+    convert_fingerprint(fp).ok_or_else(|| {
+        Error::openpgp(format!(
+            "a key with a {}-byte fingerprint is not supported: only versions 4 and 6 are",
+            fp.as_bytes().len()
+        ))
+    })
 }
 
 /// The address in a user id: inside the last `<…>`, or the whole id when it is a bare address.
@@ -387,27 +433,6 @@ fn address_in(user_id: &str) -> Option<String> {
     let inner = inner.trim();
     (inner.contains('@') && !inner.contains(char::is_whitespace))
         .then(|| inner.to_ascii_lowercase())
-}
-
-/// The newest binding signature among `signatures`: the one that says what the key is for now.
-pub(super) fn newest(signatures: &[Signature]) -> Option<&Signature> {
-    signatures
-        .iter()
-        .max_by_key(|sig| sig.created().map(PgpTimestamp::as_secs).unwrap_or(0))
-}
-
-/// Whether a subkey's newest binding still holds at `now`: not expired.
-pub(super) fn live(sub: &SignedPublicSubKey, now: Timestamp) -> bool {
-    let Some(binding) = newest(&sub.signatures) else {
-        return false;
-    };
-    match binding.key_expiration_time().and_then(|d| d.as_secs()) {
-        None => true,
-        Some(secs) => {
-            let created = i64::from(sub.key.created_at().as_secs());
-            now.as_second() < created + i64::from(secs)
-        }
-    }
 }
 
 #[cfg(test)]

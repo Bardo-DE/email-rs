@@ -22,7 +22,8 @@ fn the_public_types_cross_threads() {
     assert_send_sync::<Coverage>();
     assert_send_sync::<openpgp::PublicKey>();
     assert_send_sync::<openpgp::SecretKey>();
-    assert_send_sync::<openpgp::Key>();
+    assert_send_sync::<openpgp::Transferable>();
+    assert_send_sync::<openpgp::SignatureProblem>();
     assert_send_sync::<openpgp::Unlocking>();
     assert_send_sync::<openpgp::Keys>();
     assert_send_sync::<openpgp::Opened>();
@@ -44,13 +45,13 @@ fn the_public_types_cross_threads() {
     assert_send_sync::<smime::RecipientId>();
     assert_send_sync::<smime::Verification>();
     assert_send_sync::<smime::Encryption>();
-    assert_send_sync::<vmc::Error>();
+    assert_send_sync::<vmc::MarkProblem>();
 }
 
 #[test]
 fn an_error_is_a_std_error_with_a_kind_to_branch_on() {
-    let e = smime::Certificate::from_der(b"not a certificate").unwrap_err();
-    assert_eq!(e.kind(), &ErrorKind::Malformed(email_crypto::Format::Smime));
+    let e = smime::Certificate::try_from(&b"not a certificate"[..]).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Malformed(email_crypto::Format::Smime));
     let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
     assert!(boxed.to_string().contains("S/MIME"), "{boxed}");
 }
@@ -91,7 +92,7 @@ fn secrets_print_nothing_of_themselves() {
         .with_passphrase(secret, &mut StdRng::seed_from_u64(2))
         .unwrap();
     let unlocking = openpgp::Unlocking::new(locked.clone(), secret);
-    let keys = openpgp::Keys::new(Vec::new(), vec![unlocking.clone()]);
+    let keys = openpgp::Keys::new(Vec::new(), vec![unlocking.clone()], now());
     for text in [
         format!("{locked:?}"),
         format!("{unlocking:?}"),
@@ -112,13 +113,13 @@ fn a_pkcs12_file_asking_for_too_much_work_is_refused_before_the_work() {
     let refused = Identity::from_pkcs12_with(&file, "pw", &limits).unwrap_err();
     assert_eq!(
         refused.kind(),
-        &ErrorKind::LimitExceeded(Limit::KdfIterations)
+        ErrorKind::LimitExceeded(Limit::KdfIterations)
     );
     // Not the password's fault: the same refusal for a wrong password, since no key was derived.
     let refused = Identity::from_pkcs12_with(&file, "wrong", &limits).unwrap_err();
     assert_eq!(
         refused.kind(),
-        &ErrorKind::LimitExceeded(Limit::KdfIterations)
+        ErrorKind::LimitExceeded(Limit::KdfIterations)
     );
 }
 
@@ -143,12 +144,12 @@ fn inputs_past_a_limit_are_refused_not_read() {
     let mut small = Limits::default();
     small.max_input = signed.len() - 1;
     let refused = smime::open_with(&signed, &keys, &small).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Input));
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Input));
     // `open` has no way to say so: past the default it reports no S/MIME at all.
     let mut one_part = Limits::default();
     one_part.max_parts = 1;
     let refused = smime::open_with(&signed, &keys, &one_part).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Parts));
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Parts));
     let mut two_parts = Limits::default();
     two_parts.max_parts = 2;
     assert!(
@@ -173,21 +174,25 @@ fn inputs_past_a_limit_are_refused_not_read() {
         &mut StdRng::seed_from_u64(5),
     )
     .unwrap();
-    let keys = openpgp::Keys::new(vec![key.public()], Vec::new());
+    let keys = openpgp::Keys::new(vec![key.public()], Vec::new(), now());
     assert!(
         openpgp::open_with(&pgp, &keys, &Limits::default())
             .unwrap()
             .is_some()
     );
     let refused = openpgp::open_with(&pgp, &keys, &one_part).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Parts));
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Parts));
     let mut small = Limits::default();
     small.max_input = pgp.len() - 1;
     let refused = openpgp::open_with(&pgp, &keys, &small).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Input));
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Input));
 
     // Key and certificate files.
-    let pair = [key.public().to_bytes(), key.public().to_bytes()].concat();
+    let pair = [
+        key.public().to_bytes().unwrap(),
+        key.public().to_bytes().unwrap(),
+    ]
+    .concat();
     let mut one_item = Limits::default();
     one_item.max_items = 1;
     assert_eq!(
@@ -197,16 +202,20 @@ fn inputs_past_a_limit_are_refused_not_read() {
         2
     );
     let refused = openpgp::read_keys_with(&pair, &one_item).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Items));
-    let pem = format!("{}{}", alice().cert().to_pem(), pki().root.cert.to_pem());
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
+    let pem = format!(
+        "{}{}",
+        alice().cert().to_pem().unwrap(),
+        pki().root.cert.to_pem().unwrap()
+    );
     let refused = smime::read_certs_with(pem.as_bytes(), &one_item).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::Items));
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
     // An RSA key outside the allowed sizes is refused when the certificate is read.
     let mut big_only = Limits::default();
     big_only.rsa_bits = (4096, 8192);
     let refused =
-        smime::read_certs_with(alice().cert().to_pem().as_bytes(), &big_only).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::LimitExceeded(Limit::RsaBits));
+        smime::read_certs_with(alice().cert().to_pem().unwrap().as_bytes(), &big_only).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::RsaBits));
 }
 
 #[test]
@@ -228,7 +237,7 @@ fn smime_sign_encrypt_and_sign_and_encrypt_each_open_again() {
     ));
     assert_eq!(opened.encryption, smime::Encryption::NotEncrypted);
 
-    let sealed = smime::encrypt(&raw, &to, &mut rng(2)).unwrap();
+    let sealed = smime::encrypt(&raw, &to, now(), &options, &mut rng(2)).unwrap();
     let identities = [bob.clone()];
     let opened = smime::open(
         &sealed,
@@ -254,8 +263,8 @@ fn smime_sign_encrypt_and_sign_and_encrypt_each_open_again() {
     ));
 
     // Nobody to encrypt to is refused by kind.
-    let refused = smime::encrypt(&raw, &[], &mut rng(4)).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::NoRecipients);
+    let refused = smime::encrypt(&raw, &[], now(), &options, &mut rng(4)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::NoRecipients);
 }
 
 #[test]
@@ -269,7 +278,7 @@ fn openpgp_sign_encrypt_and_sign_and_encrypt_each_open_again() {
     let raw = message(ALICE, BOB, DATE);
     let options = openpgp::Options::default();
     let to = [bea.public(), me.public()];
-    let verifying = openpgp::Keys::new(vec![me.public()], vec![reader.clone()]);
+    let verifying = openpgp::Keys::new(vec![me.public()], vec![reader.clone()], at);
 
     let signed = openpgp::sign(&raw, &signer, at, &options, &mut seed).unwrap();
     let opened = openpgp::open(&signed, &verifying).unwrap();
@@ -297,7 +306,7 @@ fn openpgp_sign_encrypt_and_sign_and_encrypt_each_open_again() {
     ));
 
     let refused = openpgp::encrypt(&raw, &[], at, &options, &mut seed).unwrap_err();
-    assert_eq!(refused.kind(), &ErrorKind::NoRecipients);
+    assert_eq!(refused.kind(), ErrorKind::NoRecipients);
 }
 
 #[test]
@@ -307,7 +316,7 @@ fn the_protected_headers_are_a_documented_default_with_an_override() {
     let me = openpgp::generate("Me <alice@example.test>", at, &mut seed).unwrap();
     let reader = openpgp::Unlocking::new(me.clone(), "");
     let raw = message(ALICE, BOB, DATE);
-    let keys = openpgp::Keys::new(Vec::new(), vec![reader]);
+    let keys = openpgp::Keys::new(Vec::new(), vec![reader], at);
     assert!(openpgp::PROTECTED_HEADERS.contains(&"Subject"));
 
     let default = openpgp::encrypt(
@@ -321,12 +330,17 @@ fn the_protected_headers_are_a_documented_default_with_an_override() {
     let opened = openpgp::open(&default, &keys).unwrap();
     assert!(String::from_utf8_lossy(&opened.message).contains("Subject: The plan"));
 
-    // With only `From` protected, the subject is not carried inside, so the reader sees the
-    // `...` that went out on the wire.
+    let wire = String::from_utf8_lossy(&default);
+    assert!(wire.contains("Subject: ...\r\n") && !wire.contains("Subject: The plan"));
+
+    // With only `From` protected, the subject is not carried inside, so it is not hidden
+    // outside either: replacing it with `...` would lose it.
     let only_from = openpgp::Options::default().with_protected_headers(&["From"]);
     let narrow = openpgp::encrypt(&raw, &[me.public()], at, &only_from, &mut seed).unwrap();
+    let wire = String::from_utf8_lossy(&narrow);
+    assert!(wire.contains("Subject: The plan") && !wire.contains("Subject: ..."));
     let opened = openpgp::open(&narrow, &keys).unwrap();
-    assert!(!String::from_utf8_lossy(&opened.message).contains("Subject: The plan"));
+    assert!(String::from_utf8_lossy(&opened.message).contains("Subject: The plan"));
 }
 
 #[test]

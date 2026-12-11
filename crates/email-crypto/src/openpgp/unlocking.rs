@@ -2,6 +2,7 @@
 
 use super::{PublicKey, SecretKey};
 use crate::Passphrase;
+use std::time::SystemTime;
 
 /// A secret key offered for signing or decryption, with the passphrase to try on it.
 ///
@@ -37,8 +38,8 @@ impl Unlocking {
     }
 }
 
-/// The keys [`open`](super::open) may use.
-#[derive(Debug, Clone, Default)]
+/// The keys [`open`](super::open) may use, and when it is.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Keys {
     /// Public keys to check signatures against.
@@ -46,12 +47,20 @@ pub struct Keys {
     /// The user's secret keys that the message is encrypted to, from
     /// [`recipients`](super::recipients).
     pub secret: Vec<Unlocking>,
+    /// Now, as the caller's clock says: the instant a signature, and the key that made it, are
+    /// judged at. A signature's own creation time is the signer's claim; only this is the
+    /// reader's.
+    pub now: SystemTime,
 }
 
 impl Keys {
-    /// `public` keys to check signatures against, and `secret` keys to decrypt with.
+    /// `public` keys to check signatures against, `secret` keys to decrypt with, and `now`.
     #[must_use]
-    pub fn new(public: Vec<PublicKey>, secret: Vec<Unlocking>) -> Keys {
-        Keys { public, secret }
+    pub fn new(public: Vec<PublicKey>, secret: Vec<Unlocking>, now: SystemTime) -> Keys {
+        Keys {
+            public,
+            secret,
+            now,
+        }
     }
 }

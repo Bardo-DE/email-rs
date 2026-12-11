@@ -54,10 +54,10 @@ fn openssl(dir: &Path, args: &[&str], input: Option<&[u8]>) -> (bool, Vec<u8>, S
 fn workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-    write("root.pem", &pki().root.cert.to_pem());
-    write("inter.pem", &pki().intermediate.cert.to_pem());
+    write("root.pem", &pki().root.cert.to_pem().unwrap());
+    write("inter.pem", &pki().intermediate.cert.to_pem().unwrap());
     for (name, who) in [("alice", alice()), ("bob", bob())] {
-        write(&format!("{name}.pem"), &who.cert().to_pem());
+        write(&format!("{name}.pem"), &who.cert().to_pem().unwrap());
         write(&format!("{name}.key"), &who.key().to_pkcs8_pem().unwrap());
     }
     dir

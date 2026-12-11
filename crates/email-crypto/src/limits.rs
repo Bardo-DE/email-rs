@@ -3,7 +3,9 @@ use crate::{Error, Limit, Result};
 /// How much of an untrusted input this crate reads before refusing it.
 ///
 /// The defaults are generous for real mail and cheap to hold against a hostile sender. The
-/// functions that take no `Limits` use [`Limits::default`]; those named `*_with` take one.
+/// functions that take no `Limits` use [`Limits::default`]; those named `*_with` take one. The
+/// type is `#[non_exhaustive]`, so a program builds one from [`Limits::default`] with the
+/// `with_*` methods.
 ///
 /// Nesting depth is not here: it is fixed (MIME 16 levels, BER 48, certificate chains 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -11,6 +13,10 @@ use crate::{Error, Limit, Result};
 pub struct Limits {
     /// The most bytes of one message, key file or certificate file read. Default 64 MiB.
     pub max_input: usize,
+    /// The most bytes of plaintext a message may decrypt or decompress to. An OpenPGP message
+    /// may be compressed a thousandfold, and an input within [`max_input`](Limits::max_input)
+    /// would otherwise inflate to terabytes. Default 64 MiB.
+    pub max_output: usize,
     /// The most MIME parts one message may have, counted through every multipart in it. Default
     /// 1000.
     pub max_parts: usize,
@@ -20,8 +26,11 @@ pub struct Limits {
     /// The smallest and largest RSA modulus, in bits, a certificate or private key may carry.
     /// Default 1024 to 8192.
     pub rsa_bits: (usize, usize),
-    /// The most key-derivation iterations a PKCS#12 file may ask for: the file chooses the
-    /// work, so without a cap it chooses how long a password check burns. Default 10,000,000.
+    /// The most ASN.1 elements read from one BER or DER structure. Default 100,000.
+    pub max_nodes: usize,
+    /// The most key-derivation iterations a PKCS#12 file may ask for, summed over everything in
+    /// the file: the file chooses the work, so without a cap it chooses how long a password
+    /// check burns. Default 10,000,000.
     pub max_kdf_iterations: u32,
 }
 
@@ -29,19 +38,94 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             max_input: 64 * 1024 * 1024,
+            max_output: 64 * 1024 * 1024,
             max_parts: 1000,
             max_items: 100,
             rsa_bits: (1024, 8192),
+            max_nodes: 100_000,
             max_kdf_iterations: 10_000_000,
         }
     }
 }
 
 impl Limits {
+    /// With [`max_input`](Limits::max_input) set.
+    #[must_use]
+    pub fn with_max_input(mut self, bytes: usize) -> Limits {
+        self.max_input = bytes;
+        self
+    }
+
+    /// With [`max_output`](Limits::max_output) set.
+    #[must_use]
+    pub fn with_max_output(mut self, bytes: usize) -> Limits {
+        self.max_output = bytes;
+        self
+    }
+
+    /// With [`max_parts`](Limits::max_parts) set.
+    #[must_use]
+    pub fn with_max_parts(mut self, parts: usize) -> Limits {
+        self.max_parts = parts;
+        self
+    }
+
+    /// With [`max_items`](Limits::max_items) set.
+    #[must_use]
+    pub fn with_max_items(mut self, items: usize) -> Limits {
+        self.max_items = items;
+        self
+    }
+
+    /// With [`rsa_bits`](Limits::rsa_bits) set to `smallest` and `largest`.
+    #[must_use]
+    pub fn with_rsa_bits(mut self, smallest: usize, largest: usize) -> Limits {
+        self.rsa_bits = (smallest, largest);
+        self
+    }
+
+    /// With [`max_nodes`](Limits::max_nodes) set.
+    #[must_use]
+    pub fn with_max_nodes(mut self, nodes: usize) -> Limits {
+        self.max_nodes = nodes;
+        self
+    }
+
+    /// With [`max_kdf_iterations`](Limits::max_kdf_iterations) set.
+    #[must_use]
+    pub fn with_max_kdf_iterations(mut self, iterations: u32) -> Limits {
+        self.max_kdf_iterations = iterations;
+        self
+    }
+
     /// Refuse an input of `len` bytes that is past [`max_input`](Limits::max_input).
     pub(crate) fn check_input(&self, len: usize) -> Result<()> {
         if len > self.max_input {
             return Err(Error::limit(Limit::Input));
+        }
+        Ok(())
+    }
+
+    /// Everything `reader` yields, or `None` when it yields more than
+    /// [`max_output`](Limits::max_output) bytes: it stops reading one byte past the limit, so a
+    /// stream that would inflate without end costs no more than one that ends at the limit.
+    #[cfg(feature = "openpgp")]
+    pub(crate) fn read_output(
+        &self,
+        reader: impl std::io::Read,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        let cap = u64::try_from(self.max_output).unwrap_or(u64::MAX);
+        let mut out = Vec::new();
+        reader.take(cap.saturating_add(1)).read_to_end(&mut out)?;
+        Ok((out.len() <= self.max_output).then_some(out))
+    }
+
+    /// Refuse plaintext of `len` bytes that is past [`max_output`](Limits::max_output).
+    #[cfg(feature = "smime")]
+    pub(crate) fn check_output(&self, len: usize) -> Result<()> {
+        if len > self.max_output {
+            return Err(Error::limit(Limit::Output));
         }
         Ok(())
     }
@@ -60,15 +144,6 @@ impl Limits {
     pub(crate) fn check_rsa_bits(&self, bits: usize) -> Result<()> {
         if bits < self.rsa_bits.0 || bits > self.rsa_bits.1 {
             return Err(Error::limit(Limit::RsaBits));
-        }
-        Ok(())
-    }
-
-    /// Refuse a KDF iteration count past [`max_kdf_iterations`](Limits::max_kdf_iterations).
-    #[cfg(feature = "smime")]
-    pub(crate) fn check_iterations(&self, iterations: u32) -> Result<()> {
-        if iterations > self.max_kdf_iterations {
-            return Err(Error::limit(Limit::KdfIterations));
         }
         Ok(())
     }

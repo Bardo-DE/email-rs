@@ -2,7 +2,9 @@
 //!
 //! Every error is a fact about the bytes or the keys, never the network: asking again re-runs
 //! the same failure on the same input. Branch on [`Error::kind`]; the text of [`Display`] and of
-//! [`source`](std::error::Error::source) is for people and may change.
+//! [`source`](std::error::Error::source) is for people and may change. `Display` says what kind
+//! of failure it was and nothing more; what was wrong in particular is the `source`, for a
+//! reporter that walks the chain.
 //!
 //! [`Display`]: std::fmt::Display
 
@@ -24,8 +26,8 @@ pub struct Error {
 impl Error {
     /// Why it failed.
     #[must_use]
-    pub fn kind(&self) -> &ErrorKind {
-        &self.kind
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
     }
 
     pub(crate) fn new(kind: ErrorKind) -> Error {
@@ -77,10 +79,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.source {
-            Some(source) => write!(f, "{}: {source}", self.kind),
-            None => self.kind.fmt(f),
-        }
+        self.kind.fmt(f)
     }
 }
 
@@ -99,7 +98,7 @@ impl From<ErrorKind> for Error {
 }
 
 /// What went wrong, for a caller that decides what to do about it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// Data that is not a well-formed key, certificate, message or file of this format.
@@ -140,6 +139,11 @@ pub enum ErrorKind {
     /// The input is larger or deeper than a [`Limits`](crate::Limits) allows.
     #[error("the input is past a limit: {0}")]
     LimitExceeded(Limit),
+    /// A BIMI Verified Mark Certificate does not vouch for a logo.
+    #[cfg(feature = "vmc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vmc")))]
+    #[error("the mark certificate does not vouch for the logo: {0}")]
+    MarkCertificate(crate::vmc::MarkProblem),
 }
 
 /// A recipient's key or certificate, by the fingerprint its format gives it.
@@ -162,37 +166,57 @@ impl fmt::Display for Recipient {
 }
 
 /// Which format an error is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
     /// OpenPGP (RFC 9580) and PGP/MIME (RFC 3156).
-    #[error("OpenPGP")]
     OpenPgp,
     /// S/MIME (RFC 8551), CMS (RFC 5652) and X.509 (RFC 5280).
-    #[error("S/MIME")]
     Smime,
     /// PKCS#12 (RFC 7292).
-    #[error("PKCS#12")]
     Pkcs12,
 }
 
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Format::OpenPgp => "OpenPGP",
+            Format::Smime => "S/MIME",
+            Format::Pkcs12 => "PKCS#12",
+        })
+    }
+}
+
 /// Which of a [`Limits`](crate::Limits)'s bounds an input went past.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Limit {
     /// [`Limits::max_input`](crate::Limits::max_input).
-    #[error("input size")]
     Input,
+    /// [`Limits::max_output`](crate::Limits::max_output).
+    Output,
     /// [`Limits::max_parts`](crate::Limits::max_parts).
-    #[error("number of MIME parts")]
     Parts,
     /// [`Limits::max_items`](crate::Limits::max_items).
-    #[error("number of keys or certificates")]
     Items,
+    /// [`Limits::max_nodes`](crate::Limits::max_nodes).
+    Nodes,
     /// [`Limits::rsa_bits`](crate::Limits::rsa_bits).
-    #[error("RSA key size")]
     RsaBits,
     /// [`Limits::max_kdf_iterations`](crate::Limits::max_kdf_iterations).
-    #[error("key derivation iterations")]
     KdfIterations,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Limit::Input => "input size",
+            Limit::Output => "decrypted or decompressed size",
+            Limit::Parts => "number of MIME parts",
+            Limit::Items => "number of keys or certificates",
+            Limit::Nodes => "number of ASN.1 elements",
+            Limit::RsaBits => "RSA key size",
+            Limit::KdfIterations => "key derivation iterations",
+        })
+    }
 }

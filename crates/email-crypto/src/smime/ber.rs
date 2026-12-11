@@ -1,6 +1,6 @@
-//! BER made DER, so the `der` crate can read what real S/MIME clients write.
+//! BER made DER, so the `der` crate can read what real S/MIME software writes.
 //!
-//! CMS is specified in BER, and streaming encoders use it: an enveloped message from a client
+//! CMS is specified in BER, and streaming encoders use it: an enveloped message from a mailer
 //! that encrypts as it writes arrives with indefinite lengths and its ciphertext cut into a
 //! constructed OCTET STRING of many pieces. The `der` crate reads DER alone. This rewrites the
 //! first into the second — definite, minimal lengths, and constructed strings joined — without
@@ -12,6 +12,7 @@
 //! first; the caller chooses it only for structures where no EXPLICIT tag wraps an OCTET STRING
 //! (EnvelopedData, AuthEnvelopedData, EncryptedData), and tries plain DER first anyway.
 
+use crate::Limits;
 use der::Decode;
 
 /// How to read a constructed context-specific tag holding only OCTET STRINGs.
@@ -27,19 +28,24 @@ pub(crate) enum Implicit {
 const MAX_DEPTH: usize = 48;
 
 /// `T` from `bytes`: as DER when it is, otherwise as BER rewritten, reading tags as `implicit`
-/// says.
-pub(crate) fn decode<T>(bytes: &[u8], implicit: Implicit) -> Option<T>
+/// says, and holding at most [`Limits::max_nodes`] elements.
+pub(crate) fn decode<T>(bytes: &[u8], implicit: Implicit, limits: &Limits) -> Option<T>
 where
     T: for<'a> Decode<'a>,
 {
     T::from_der(bytes)
         .ok()
-        .or_else(|| T::from_der(&to_der(bytes, implicit)?).ok())
+        .or_else(|| T::from_der(&to_der(bytes, implicit, limits.max_nodes)?).ok())
 }
 
-/// `bytes`, one BER value, as DER. `None` when it is not BER.
-pub(crate) fn to_der(bytes: &[u8], implicit: Implicit) -> Option<Vec<u8>> {
-    let (node, _) = read(bytes, 0)?;
+/// `bytes`, one BER value and nothing after it, as DER, reading at most `max_nodes` elements.
+/// `None` when it is not BER, is past the limit, or is followed by anything.
+pub(crate) fn to_der(bytes: &[u8], implicit: Implicit, max_nodes: usize) -> Option<Vec<u8>> {
+    let mut budget = max_nodes;
+    let (node, used) = read(bytes, 0, &mut budget)?;
+    if used != bytes.len() {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len());
     write(&node, implicit, &mut out);
     Some(out)
@@ -61,11 +67,14 @@ const OCTET_STRING: u8 = 0x04;
 const CONSTRUCTED: u8 = 0x20;
 const CONTEXT: u8 = 0x80;
 
-/// The value at the start of `bytes`, and how many bytes it took.
-fn read(bytes: &[u8], depth: usize) -> Option<(Node<'_>, usize)> {
+/// The value at the start of `bytes`, and how many bytes it took. Each value read, children
+/// included, comes out of `budget`: a few kilobytes of tiny elements would otherwise cost
+/// memory by the million.
+fn read<'a>(bytes: &'a [u8], depth: usize, budget: &mut usize) -> Option<(Node<'a>, usize)> {
     if depth > MAX_DEPTH {
         return None;
     }
+    *budget = budget.checked_sub(1)?;
     let first = *bytes.first()?;
     let mut at = 1;
     if first & 0x1F == 0x1F {
@@ -92,7 +101,7 @@ fn read(bytes: &[u8], depth: usize) -> Option<(Node<'_>, usize)> {
             if bytes.get(at..at + 2)? == [0, 0] {
                 return Some((Node::Constructed { tag, children }, at + 2));
             }
-            let (child, used) = read(bytes.get(at..)?, depth + 1)?;
+            let (child, used) = read(bytes.get(at..)?, depth + 1, budget)?;
             children.push(child);
             at += used;
         }
@@ -119,7 +128,7 @@ fn read(bytes: &[u8], depth: usize) -> Option<(Node<'_>, usize)> {
     let mut children = Vec::new();
     let mut inner = 0;
     while inner < content.len() {
-        let (child, used) = read(content.get(inner..)?, depth + 1)?;
+        let (child, used) = read(content.get(inner..)?, depth + 1, budget)?;
         children.push(child);
         inner += used;
     }
@@ -196,7 +205,7 @@ mod tests {
             0x30, 0x80, 0x24, 0x80, 0x04, 0x02, b'a', b'b', 0x04, 0x01, b'c', 0x00, 0x00, 0x02,
             0x01, 0x05, 0x00, 0x00,
         ];
-        let der = to_der(&ber, Implicit::Keep).unwrap();
+        let der = to_der(&ber, Implicit::Keep, 1000).unwrap();
         assert_eq!(
             der,
             [0x30, 0x08, 0x04, 0x03, b'a', b'b', b'c', 0x02, 0x01, 0x05]
@@ -207,11 +216,11 @@ mod tests {
     fn a_context_tag_of_octet_strings_is_joined_only_when_asked() {
         let ber = [0xA0, 0x80, 0x04, 0x01, b'x', 0x04, 0x01, b'y', 0x00, 0x00];
         assert_eq!(
-            to_der(&ber, Implicit::Keep).unwrap(),
+            to_der(&ber, Implicit::Keep, 1000).unwrap(),
             [0xA0, 0x06, 0x04, 0x01, b'x', 0x04, 0x01, b'y']
         );
         assert_eq!(
-            to_der(&ber, Implicit::Join).unwrap(),
+            to_der(&ber, Implicit::Join, 1000).unwrap(),
             [0x80, 0x02, b'x', b'y']
         );
     }
@@ -219,18 +228,34 @@ mod tests {
     #[test]
     fn long_and_non_minimal_lengths_are_rewritten_minimal() {
         let mut ber = vec![0x04, 0x82, 0x00, 0x03, 1, 2, 3];
-        assert_eq!(to_der(&ber, Implicit::Keep).unwrap(), [0x04, 0x03, 1, 2, 3]);
+        assert_eq!(
+            to_der(&ber, Implicit::Keep, 1000).unwrap(),
+            [0x04, 0x03, 1, 2, 3]
+        );
         ber = vec![0x04, 0x82, 0x01, 0x00];
         ber.extend(std::iter::repeat_n(7u8, 256));
-        let der = to_der(&ber, Implicit::Keep).unwrap();
+        let der = to_der(&ber, Implicit::Keep, 1000).unwrap();
         assert_eq!(&der[..4], [0x04, 0x82, 0x01, 0x00]);
     }
 
     #[test]
+    fn trailing_bytes_and_too_many_elements_are_refused() {
+        let der = [0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x06];
+        assert!(to_der(&der, Implicit::Keep, 3).is_some());
+        assert!(
+            to_der(&der, Implicit::Keep, 2).is_none(),
+            "three elements, two allowed"
+        );
+        let mut trailing = der.to_vec();
+        trailing.push(0);
+        assert!(to_der(&trailing, Implicit::Keep, 1000).is_none());
+    }
+
+    #[test]
     fn truncated_and_absurdly_deep_input_is_refused() {
-        assert!(to_der(&[0x30, 0x05, 0x02, 0x01], Implicit::Keep).is_none());
-        assert!(to_der(&[0x30, 0x80, 0x02, 0x01, 0x05], Implicit::Keep).is_none());
+        assert!(to_der(&[0x30, 0x05, 0x02, 0x01], Implicit::Keep, 1000).is_none());
+        assert!(to_der(&[0x30, 0x80, 0x02, 0x01, 0x05], Implicit::Keep, 1000).is_none());
         let deep: Vec<u8> = std::iter::repeat_n([0x30u8, 0x80], 200).flatten().collect();
-        assert!(to_der(&deep, Implicit::Keep).is_none());
+        assert!(to_der(&deep, Implicit::Keep, 1000).is_none());
     }
 }

@@ -8,14 +8,14 @@ use super::chain;
 use super::open::{Checked, Keys, Signer, inner};
 use super::sign::{DigestAlg, signature_digest, verifies};
 use super::{BadSignature, MalformedSignature, ObjectIdentifier, Verification};
-use crate::Coverage;
+use crate::time::unix_secs;
+use crate::{Coverage, Limits};
 use cms::cert::CertificateChoices;
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
 use der::asn1::OctetString;
 use der::{Decode, Encode};
-use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp};
+use std::time::SystemTime;
 
 /// SignedData checked. `detached` is the content for a detached signature; otherwise the content
 /// is the one the SignedData encapsulates.
@@ -25,13 +25,14 @@ pub(super) fn signed_data(
     keys: &Keys<'_>,
     coverage: Coverage,
     from: Option<&str>,
+    limits: &Limits,
 ) -> Checked {
     let bad = |why: BadSignature| Checked {
         content: detached.map(<[u8]>::to_vec).unwrap_or_default(),
         verification: Verification::Bad { why, coverage },
         signer: None,
     };
-    let Some(data) = inner::<SignedData>(info, Implicit::Keep) else {
+    let Some(data) = inner::<SignedData>(info, Implicit::Keep, limits) else {
         return bad(BadSignature::Malformed {
             why: MalformedSignature::Unreadable,
         });
@@ -79,7 +80,7 @@ pub(super) fn signed_data(
     // then a bad one, then one nobody knows.
     let rank = |v: &Verification| match v {
         Verification::Good { .. } => 0,
-        Verification::Doubtful { .. } => 1,
+        Verification::InvalidCertificate { .. } => 1,
         Verification::Bad { .. } => 2,
         Verification::UnknownSigner { .. } => 3,
         Verification::NoSignature => 4,
@@ -95,14 +96,14 @@ pub(super) fn signed_data(
     }
 }
 
-/// The last instant a SHA-1 signature is believed (RFC 8551 §2.2: SHA-1 is historic; this client
-/// takes 2020 as when collisions became practical).
-fn sha1_cutoff() -> Timestamp {
-    jiff::civil::date(2021, 1, 1)
-        .at(0, 0, 0, 0)
-        .to_zoned(TimeZone::UTC)
-        .map_or(Timestamp::MIN, |at| at.timestamp())
-}
+/// When a SHA-1 signature stops being believed, as seconds after the epoch: 2021-01-01T00:00:00Z
+/// (RFC 8551 section 2.2 calls SHA-1 historic; this crate takes 2020 as when collisions became
+/// practical).
+///
+/// Compared with the caller's clock and never with a date in the message: a signing time is the
+/// signer's to choose, so a forger would choose one before the cutoff. A caller that must read
+/// old mail says so in [`Keys::allow_deprecated`].
+const SHA1_CUTOFF: u64 = 1_609_459_200;
 
 fn one_signer(
     si: &SignerInfo,
@@ -137,9 +138,10 @@ fn one_signer(
         Ok(d) => d,
         Err(why) => return bad(why),
     };
-    let signed_at = si.signed_attrs.as_ref().and_then(signing_time);
+    let claimed_signing_time = si.signed_attrs.as_ref().and_then(signing_time);
     if (digest == DigestAlg::Sha1 || sig_digest == DigestAlg::Sha1)
-        && signed_at.is_none_or(|at| at >= sha1_cutoff())
+        && !keys.allow_deprecated
+        && unix_secs(keys.now) >= SHA1_CUTOFF
     {
         return bad(BadSignature::Weak {
             algorithm: ObjectIdentifier::of(&asn1::SHA1),
@@ -189,23 +191,23 @@ fn one_signer(
         Ok(false) => return bad(BadSignature::Forged),
         Err(why) => return bad(why),
     }
-    // Checked for when it says it was signed — unless that is in the future, which nobody can
-    // have done — and for now when it does not say.
-    let at = signed_at
-        .filter(|at| *at <= keys.now + SignedDuration::from_hours(24))
-        .unwrap_or(keys.now);
-    let problems = chain::problems(&cert, &pool, keys.anchors, at, from);
+    // The certificate is judged at the caller's now. The signing time is the signer's own
+    // statement, so a backdated one must not make an expired or compromised certificate good: it
+    // is reported, as a claim, and checked against nothing.
+    let problems = chain::problems(&cert, &pool, keys.anchors, keys.now, from);
     let signer_fp = cert.fingerprint();
     let verification = if problems.is_empty() {
         Verification::Good {
             signer: signer_fp,
             coverage,
+            claimed_signing_time,
         }
     } else {
-        Verification::Doubtful {
+        Verification::InvalidCertificate {
             signer: signer_fp,
             problems,
             coverage,
+            claimed_signing_time,
         }
     };
     (verification, Some(signer))
@@ -234,10 +236,10 @@ fn attribute<'a>(
         .and_then(|a| a.values.iter().next())
 }
 
-fn signing_time(attrs: &x509_cert::attr::Attributes) -> Option<Timestamp> {
+/// The `signingTime` attribute (RFC 5652 section 11.3), as the signer wrote it.
+fn signing_time(attrs: &x509_cert::attr::Attributes) -> Option<SystemTime> {
     let time =
         x509_cert::time::Time::from_der(&attribute(attrs, &asn1::SIGNING_TIME)?.to_der().ok()?)
             .ok()?;
-    let since = time.to_unix_duration();
-    Timestamp::from_second(i64::try_from(since.as_secs()).ok()?).ok()
+    Some(time.to_system_time())
 }

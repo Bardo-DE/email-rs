@@ -4,6 +4,7 @@
 //! `cargo test -p email-crypto --test crypto -- <file>::`.
 
 mod api;
+mod hardening;
 mod openpgp;
 mod read;
 mod smime;

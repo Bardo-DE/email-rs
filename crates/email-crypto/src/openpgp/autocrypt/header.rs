@@ -2,10 +2,11 @@
 
 use super::PreferEncrypt;
 use crate::entity::Entity;
-use crate::openpgp::keys::{Key, PublicKey, read_keys};
+use crate::openpgp::keys::{PublicKey, Transferable, read_keys_with};
+use crate::{Limits, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use email_headers::header::{field_value, fields, is_named, split_head};
+use email_headers::header::{field_value, fields, is_named};
 
 /// One usable Autocrypt or Autocrypt-Gossip header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,17 +35,27 @@ impl Header {
     ///
     /// Ignored, as the spec says, when there are several, when its `addr` is not the `From`
     /// address, and on a `multipart/report` — a bounce or a receipt carries the original's
-    /// headers and speaks for nobody.
+    /// headers and speaks for nobody. Within [`Limits::default`]; see
+    /// [`Header::from_message_with`].
     #[must_use]
     pub fn from_message(raw: &[u8], from: &str) -> Option<Header> {
-        let entity = Entity::of(raw);
+        Header::from_message_with(raw, from, &Limits::default())
+    }
+
+    /// As [`Header::from_message`], within `limits`: [`Limits::max_input`] bytes of message,
+    /// and of key in each header, and [`Limits::max_items`] keys in it. A message past them has
+    /// no usable header.
+    #[must_use]
+    pub fn from_message_with(raw: &[u8], from: &str, limits: &Limits) -> Option<Header> {
+        limits.check_input(raw.len()).ok()?;
+        let entity = Entity::bounded(raw, limits.max_parts);
         if entity.content_type().mime == "multipart/report" {
             return None;
         }
         let found: Vec<Header> = fields(entity.head)
             .into_iter()
             .filter(|field| is_named(field, "Autocrypt"))
-            .filter_map(|field| attributes(&field_value(field)))
+            .filter_map(|field| attributes(&field_value(field), limits))
             .collect();
         let [only] = <[Header; 1]>::try_from(found).ok()?;
         only.addr.eq_ignore_ascii_case(from.trim()).then_some(only)
@@ -52,46 +63,44 @@ impl Header {
 
     /// The header field `Autocrypt: addr=…; [prefer-encrypt=mutual;] keydata=…`, folded, ending
     /// CRLF: what a message from `addr` carries on the outside.
-    #[must_use]
-    pub fn to_field(&self) -> Vec<u8> {
+    pub fn to_field(&self) -> Result<Vec<u8>> {
         self.field("Autocrypt")
     }
 
     /// The same as an `Autocrypt-Gossip:` field, for inside an encrypted part.
-    #[must_use]
-    pub fn to_gossip_field(&self) -> Vec<u8> {
+    pub fn to_gossip_field(&self) -> Result<Vec<u8>> {
         self.field("Autocrypt-Gossip")
     }
 
     /// The key data is folded into 76-column lines so the field stays inside RFC 5322's line
     /// limit whatever the key's size.
-    fn field(&self, name: &str) -> Vec<u8> {
+    fn field(&self, name: &str) -> Result<Vec<u8>> {
         let mut out = format!("{name}: addr={}; ", self.addr.trim());
         if self.prefer_encrypt == PreferEncrypt::Mutual {
             out.push_str("prefer-encrypt=mutual; ");
         }
         out.push_str("keydata=");
-        let encoded = STANDARD.encode(self.key.to_bytes());
+        let encoded = STANDARD.encode(self.key.to_bytes()?);
         for chunk in encoded.as_bytes().chunks(76) {
             out.push_str("\r\n ");
             // Base64 is ASCII, so any byte boundary is a character boundary.
-            out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            out.extend(chunk.iter().map(|&b| char::from(b)));
         }
         out.push_str("\r\n");
-        out.into_bytes()
+        Ok(out.into_bytes())
     }
 }
 
 /// Every usable `Autocrypt-Gossip:` header in a header block — the decrypted part's.
-pub(crate) fn gossip_of(head: &[u8]) -> Vec<Header> {
+pub(crate) fn gossip_of(head: &[u8], limits: &Limits) -> Vec<Header> {
     fields(head)
         .into_iter()
         .filter(|field| is_named(field, "Autocrypt-Gossip"))
-        .filter_map(|field| attributes(&field_value(field)))
+        .filter_map(|field| attributes(&field_value(field), limits))
         .collect()
 }
 
-fn attributes(text: &str) -> Option<Header> {
+fn attributes(text: &str, limits: &Limits) -> Option<Header> {
     let mut addr = None;
     let mut prefer_encrypt = PreferEncrypt::NoPreference;
     let mut keydata = None;
@@ -115,26 +124,15 @@ fn attributes(text: &str) -> Option<Header> {
     }
     let compact: String = keydata?.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = STANDARD.decode(compact).ok()?;
-    let key = match read_keys(&bytes).ok()?.into_iter().next()? {
-        Key::Public(key) => *key,
+    let key = match read_keys_with(&bytes, limits).ok()?.into_iter().next()? {
+        Transferable::Public(key) => *key,
         // A secret key in a header is a sender's accident; taking only its public half is the
         // most that should be done with it.
-        Key::Secret(secret) => secret.public(),
+        Transferable::Secret(secret) => secret.public(),
     };
     Some(Header {
         addr: addr.filter(|a| a.contains('@'))?,
         prefer_encrypt,
         key,
     })
-}
-
-/// `raw` with `field` added as the last field of its header block. Nothing else moves.
-#[must_use]
-pub fn with_field(raw: &[u8], field: &[u8]) -> Vec<u8> {
-    let (head, rest) = split_head(raw);
-    let mut out = Vec::with_capacity(raw.len() + field.len());
-    out.extend_from_slice(head);
-    out.extend_from_slice(field);
-    out.extend_from_slice(rest);
-    out
 }

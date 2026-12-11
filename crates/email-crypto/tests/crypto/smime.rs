@@ -1,5 +1,5 @@
 //! S/MIME on bytes: messages sealed and opened again, and messages built by
-//! hand the way other clients write them — BER, opaque signed-data, triple DES, AES-GCM, SHA-1 —
+//! hand the way other programs write them — BER, opaque signed-data, triple DES, AES-GCM, SHA-1 —
 //! against a throwaway certificate authority made in `email_crypto::testing::smime`.
 
 use cms::content_info::{CmsVersion, ContentInfo};
@@ -13,11 +13,13 @@ use cms::signed_data::{
 use der::asn1::SetOfVec;
 use der::{Any, Decode, Encode};
 use email_crypto::smime::{self, Certificate, Identity, Keys, Options};
-use email_crypto::smime::{BadSignature, CertProblem, Encryption, UnreadableReason, Verification};
+use email_crypto::smime::{
+    BadSignature, CertificateProblem, Encryption, UnreadableReason, Verification,
+};
 use email_crypto::testing::smime::*;
 use email_crypto::{Coverage, ErrorKind};
-use jiff::Timestamp;
 use spki::AlgorithmIdentifierOwned;
+use std::time::SystemTime;
 
 const ALICE: &str = "alice@example.test";
 const BOB: &str = "bob@example.test";
@@ -51,7 +53,7 @@ fn sealed(op: Op, signer: Option<&Identity>, to: &[Certificate], raw: &[u8]) -> 
     let options = Options::default().with_boundary_prefix("example");
     match (op, signer) {
         (Op::Sign, Some(signer)) => smime::sign(raw, signer, now(), &options, &mut rng(7)),
-        (Op::Encrypt, _) => smime::encrypt(raw, to, &mut rng(7)),
+        (Op::Encrypt, _) => smime::encrypt(raw, to, now(), &options, &mut rng(7)),
         (Op::SignAndEncrypt, Some(signer)) => {
             smime::sign_and_encrypt(raw, signer, to, now(), &options, &mut rng(7))
         }
@@ -84,12 +86,13 @@ fn a_signed_message_is_good_for_its_sender_through_a_trusted_chain() {
         Verification::Good {
             signer: alice().cert().clone().fingerprint(),
             coverage: Coverage::Whole,
+            claimed_signing_time: Some(now()),
         }
     );
     assert_eq!(opened.encryption, Encryption::NotEncrypted);
     let signer = opened.signer.clone().unwrap();
     assert_eq!(signer.cert, alice().cert().clone());
-    // The issuers the message carried, for the chain the client keeps beside the certificate.
+    // The issuers the message carried, for the chain a store keeps beside the certificate.
     assert!(signer.chain.contains(&pki().intermediate.cert));
     assert_eq!(text_of(&opened), "Meet at noon.  \nBring the map. \n");
 }
@@ -132,7 +135,7 @@ fn a_changed_body_is_bad_and_says_it_was_altered() {
 
 /// A good signature by a certificate with one thing wrong with it names that thing.
 #[test]
-fn a_signature_by_a_doubtful_certificate_names_what_is_wrong() {
+fn a_signature_by_an_invalid_certificate_names_what_is_wrong() {
     let mut expired = Person::new("Old Alice", &[ALICE], 12, 1001);
     expired.valid = (at(2024, 1, 1), at(2025, 1, 1));
     let mut server = Person::new("Server", &[ALICE], 15, 1001);
@@ -144,28 +147,29 @@ fn a_signature_by_a_doubtful_certificate_names_what_is_wrong() {
         (
             alice(),
             "mallory@example.test",
-            CertProblem::NotFrom {
+            CertificateProblem::NotFrom {
                 from: "mallory@example.test".to_owned(),
             },
         ),
         (
             identity(pki(), &expired),
             ALICE,
-            CertProblem::Expired {
+            CertificateProblem::Expired {
                 not_after: at(2025, 1, 1),
             },
         ),
-        (server, ALICE, CertProblem::NotForEmail),
+        (server, ALICE, CertificateProblem::NotForEmail),
     ];
     for (signer, from, problem) in cases {
         let raw = sealed(Op::Sign, Some(&signer), &[], &message(from, BOB, DATE));
         let opened = opened_by(&raw, &[], &anchors());
         assert_eq!(
             opened.verification,
-            Verification::Doubtful {
+            Verification::InvalidCertificate {
                 signer: signer.cert().fingerprint(),
                 problems: vec![problem],
                 coverage: Coverage::Whole,
+                claimed_signing_time: Some(now()),
             }
         );
     }
@@ -178,10 +182,11 @@ fn a_chain_to_nothing_trusted_is_untrusted_until_the_user_trusts_a_certificate_i
     let opened = opened_by(&raw, &[], &anchors());
     assert_eq!(
         opened.verification,
-        Verification::Doubtful {
+        Verification::InvalidCertificate {
             signer: stranger.cert().fingerprint(),
-            problems: vec![CertProblem::Untrusted],
+            problems: vec![CertificateProblem::Untrusted],
             coverage: Coverage::Whole,
+            claimed_signing_time: Some(now()),
         }
     );
     // The user trusts that root: the chain now ends somewhere.
@@ -202,7 +207,7 @@ fn a_chain_to_nothing_trusted_is_untrusted_until_the_user_trusts_a_certificate_i
     let raw = sealed(Op::Sign, Some(&other), &[], &message(ALICE, BOB, DATE));
     let opened = opened_by(&raw, &[], std::slice::from_ref(stranger.cert()));
     assert!(
-        matches!(&opened.verification, Verification::Doubtful { problems, .. } if problems == &[CertProblem::Untrusted]),
+        matches!(&opened.verification, Verification::InvalidCertificate { problems, .. } if problems == &[CertificateProblem::Untrusted]),
         "a trusted end-entity certificate vouches for no one else: {:?}",
         opened.verification
     );
@@ -267,6 +272,7 @@ fn signed_then_encrypted_opens_to_a_good_signature() {
         Verification::Good {
             signer: alice().cert().clone().fingerprint(),
             coverage: Coverage::Whole,
+            claimed_signing_time: Some(now()),
         }
     );
     assert_eq!(text_of(&opened), "Meet at noon.  \nBring the map. \n");
@@ -325,7 +331,7 @@ fn signed_data(
     content: &[u8],
     encapsulate: bool,
     sha1: bool,
-    signed_at: Timestamp,
+    signed_at: SystemTime,
 ) -> Vec<u8> {
     use sha2::Digest;
     let (digest_oid, hash): (&str, Vec<u8>) = if sha1 {
@@ -338,7 +344,10 @@ fn signed_data(
     };
     let signing_time = x509_cert::time::Time::UtcTime(
         der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(
-            signed_at.as_second() as u64,
+            signed_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
         ))
         .unwrap(),
     );
@@ -433,6 +442,7 @@ fn an_opaque_signed_data_message_is_read_and_checked() {
         Verification::Good {
             signer: alice().cert().clone().fingerprint(),
             coverage: Coverage::Whole,
+            claimed_signing_time: Some(now()),
         }
     );
     assert_eq!(text_of(&opened), "Inside the envelope.\n");
@@ -442,35 +452,64 @@ fn an_opaque_signed_data_message_is_read_and_checked() {
     );
 }
 
+fn weak_sha1(opened: &smime::Opened) -> bool {
+    matches!(
+        &opened.verification,
+        Verification::Bad {
+            why: BadSignature::Weak { algorithm },
+            coverage: Coverage::Whole,
+        } if algorithm.to_string() == "SHA-1" && algorithm.as_dotted() == "1.3.14.3.2.26"
+    )
+}
+
 #[test]
-fn sha1_is_refused_for_a_signature_made_after_2020_and_read_before() {
-    let recent = signed_data(&alice(), INNER, true, true, now());
-    let opened = opened_by(
-        &pkcs7_message(&head(), "signed-data", &recent),
-        &[],
-        &anchors(),
-    );
-    let Verification::Bad {
-        why: BadSignature::Weak { algorithm },
-        coverage: Coverage::Whole,
-    } = &opened.verification
-    else {
-        panic!("{:?}", opened.verification);
+fn sha1_is_refused_by_the_callers_clock_not_the_signing_time_the_signer_states() {
+    let anchors = anchors();
+    let open = |der: &[u8], allow: bool| {
+        smime::open(
+            &pkcs7_message(&head(), "signed-data", der),
+            &Keys::new(&[], &[], &anchors, now()).with_allow_deprecated(allow),
+        )
+        .unwrap()
     };
-    assert_eq!(algorithm.to_string(), "SHA-1");
-    assert_eq!(algorithm.as_dotted(), "1.3.14.3.2.26");
-    // Signed in 2020 by a certificate valid then: the old signature is still read.
-    let mut person = Person::new("Alice 2020", &[ALICE], 16, 1001);
-    person.valid = (at(2020, 3, 1), at(2030, 1, 1));
-    let then = identity(pki(), &person);
-    let old = signed_data(&then, INNER, true, true, at(2020, 6, 1));
+    let recent = signed_data(&alice(), INNER, true, true, now());
+    assert!(
+        weak_sha1(&open(&recent, false)),
+        "{:?}",
+        open(&recent, false)
+    );
+    // A forger states a signing time before the cutoff: it changes nothing, since the cutoff is
+    // compared with `Keys::now`.
+    let backdated = signed_data(&alice(), INNER, true, true, at(2019, 6, 1));
+    assert!(weak_sha1(&open(&backdated, false)));
+    // A caller opening an archive says so, and the signature is then read.
+    let opened = open(&backdated, true);
+    assert!(
+        matches!(opened.verification, Verification::Good { claimed_signing_time: Some(t), .. } if t == at(2019, 6, 1)),
+        "{:?}",
+        opened.verification
+    );
+}
+
+#[test]
+fn a_backdated_signing_time_does_not_make_an_expired_certificate_good() {
+    let mut expired = Person::new("Old Alice", &[ALICE], 12, 1001);
+    expired.valid = (at(2024, 1, 1), at(2025, 1, 1));
+    let old = identity(pki(), &expired);
+    // The signer states a time inside the certificate's validity; the caller's clock is later.
+    let der = signed_data(&old, INNER, true, false, at(2024, 6, 1));
     let opened = opened_by(
-        &pkcs7_message(&head(), "signed-data", &old),
+        &pkcs7_message(&head(), "signed-data", &der),
         &[],
         &anchors(),
     );
     assert!(
-        matches!(opened.verification, Verification::Good { .. }),
+        matches!(
+            &opened.verification,
+            Verification::InvalidCertificate { problems, claimed_signing_time: Some(t), .. }
+                if problems == &[CertificateProblem::Expired { not_after: at(2025, 1, 1) }]
+                    && *t == at(2024, 6, 1)
+        ),
         "{:?}",
         opened.verification
     );
@@ -497,7 +536,7 @@ fn a_signer_neither_carried_nor_held_is_unknown() {
             coverage: Coverage::Whole
         }
     );
-    // Held by the client from an earlier message, it is found.
+    // Held from an earlier message, it is found.
     let held = smime::open(
         &raw,
         &Keys::new(
@@ -548,12 +587,13 @@ fn a_signed_part_beside_unsigned_text_covers_only_part() {
         Verification::Good {
             signer: alice().cert().clone().fingerprint(),
             coverage: Coverage::Part,
+            claimed_signing_time: Some(now()),
         }
     );
 }
 
 /// EnvelopedData to `to` with the content encrypted in triple DES, built by hand the way an old
-/// client wrote it.
+/// program wrote it.
 fn triple_des_envelope(to: &Certificate, content: &[u8]) -> Vec<u8> {
     use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
     let mut rng = rng(99);
@@ -616,29 +656,29 @@ impl FromCert for rsa::RsaPublicKey {
 }
 
 #[test]
-fn triple_des_is_read_in_old_mail_and_refused_in_new() {
+fn triple_des_is_refused_by_the_callers_clock_not_the_date_the_sender_writes() {
     let der = triple_des_envelope(&bob().cert().clone(), INNER);
+    // A `Date` of 2014 does not make it old mail.
     let old_head = format!(
         "From: {ALICE}\r\nTo: {BOB}\r\nSubject: Old\r\nDate: Mon, 3 Mar 2014 09:00:00 +0000\r\n"
     );
-    let opened = opened_by(
-        &pkcs7_message(&old_head, "enveloped-data", &der),
-        &[bob()],
-        &[],
-    );
-    assert_eq!(opened.encryption, Encryption::Decrypted);
-    assert_eq!(text_of(&opened), "Inside the envelope.\n");
-
-    let opened = opened_by(
-        &pkcs7_message(&head(), "enveloped-data", &der),
-        &[bob()],
-        &[],
-    );
+    let raw = pkcs7_message(&old_head, "enveloped-data", &der);
+    let opened = opened_by(&raw, &[bob()], &[]);
     let Encryption::Unreadable { why } = &opened.encryption else {
         panic!("{:?}", opened.encryption);
     };
     assert_eq!(why, &UnreadableReason::TripleDes);
     assert!(why.to_string().contains("triple DES"), "{why}");
+
+    // A caller opening an archive says so.
+    let identities = [bob()];
+    let opened = smime::open(
+        &raw,
+        &Keys::new(&identities, &[], &[], now()).with_allow_deprecated(true),
+    )
+    .unwrap();
+    assert_eq!(opened.encryption, Encryption::Decrypted);
+    assert_eq!(text_of(&opened), "Inside the envelope.\n");
 }
 
 /// AuthEnvelopedData with AES-128-GCM (RFC 5083, RFC 5084), built by hand.
@@ -744,7 +784,7 @@ fn an_identity_round_trips_through_pkcs12_and_a_wrong_password_is_named() {
     );
     assert_eq!(
         Identity::from_pkcs12(&file, "wrong").unwrap_err().kind(),
-        &ErrorKind::WrongPassword
+        ErrorKind::WrongPassword
     );
     assert!(Identity::from_pkcs12(b"not a pfx", "x").is_err());
     // What the keyring keeps reads back as the same key.
@@ -757,15 +797,15 @@ fn an_identity_round_trips_through_pkcs12_and_a_wrong_password_is_named() {
 #[test]
 fn a_key_that_is_not_the_certificates_is_refused() {
     let refused = Identity::new(bob().key().clone(), alice().cert().clone(), Vec::new());
-    assert_eq!(refused.unwrap_err().kind(), &ErrorKind::KeyCertMismatch);
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::KeyCertMismatch);
 }
 
 #[test]
 fn certificates_read_from_pem_and_der_alike() {
     let pem = format!(
         "{}{}",
-        alice().cert().clone().to_pem(),
-        pki().root.cert.to_pem()
+        alice().cert().clone().to_pem().unwrap(),
+        pki().root.cert.to_pem().unwrap()
     );
     let read = smime::read_certs(pem.as_bytes()).unwrap();
     assert_eq!(read, vec![alice().cert().clone(), pki().root.cert.clone()]);

@@ -3,21 +3,22 @@
 //!
 //! Only the content entity is signed or encrypted — its `Content-*` fields and body — never the
 //! message's own header. That is RFC 3156's design, and it is what lets a sender rewrite
-//! `Date` as the message leaves (`email_headers::date::replace`) without breaking the signature made when
-//! the user pressed Send.
+//! `Date` as the message leaves without breaking the signature made when the user pressed Send.
 //!
-//! An encrypted message's subject would otherwise travel in the clear, so it is carried inside
-//! the encrypted part as a protected header, with `...` outside (the header protection of RFC
-//! 9788, in its widely read "protected-headers=v1" form). `Date` is deliberately not among the
-//! protected fields: the outer one is replaced as the message leaves, and an inner copy would
-//! disagree with it.
+//! An encrypted message's subject would otherwise travel in the clear, so, while `Subject` is among
+//! the protected fields, it is carried inside the encrypted part as a protected header, with `...`
+//! outside (the header protection of RFC 9788, in its widely read "protected-headers=v1" form).
+//! `Date` is deliberately not among the protected fields: the outer one is replaced as the
+//! message leaves, and an inner copy would disagree with it.
 
 use super::Unlocking;
 use super::autocrypt::Header;
-use super::keys::{PublicKey, live, newest, timestamp};
+use super::keys::{PublicKey, timestamp};
 use super::rpgp::pgp_error;
+use super::standing;
 use crate::entity::{Entity, crlf, is_content_field};
-use crate::{Error, ErrorKind, Recipient, Result, Rng, Timestamp};
+use crate::time::unix_secs;
+use crate::{Error, ErrorKind, Recipient, Result, Rng};
 use email_headers::header::{field_name, fields};
 use pgp::composed::{
     ArmorOptions, DetachedSignature, MessageBuilder, SignedPublicKey, SignedPublicSubKey,
@@ -25,8 +26,9 @@ use pgp::composed::{
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, Subpacket, SubpacketData};
+use pgp::packet::{KeyFlags, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{KeyDetails, Password, SigningKey};
+use std::time::SystemTime;
 
 /// The fields copied into the encrypted part as protected headers unless [`Options`] names
 /// others (RFC 9788 header protection, in its widely read `protected-headers="v1"` form).
@@ -48,7 +50,7 @@ pub const PROTECTED_HEADERS: &[&str] = &[
 #[non_exhaustive]
 pub struct Options<'a> {
     /// What the MIME boundary opens with, before `-pgp-` and the random part. Cosmetic: it lets
-    /// a mail client's own token show in the raw message, and changes nothing else. Empty by
+    /// a mail program's own token show in the raw message, and changes nothing else. Empty by
     /// default.
     pub boundary_prefix: &'a str,
     /// The fields of the message that are copied inside the encrypted part, by name. Used by
@@ -121,7 +123,7 @@ fn split(frozen: &[u8]) -> Split<'_> {
 pub fn sign(
     message: &[u8],
     signer: &Unlocking,
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -147,7 +149,7 @@ pub fn sign(
 pub fn encrypt(
     message: &[u8],
     recipients: &[PublicKey],
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -161,7 +163,7 @@ pub fn sign_and_encrypt(
     message: &[u8],
     signer: &Unlocking,
     recipients: &[PublicKey],
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -172,7 +174,7 @@ fn seal(
     message: &[u8],
     signer: Option<&Unlocking>,
     recipients: &[PublicKey],
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -187,9 +189,14 @@ fn seal(
         parts.body,
         options.gossip,
         options.protected_headers,
-    );
+    )?;
     let armored = encrypt_armored(&inner, recipients, signer, now, rng)?;
-    Ok(encrypted(&parts.outer, &armored, &boundary))
+    // The outer subject is hidden only when the real one went inside.
+    let hides_subject = options
+        .protected_headers
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("Subject"));
+    Ok(encrypted(&parts.outer, &armored, &boundary, hides_subject))
 }
 
 /// A boundary no content will contain: 128 random bits, hex.
@@ -228,12 +235,12 @@ fn signed(outer: &[&[u8]], entity: &[u8], signature: &str, boundary: &str) -> Ve
     out
 }
 
-/// The multipart/encrypted message: the outer fields with the subject hidden, the version
-/// part, the OpenPGP message.
-fn encrypted(outer: &[&[u8]], armored: &str, boundary: &str) -> Vec<u8> {
+/// The multipart/encrypted message: the outer fields — with the subject hidden when
+/// `hides_subject`, because it travels inside — the version part, the OpenPGP message.
+fn encrypted(outer: &[&[u8]], armored: &str, boundary: &str, hides_subject: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for field in outer {
-        if field_name(field).eq_ignore_ascii_case(b"Subject") {
+        if hides_subject && field_name(field).eq_ignore_ascii_case(b"Subject") {
             out.extend_from_slice(b"Subject: ...\r\n");
         } else {
             out.extend_from_slice(field);
@@ -265,7 +272,7 @@ fn protected(
     body: &[u8],
     gossip: &[Header],
     protected_headers: &[&str],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut inner = Vec::new();
     for field in outer {
         if protected_headers
@@ -276,7 +283,7 @@ fn protected(
         }
     }
     for header in gossip {
-        inner.extend_from_slice(&header.to_gossip_field());
+        inner.extend_from_slice(&header.to_gossip_field()?);
     }
     let mut typed = false;
     for field in content {
@@ -299,11 +306,11 @@ fn protected(
     }
     inner.extend_from_slice(b"\r\n");
     inner.extend_from_slice(body);
-    crlf(&inner)
+    Ok(crlf(&inner))
 }
 
 /// The signature subpackets, with the creation time we were given rather than the clock's.
-fn subpackets(key: &dyn SigningKey, now: Timestamp) -> Result<SubpacketConfig> {
+fn subpackets(key: &dyn SigningKey, now: SystemTime) -> Result<SubpacketConfig> {
     let hashed = vec![
         Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint()))
             .map_err(pgp_error)?,
@@ -317,7 +324,12 @@ fn subpackets(key: &dyn SigningKey, now: Timestamp) -> Result<SubpacketConfig> {
 }
 
 /// A detached signature over `data`, armored.
-fn detached(data: &[u8], signer: &Unlocking, now: Timestamp, rng: &mut impl Rng) -> Result<String> {
+fn detached(
+    data: &[u8],
+    signer: &Unlocking,
+    now: SystemTime,
+    rng: &mut impl Rng,
+) -> Result<String> {
     unlocked(signer)?;
     let key = signing_key(signer)?;
     let password = Password::from(signer.passphrase().expose());
@@ -344,7 +356,7 @@ fn encrypt_armored(
     plaintext: &[u8],
     recipients: &[PublicKey],
     signer: Option<&Unlocking>,
-    now: Timestamp,
+    now: SystemTime,
     rng: &mut impl Rng,
 ) -> Result<String> {
     let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
@@ -397,27 +409,21 @@ fn unlocked(signer: &Unlocking) -> Result<()> {
 /// none and its algorithm can), otherwise the newest subkey flagged for signing.
 fn signing_key(signer: &Unlocking) -> Result<&dyn SigningKey> {
     let secret: &SignedSecretKey = &signer.key().inner;
-    let primary_flags = secret
-        .details
-        .users
-        .iter()
-        .filter_map(|user| newest(&user.signatures))
-        .map(|sig| sig.key_flags())
-        .next()
-        .unwrap_or_default();
-    let primary_signs = if primary_flags == KeyFlags::default() {
-        secret.primary_key.algorithm().can_sign()
-    } else {
-        primary_flags.sign()
-    };
-    if primary_signs {
+    if standing::primary_signs(&secret.details, secret.primary_key.algorithm().can_sign()) {
         return Ok(&secret.primary_key);
     }
     secret
         .secret_subkeys
         .iter()
         .rev()
-        .find(|sub| newest(&sub.signatures).is_some_and(|sig| sig.key_flags().sign()))
+        .find(|sub| {
+            standing::newest(
+                sub.signatures
+                    .iter()
+                    .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding)),
+            )
+            .is_some_and(|sig| sig.key_flags().sign())
+        })
         .map(|sub| &sub.key as &dyn SigningKey)
         .ok_or_else(|| {
             Error::new(ErrorKind::CannotSign {
@@ -432,35 +438,34 @@ pub(super) enum Target<'a> {
     Primary(&'a SignedPublicKey),
 }
 
-/// The part of `cert` to encrypt to at `now`: its newest live subkey flagged for encryption,
-/// or the primary key when it is flagged for encryption itself and no subkey is. Empty when
-/// nothing in it can be encrypted to.
-pub(super) fn encryption_keys(cert: &PublicKey, now: Timestamp) -> Vec<Target<'_>> {
+/// The part of `cert` to encrypt to at `now`: its newest subkey flagged for encryption that is
+/// neither expired nor revoked, or the primary key when it is flagged for encryption itself and
+/// no subkey is. Empty when nothing in it can be encrypted to, which includes a primary key that
+/// is itself expired or revoked: its subkeys are bound by it and go with it.
+pub(super) fn encryption_keys(cert: &PublicKey, now: SystemTime) -> Vec<Target<'_>> {
     let key = &cert.inner;
+    let now = unix_secs(now);
+    if standing::primary(key).problem(now).is_some() {
+        return Vec::new();
+    }
     let newest_sub = key
         .public_subkeys
         .iter()
-        .filter(|sub| live(sub, now))
+        .filter(|sub| standing::subkey(sub).problem(now).is_none())
         .filter(|sub| {
-            newest(&sub.signatures).is_some_and(|sig| {
-                let flags = sig.key_flags();
-                if flags == KeyFlags::default() {
-                    sub.key.algorithm().can_encrypt()
-                } else {
-                    flags.encrypt_comms() || flags.encrypt_storage()
-                }
-            })
+            let flags = standing::subkey_flags(sub);
+            if flags == KeyFlags::default() {
+                sub.key.algorithm().can_encrypt()
+            } else {
+                flags.encrypt_comms() || flags.encrypt_storage()
+            }
         })
         .max_by_key(|sub| sub.key.created_at().as_secs());
     if let Some(sub) = newest_sub {
         return vec![Target::Sub(sub)];
     }
-    let primary_encrypts = key
-        .details
-        .users
-        .iter()
-        .filter_map(|user| newest(&user.signatures))
-        .any(|sig| sig.key_flags().encrypt_comms() || sig.key_flags().encrypt_storage());
+    let flags = standing::primary_flags(&key.details);
+    let primary_encrypts = flags.encrypt_comms() || flags.encrypt_storage();
     if primary_encrypts && key.primary_key.algorithm().can_encrypt() {
         vec![Target::Primary(key)]
     } else {

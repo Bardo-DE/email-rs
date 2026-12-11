@@ -16,7 +16,7 @@
 //! recipients (an elliptic-curve certificate can sign and be verified, but mail cannot be
 //! encrypted to it or decrypted by it here), RSASSA-PSS signatures, and header protection
 //! (RFC 8551 §3.1's wrapped `message/rfc822`): the subject of an encrypted message travels in
-//! the clear, as every S/MIME client has always sent it.
+//! the clear, as every S/MIME program has always sent it.
 
 // The certificate's name is a plain value, there with no format on. Everything else needs the
 // `smime` feature.
@@ -54,13 +54,13 @@ pub use fingerprint::Fingerprint;
 #[cfg(feature = "smime")]
 pub use keys::{Identity, KeyAlgorithm, PrivateKey};
 #[cfg(feature = "smime")]
-pub use open::{Keys, Opened, RecipientId, Signer, open, open_with, recipients};
+pub use open::{Keys, Opened, RecipientId, Signer, open, open_with, recipients, recipients_with};
 #[cfg(feature = "smime")]
 pub use seal::{Options, encrypt, sign, sign_and_encrypt};
 #[cfg(feature = "smime")]
 pub use verdict::{
-    BadSignature, CertProblem, Encryption, MalformedSignature, ObjectIdentifier, UnreadableReason,
-    Verification,
+    BadSignature, CertificateProblem, Encryption, MalformedSignature, ObjectIdentifier,
+    UnreadableReason, Verification,
 };
 
 #[cfg(feature = "smime")]

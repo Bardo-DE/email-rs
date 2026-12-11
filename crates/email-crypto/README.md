@@ -3,7 +3,7 @@
 OpenPGP (RFC 9580) with PGP/MIME (RFC 3156), S/MIME 4.0 (RFC 8551), and the Verified Mark
 Certificate check behind BIMI logos, for email. Sans-I/O: bytes in, values out. Nothing here
 opens a socket, reads a file or asks the clock; the random number generator and every instant
-are arguments.
+(a `std::time::SystemTime`) are arguments.
 
 A message is built and parsed with the mail library of your choice (it reads and writes the
 header block through [`email-headers`](https://crates.io/crates/email-headers)); this
@@ -15,11 +15,11 @@ about a failure are the caller's.
 ```rust
 # #[cfg(feature = "openpgp")]
 # fn main() -> email_crypto::Result<()> {
-use email_crypto::Timestamp;
 use email_crypto::openpgp::{self, Keys, Options, Unlocking, Verification};
 use rand::rngs::OsRng;
+use std::time::SystemTime;
 
-let now = Timestamp::now();
+let now = SystemTime::now();
 let key = openpgp::generate("Ada <ada@example.org>", now, &mut OsRng)?;
 let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
                 Message-ID: <1@example.org>\r\nMIME-Version: 1.0\r\n\
@@ -28,7 +28,7 @@ let message = b"From: ada@example.org\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
 let signer = Unlocking::new(key.clone(), "");
 let signed = openpgp::sign(message, &signer, now, &Options::default(), &mut OsRng)?;
 
-let keys = Keys::new(vec![key.public()], vec![]);
+let keys = Keys::new(vec![key.public()], vec![], now);
 let opened = openpgp::open(&signed, &keys).expect("a PGP/MIME message");
 assert!(matches!(opened.verification, Verification::Good { .. }));
 assert!(opened.verification.to_string().starts_with("good signature from key"));
@@ -58,8 +58,26 @@ uses. With none on, the plain types a program keeps are still there: `openpgp::F
 
 Every parser takes bytes a stranger may have sent. Sizes, part counts, key and certificate
 counts, RSA modulus sizes and PKCS#12 key-derivation work are bounded by [`Limits`], whose
-defaults suit real mail; the `*_with` functions take another. Nesting depth is fixed. No parser
-panics: a failure is an [`Error`] whose `kind()` a caller can branch on.
+defaults suit real mail; the `*_with` functions take another. That includes the size of what a
+message decrypts to (`max_output`, so a small ciphertext of compressible content cannot fill
+memory) and the number of elements in BER (`max_nodes`). PKCS#12 key-derivation work is counted
+over the whole file. Nesting depth is fixed. No parser panics: a failure is an [`Error`] whose
+`kind()` a caller can branch on.
+
+## What a verdict says
+
+The caller's clock is the only clock. `Keys::now` is the instant keys and certificates are
+checked at, and the instant the cutoffs for SHA-1 signatures and triple DES are compared with;
+a date the message states never changes a check. For OpenPGP that is the signature's type
+(binary or text document), creation and expiry, and the signing key's validity, expiry,
+revocation and flags (RFC 9580 sections 5.2.3 and 10.1), for the primary key and the subkey. For
+S/MIME it is the certificate path (RFC 5280 section 6), with the `signingTime` attribute
+reported as `claimed_signing_time`: the signer's own claim, to show and not to trust. SHA-1 and
+triple DES are read for old mail only when `smime::Keys::allow_deprecated` is set.
+
+Headers carried inside a signed or encrypted entity (RFC 9788) replace the outer `From`, `To`
+and `Reply-To` only under a good signature that covers that entity. Otherwise the outer ones
+stay, and the inner ones are listed apart as `protected_headers`.
 
 ## Secrets
 

@@ -5,28 +5,29 @@
 //! revocation — nothing here fetches a CRL or asks an OCSP responder, so a revoked certificate
 //! whose chain is otherwise sound is believed. No name or policy constraints.
 
-use super::CertProblem;
+use super::CertificateProblem;
 use super::cert::Certificate;
 use super::sign::issued;
-use jiff::Timestamp;
+use std::time::SystemTime;
 
 /// The longest chain followed. Real ones are three or four long.
 const MAX_CHAIN: usize = 8;
 
-/// What is wrong with `signer` as the certificate behind a signature checked for `at`, from the
-/// address `from`: empty when nothing is.
+/// What is wrong with `signer` as the certificate behind a signature checked at `at`, from the
+/// address `from`: empty when nothing is. `at` is the caller's clock: a date the signature or the
+/// message states for itself is the signer's to choose, and checks nothing.
 ///
 /// Issuers are looked for among `anchors` first, then in `pool` — the certificates the message
-/// carried and those the client holds. A certificate that is itself an anchor needs no issuer.
+/// carried and those the caller holds. A certificate that is itself an anchor needs no issuer.
 pub(crate) fn problems(
     signer: &Certificate,
     pool: &[Certificate],
     anchors: &[Certificate],
-    at: Timestamp,
+    at: SystemTime,
     from: Option<&str>,
-) -> Vec<CertProblem> {
+) -> Vec<CertificateProblem> {
     let mut out = Vec::new();
-    let mut note = |problem: CertProblem| {
+    let mut note = |problem: CertificateProblem| {
         if !out.contains(&problem) {
             out.push(problem);
         }
@@ -35,14 +36,14 @@ pub(crate) fn problems(
         note(problem);
     }
     if !signer.may_sign_mail() {
-        note(CertProblem::NotForEmail);
+        note(CertificateProblem::NotForEmail);
     }
     match from {
         Some(from) if signer.is_for(from) => {}
-        Some(from) => note(CertProblem::NotFrom {
+        Some(from) => note(CertificateProblem::NotFrom {
             from: from.trim().to_owned(),
         }),
-        None => note(CertProblem::NotFrom {
+        None => note(CertificateProblem::NotFrom {
             from: String::new(),
         }),
     }
@@ -54,19 +55,19 @@ pub(crate) fn problems(
                 }
             }
         }
-        None => note(CertProblem::Untrusted),
+        None => note(CertificateProblem::Untrusted),
     }
     out
 }
 
 /// The certificate's dates against `at`.
-fn dated(cert: &Certificate, at: Timestamp) -> Option<CertProblem> {
+fn dated(cert: &Certificate, at: SystemTime) -> Option<CertificateProblem> {
     if at > cert.not_after() {
-        Some(CertProblem::Expired {
+        Some(CertificateProblem::Expired {
             not_after: cert.not_after(),
         })
     } else if at < cert.not_before() {
-        Some(CertProblem::NotYetValid {
+        Some(CertificateProblem::NotYetValid {
             not_before: cert.not_before(),
         })
     } else {

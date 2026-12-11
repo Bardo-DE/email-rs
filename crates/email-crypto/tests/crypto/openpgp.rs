@@ -5,22 +5,18 @@
 //! are the same on every run and nothing secret sits in the repository pretending to be test data.
 
 use crate::read::parse;
-use email_crypto::openpgp::autocrypt::{self, Header, PreferEncrypt};
+use email_crypto::openpgp::autocrypt::{Header, PreferEncrypt};
 use email_crypto::openpgp::{
-    self, Encryption, Key, Keys, Options, PublicKey, SecretKey, Unlocking, Verification, wkd,
+    self, Encryption, Keys, Options, PublicKey, SecretKey, Transferable, Unlocking, Verification,
+    wkd,
 };
 use email_crypto::{Coverage, ErrorKind, Result, Rng};
-use email_headers::date::replace as restamp;
-use jiff::Timestamp;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use std::time::SystemTime;
 
-fn at() -> Timestamp {
-    jiff::civil::date(2026, 9, 24)
-        .at(17, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .unwrap()
-        .timestamp()
+fn at() -> SystemTime {
+    email_crypto::testing::smime::now()
 }
 
 fn rng(seed: u64) -> StdRng {
@@ -52,12 +48,12 @@ fn open_key(key: &SecretKey) -> Unlocking {
 
 /// Keys that check signatures by `signer` and decrypt nothing.
 fn verifying(signer: &SecretKey) -> Keys {
-    Keys::new(vec![signer.public()], Vec::new())
+    Keys::new(vec![signer.public()], Vec::new(), at())
 }
 
 /// Keys that decrypt with `reader`'s and check no signature.
 fn decrypting(reader: &SecretKey) -> Keys {
-    Keys::new(Vec::new(), vec![open_key(reader)])
+    Keys::new(Vec::new(), vec![open_key(reader)], at())
 }
 
 /// What a test asks of the three sending functions: which one, and what it is given.
@@ -100,6 +96,12 @@ fn seal(frozen: &[u8], how: &Sealing<'_>, rng: &mut impl Rng) -> Result<Vec<u8>>
     }
 }
 
+/// `raw` with `field` added as the last field of its header block.
+fn with_field(raw: &[u8], field: &[u8]) -> Vec<u8> {
+    let (head, rest) = email_headers::header::split_head(raw);
+    [head, field, rest].concat()
+}
+
 fn text_of(message: &[u8]) -> String {
     parse(message).unwrap().text.unwrap_or_default()
 }
@@ -119,20 +121,23 @@ fn a_generated_key_exports_and_imports_as_itself() {
     let armored = public.to_armored_string().unwrap();
     assert!(armored.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
     match openpgp::read_keys(armored.as_bytes()).unwrap().as_slice() {
-        [Key::Public(back)] => assert_eq!(back.fingerprint(), mine.fingerprint()),
+        [Transferable::Public(back)] => assert_eq!(back.fingerprint(), mine.fingerprint()),
         other => panic!("{other:?}"),
     }
     let secret = mine.to_armored_string().unwrap();
     assert!(secret.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
     assert_eq!(
-        SecretKey::from_armored_str(&secret).unwrap().fingerprint(),
+        secret.parse::<SecretKey>().unwrap().fingerprint(),
         mine.fingerprint()
     );
     // The binary form the store keeps reads back to the same key.
-    assert_eq!(PublicKey::from_bytes(&public.to_bytes()).unwrap(), public);
+    assert_eq!(
+        PublicKey::try_from(public.to_bytes().unwrap().as_slice()).unwrap(),
+        public
+    );
     assert_eq!(public.fingerprint(), mine.fingerprint());
     assert_eq!(public.key_ids()[0], mine.fingerprint().key_id());
-    assert!(!public.to_bytes().is_empty());
+    assert!(!public.to_bytes().unwrap().is_empty());
 }
 
 #[test]
@@ -141,14 +146,18 @@ fn a_keyring_file_of_several_blocks_reads_every_key() {
     let file = format!(
         "exported by hand\n{}\n{}",
         a.public().to_armored_string().unwrap(),
-        b.to_armored_string().unwrap()
+        b.to_armored_string().unwrap().as_str()
     );
     let keys = openpgp::read_keys(file.as_bytes()).unwrap();
     assert_eq!(keys.len(), 2);
-    assert!(matches!(&keys[0], Key::Public(k) if k.fingerprint() == a.fingerprint()));
-    assert!(matches!(&keys[1], Key::Secret(k) if k.fingerprint() == b.fingerprint()));
+    assert!(matches!(&keys[0], Transferable::Public(k) if k.fingerprint() == a.fingerprint()));
+    assert!(matches!(&keys[1], Transferable::Secret(k) if k.fingerprint() == b.fingerprint()));
     // The binary keyring GnuPG writes is the same keys without the armor.
-    let binary = [a.public().to_bytes(), b.public().to_bytes()].concat();
+    let binary = [
+        a.public().to_bytes().unwrap(),
+        b.public().to_bytes().unwrap(),
+    ]
+    .concat();
     assert_eq!(openpgp::read_keys(&binary).unwrap().len(), 2);
     assert!(openpgp::read_keys(b"not a key").is_err());
 }
@@ -216,7 +225,7 @@ fn a_signed_message_is_pgp_mime_with_the_content_as_its_first_part() {
 }
 
 #[test]
-fn restamping_the_date_after_signing_leaves_the_signature_good() {
+fn changing_the_date_after_signing_leaves_the_signature_good() {
     // The order the outbox runs them in: signed when Send is pressed, `Date` replaced as the
     // message leaves. The signature covers the content entity only, so the
     // header may change under it.
@@ -228,12 +237,14 @@ fn restamping_the_date_after_signing_leaves_the_signature_good() {
         &mut rng(9),
     )
     .unwrap();
-    let leaving = jiff::civil::date(2026, 9, 25)
-        .at(9, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+    let leaving = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_326_800);
+    let stamped = String::from_utf8(sealed.clone())
         .unwrap()
-        .timestamp();
-    let stamped = restamp(&sealed, leaving);
+        .replace(
+            "Date: Thu, 24 Sep 2026 17:00:00 +0000",
+            "Date: Fri, 25 Sep 2026 09:00:00 +0000",
+        )
+        .into_bytes();
     assert_ne!(stamped, sealed, "the restamp changed the bytes");
     assert_eq!(parse(&stamped).unwrap().date, Some(leaving));
     let opened = openpgp::open(&stamped, &verifying(&me)).unwrap();
@@ -310,7 +321,7 @@ fn an_encrypted_message_round_trips_through_build_and_parse_with_its_subject_pro
 
     // Both the recipient and the sender (the Sent copy) can read it.
     for reader in [&bea, &me] {
-        let keys = Keys::new(vec![me.public()], vec![open_key(reader)]);
+        let keys = Keys::new(vec![me.public()], vec![open_key(reader)], at());
         let recipients = openpgp::recipients(&sealed).unwrap();
         assert!(
             reader
@@ -370,7 +381,11 @@ fn a_locked_key_needs_its_passphrase_to_decrypt() {
     let with = |passphrase: &str| {
         openpgp::open(
             &sealed,
-            &Keys::new(Vec::new(), vec![Unlocking::new(mine.clone(), passphrase)]),
+            &Keys::new(
+                Vec::new(),
+                vec![Unlocking::new(mine.clone(), passphrase)],
+                at(),
+            ),
         )
         .unwrap()
     };
@@ -396,7 +411,7 @@ fn a_locked_key_needs_its_passphrase_to_decrypt() {
     );
     assert_eq!(
         refused.unwrap_err().kind(),
-        &ErrorKind::KeyLocked {
+        ErrorKind::KeyLocked {
             fingerprint: mine.fingerprint()
         }
     );
@@ -451,7 +466,13 @@ fn a_signed_part_beside_an_unsigned_footer_covers_only_part() {
 
 #[test]
 fn a_plain_message_carries_no_openpgp() {
-    assert_eq!(openpgp::open(&built("Hi", "plain"), &Keys::default()), None);
+    assert_eq!(
+        openpgp::open(
+            &built("Hi", "plain"),
+            &Keys::new(Vec::new(), Vec::new(), at())
+        ),
+        None
+    );
     assert_eq!(openpgp::recipients(&built("Hi", "plain")), None);
 }
 
@@ -488,14 +509,14 @@ fn inline_pgp_in_a_plain_text_body_is_read() {
 fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
     let me = key("me", 29).public();
     let header = Header::new("me@example.test", PreferEncrypt::Mutual, me.clone());
-    let field = header.to_field();
+    let field = header.to_field().unwrap();
     let text = String::from_utf8(field.clone()).unwrap();
     assert!(
         text.starts_with("Autocrypt: addr=me@example.test; prefer-encrypt=mutual; keydata=\r\n ")
     );
     assert!(text.lines().all(|line| line.len() <= 78), "folded: {text}");
 
-    let with = autocrypt::with_field(&built("Hi", "hello"), &field);
+    let with = with_field(&built("Hi", "hello"), &field);
     let found = Header::from_message(&with, "Me@Example.TEST").unwrap();
     assert_eq!(found.key.fingerprint(), me.fingerprint());
     assert_eq!(found.prefer_encrypt, PreferEncrypt::Mutual);
@@ -509,7 +530,7 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
     // From someone else: a header for another address speaks for nobody.
     assert_eq!(Header::from_message(&with, "mallory@example.test"), None);
     // Two headers: ambiguous, so neither.
-    let twice = autocrypt::with_field(&with, &field);
+    let twice = with_field(&with, &field);
     assert_eq!(Header::from_message(&twice, "me@example.test"), None);
     // An unknown critical attribute makes it unusable; an underscore one is ignored.
     let critical = String::from_utf8(field.clone())
@@ -517,7 +538,7 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
         .replace("prefer-encrypt=mutual", "future=1");
     assert_eq!(
         Header::from_message(
-            &autocrypt::with_field(&built("Hi", "x"), critical.as_bytes()),
+            &with_field(&built("Hi", "x"), critical.as_bytes()),
             "me@example.test"
         ),
         None
@@ -526,7 +547,7 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
         .unwrap()
         .replace("prefer-encrypt=mutual", "_future=1");
     let read = Header::from_message(
-        &autocrypt::with_field(&built("Hi", "x"), optional.as_bytes()),
+        &with_field(&built("Hi", "x"), optional.as_bytes()),
         "me@example.test",
     )
     .unwrap();
@@ -584,11 +605,15 @@ fn gossip_travels_inside_the_encryption_and_is_taken_off_what_is_shown() {
 #[test]
 fn a_directory_answer_yields_only_the_key_for_the_address_asked() {
     let (joe, other) = (key("joe", 34), key("other", 35));
-    let answer = [other.public().to_bytes(), joe.public().to_bytes()].concat();
+    let answer = [
+        other.public().to_bytes().unwrap(),
+        joe.public().to_bytes().unwrap(),
+    ]
+    .concat();
     let found = wkd::key_for_address(&answer, "Joe@Example.TEST").unwrap();
     assert_eq!(found.fingerprint(), joe.fingerprint());
     assert_eq!(
-        wkd::key_for_address(&other.public().to_bytes(), "joe@example.test"),
+        wkd::key_for_address(&other.public().to_bytes().unwrap(), "joe@example.test"),
         None
     );
     assert_eq!(
@@ -606,5 +631,5 @@ fn encrypting_needs_a_key_to_encrypt_to() {
         &Options::default(),
         &mut rng(36),
     );
-    assert_eq!(refused.unwrap_err().kind(), &ErrorKind::NoRecipients);
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::NoRecipients);
 }

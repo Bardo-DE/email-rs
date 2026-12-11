@@ -8,13 +8,12 @@
 use crate::smime::{Certificate, Identity, PrivateKey};
 use der::asn1::{Ia5String, OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
-use jiff::Timestamp;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use spki::SubjectPublicKeyInfoOwned;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
@@ -27,27 +26,28 @@ pub const EMAIL_PROTECTION: const_oid::ObjectIdentifier =
 pub const SERVER_AUTH: const_oid::ObjectIdentifier =
     const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
 
-pub fn at(y: i16, m: i8, d: i8) -> Timestamp {
-    jiff::civil::date(y, m, d)
-        .at(12, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .unwrap()
-        .timestamp()
+/// Noon UTC on that date.
+pub fn at(y: i16, m: i8, d: i8) -> SystemTime {
+    crate::time::from_civil(i64::from(y), i64::from(m), i64::from(d), 12)
 }
 
 /// The instant tests read and send mail at.
-pub fn now() -> Timestamp {
+pub fn now() -> SystemTime {
     at(2026, 9, 24)
 }
 
-fn time(when: Timestamp) -> Time {
+fn time(when: SystemTime) -> Time {
     Time::UtcTime(
-        der::asn1::UtcTime::from_unix_duration(Duration::from_secs(when.as_second() as u64))
-            .unwrap(),
+        der::asn1::UtcTime::from_unix_duration(Duration::from_secs(
+            when.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        ))
+        .unwrap(),
     )
 }
 
-fn validity(from: Timestamp, to: Timestamp) -> Validity {
+fn validity(from: SystemTime, to: SystemTime) -> Validity {
     Validity {
         not_before: time(from),
         not_after: time(to),
@@ -55,7 +55,7 @@ fn validity(from: Timestamp, to: Timestamp) -> Validity {
 }
 
 fn cert_of(built: x509_cert::Certificate) -> Certificate {
-    Certificate::from_der(&built.to_der().unwrap()).unwrap()
+    Certificate::try_from(built.to_der().unwrap().as_slice()).unwrap()
 }
 
 /// A certification authority: its certificate and its signing key.
@@ -156,7 +156,7 @@ pub struct Person<'a> {
     pub name: &'a str,
     /// The addresses in its subject alternative name.
     pub emails: &'a [&'a str],
-    pub valid: (Timestamp, Timestamp),
+    pub valid: (SystemTime, SystemTime),
     /// Its extended key usage; `None` for none stated.
     pub purposes: Option<Vec<const_oid::ObjectIdentifier>>,
     pub serial: u32,
@@ -211,7 +211,7 @@ pub fn identity(pki: &Pki, person: &Person<'_>) -> Identity {
     }
     let cert = cert_of(builder.build::<p256::ecdsa::DerSignature>().unwrap());
     Identity::new(
-        PrivateKey::from_rsa(key),
+        PrivateKey::from_rsa(key).unwrap(),
         cert,
         vec![pki.intermediate.cert.clone(), pki.root.cert.clone()],
     )

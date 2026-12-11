@@ -24,6 +24,8 @@ mod rpgp;
 #[cfg(feature = "openpgp")]
 mod seal;
 #[cfg(feature = "openpgp")]
+mod standing;
+#[cfg(feature = "openpgp")]
 mod unlocking;
 #[cfg(feature = "openpgp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "openpgp")))]
@@ -31,9 +33,12 @@ pub mod wkd;
 
 pub use identifier::{Fingerprint, KeyId};
 #[cfg(feature = "openpgp")]
-pub use keys::{Key, PublicKey, SecretKey, generate, read_keys, read_keys_with};
+pub use keys::{PublicKey, SecretKey, Transferable, generate, read_keys, read_keys_with};
 #[cfg(feature = "openpgp")]
-pub use open::{Encryption, Opened, UnreadableReason, Verification, open, open_with, recipients};
+pub use open::{
+    Encryption, Opened, SignatureProblem, UnreadableReason, Verification, open, open_with,
+    recipients, recipients_with,
+};
 #[cfg(feature = "openpgp")]
 pub use seal::{Options, PROTECTED_HEADERS, encrypt, sign, sign_and_encrypt};
 #[cfg(feature = "openpgp")]

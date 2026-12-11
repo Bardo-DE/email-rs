@@ -18,7 +18,8 @@ use super::keys::Identity;
 use super::sign::DigestAlg;
 use super::smime_error;
 use crate::entity::{Entity, crlf, is_content_field};
-use crate::{Error, ErrorKind, Recipient, Result, Rng, Timestamp};
+use crate::time::unix_secs;
+use crate::{Error, ErrorKind, Recipient, Result, Rng};
 use cms::builder::{
     ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyEncryptionInfo,
     KeyTransRecipientInfoBuilder,
@@ -32,6 +33,7 @@ use cms::signed_data::{
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
 use email_headers::header::{field_name, fields};
+use std::time::SystemTime;
 use x509_cert::attr::Attribute;
 
 /// What else shapes a message made by [`sign`] or [`sign_and_encrypt`]. Build one with
@@ -40,7 +42,7 @@ use x509_cert::attr::Attribute;
 #[non_exhaustive]
 pub struct Options<'a> {
     /// What the MIME boundary of a `multipart/signed` opens with, before `-smime-` and the
-    /// random part. Cosmetic: it lets a mail client's own token show in the raw message, and
+    /// random part. Cosmetic: it lets a mail program's own token show in the raw message, and
     /// changes nothing else. Empty by default.
     pub boundary_prefix: &'a str,
 }
@@ -82,7 +84,7 @@ fn finish(outer: &[u8], entity: &[u8]) -> Vec<u8> {
 pub fn sign(
     message: &[u8],
     signer: &Identity,
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -96,10 +98,19 @@ pub fn sign(
 /// sent copy can be read.
 ///
 /// Fails with [`ErrorKind::NoRecipients`] for none, and [`ErrorKind::CannotEncryptTo`] naming a
-/// certificate with no RSA key.
-pub fn encrypt(message: &[u8], recipients: &[Certificate], rng: &mut impl Rng) -> Result<Vec<u8>> {
+/// certificate that cannot be encrypted to at `now`: it has no RSA key, its key usage or extended
+/// key usage rules out mail encryption ([`Certificate::can_encrypt`]), or `now` is outside its
+/// validity. `options` is as for [`sign`]; the boundary prefix is not used, since an encrypted
+/// message has no MIME boundary.
+pub fn encrypt(
+    message: &[u8],
+    recipients: &[Certificate],
+    now: SystemTime,
+    _options: &Options<'_>,
+    rng: &mut impl Rng,
+) -> Result<Vec<u8>> {
     let (outer, entity) = split(message);
-    let entity = enveloped(&entity, recipients, rng)?;
+    let entity = enveloped(&entity, recipients, now, rng)?;
     Ok(finish(&outer, &entity))
 }
 
@@ -109,13 +120,13 @@ pub fn sign_and_encrypt(
     message: &[u8],
     signer: &Identity,
     recipients: &[Certificate],
-    now: Timestamp,
+    now: SystemTime,
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
     let (outer, entity) = split(message);
     let entity = signed(&entity, signer, now, options.boundary_prefix, rng)?;
-    let entity = enveloped(&entity, recipients, rng)?;
+    let entity = enveloped(&entity, recipients, now, rng)?;
     Ok(finish(&outer, &entity))
 }
 
@@ -146,7 +157,7 @@ fn base64_lines(bytes: &[u8]) -> Vec<u8> {
 fn signed(
     entity: &[u8],
     signer: &Identity,
-    now: Timestamp,
+    now: SystemTime,
     boundary_prefix: &str,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
@@ -188,7 +199,7 @@ fn any<T: Encode>(value: &T) -> Result<Any> {
     Any::from_der(&der).map_err(|e| smime_error("an attribute", e))
 }
 
-/// The S/MIME capabilities attribute (RFC 8551 §2.5.2): what this client reads, strongest first,
+/// The S/MIME capabilities attribute (RFC 8551 §2.5.2): what this crate reads, strongest first,
 /// so a correspondent replying encrypted picks something it can open.
 fn capabilities() -> Result<Any> {
     let preferred: Vec<spki::AlgorithmIdentifierOwned> = [
@@ -211,10 +222,10 @@ fn signed_data(
     entity: &[u8],
     signer: &Identity,
     digest: DigestAlg,
-    now: Timestamp,
+    now: SystemTime,
 ) -> Result<Vec<u8>> {
     let content_digest = digest.hash(entity);
-    let since = std::time::Duration::from_secs(u64::try_from(now.as_second()).unwrap_or(0));
+    let since = std::time::Duration::from_secs(unix_secs(now));
     // UTCTime through 2049, GeneralizedTime after (RFC 5652 §11.3).
     let time = match der::asn1::UtcTime::from_unix_duration(since) {
         Ok(utc) => x509_cert::time::Time::UtcTime(utc),
@@ -284,9 +295,35 @@ fn wrap<T: Encode>(kind: const_oid::ObjectIdentifier, value: &T) -> Result<Vec<u
 }
 
 /// The `application/pkcs7-mime` enveloped-data entity holding `entity`.
-fn enveloped(entity: &[u8], recipients: &[Certificate], rng: &mut impl Rng) -> Result<Vec<u8>> {
+fn enveloped(
+    entity: &[u8],
+    recipients: &[Certificate],
+    now: SystemTime,
+    rng: &mut impl Rng,
+) -> Result<Vec<u8>> {
     if recipients.is_empty() {
         return Err(Error::new(ErrorKind::NoRecipients));
+    }
+    for cert in recipients {
+        let refused = |why: &str| {
+            Error::with_source(
+                ErrorKind::CannotEncryptTo {
+                    recipient: Recipient::Smime(cert.fingerprint()),
+                },
+                format!("the certificate for {}: {why}", cert.emails().join(", ")),
+            )
+        };
+        if !cert.can_encrypt() {
+            return Err(refused(
+                "it has no RSA key, or its key usage or extended key usage rules out encrypting mail",
+            ));
+        }
+        if now < cert.not_before() {
+            return Err(refused("it is not valid yet"));
+        }
+        if now > cert.not_after() {
+            return Err(refused("it has expired"));
+        }
     }
     // Each recipient needs its own draw from the generator for its key wrapping, and the builder
     // holds each one's until it is built; the content key and IV come from `rng` itself.

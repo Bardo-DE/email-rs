@@ -257,6 +257,68 @@ pub(crate) fn parts<'a>(body: &'a [u8], boundary: &str, max: usize) -> Vec<&'a [
     out
 }
 
+/// The message to show, and the header fields its content carried itself.
+pub(crate) struct Shown {
+    pub message: Vec<u8>,
+    /// Each field, as its name and its unfolded value.
+    pub protected: Vec<(String, String)>,
+}
+
+/// The message to show: the outer header's own fields, then the content `entity` under them.
+///
+/// A field the content entity carries (a protected header) replaces the outer one of the same
+/// name only when `authenticated` — a good signature covers `entity` — or when it is `Subject`,
+/// which names nobody and is what the outer header hides on purpose. Without a signature the
+/// encryptor could be anyone holding the recipient's public key, so an inner `From`, `To` or
+/// `Reply-To` is only reported in [`Shown::protected`] and the outer ones stay. `Content-*` and
+/// `MIME-Version` always come from the entity: they describe it. `Autocrypt-Gossip` is for the
+/// program, not the reader, and is left out of both.
+pub(crate) fn shown(outer_head: &[u8], entity: &[u8], authenticated: bool) -> Shown {
+    let inner = Entity::of(entity);
+    let inner_fields: Vec<&[u8]> = fields(inner.head)
+        .into_iter()
+        .filter(|field| !is_named(field, "Autocrypt-Gossip"))
+        .collect();
+    let replaces =
+        |field: &[u8]| is_content_field(field) || authenticated || is_named(field, "Subject");
+    let carried: Vec<&[u8]> = inner_fields
+        .iter()
+        .copied()
+        .filter(|&field| replaces(field))
+        .map(field_name)
+        .collect();
+    let mut out = Vec::with_capacity(outer_head.len() + entity.len() + 32);
+    for field in fields(outer_head) {
+        let name = field_name(field);
+        if is_content_field(field) || carried.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.extend_from_slice(field);
+    }
+    out.extend_from_slice(b"MIME-Version: 1.0\r\n");
+    for &field in &inner_fields {
+        if replaces(field) {
+            out.extend_from_slice(field);
+        }
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(inner.body);
+    let protected = inner_fields
+        .iter()
+        .filter(|&&field| !is_content_field(field))
+        .map(|&field| {
+            (
+                String::from_utf8_lossy(field_name(field)).into_owned(),
+                field_value(field),
+            )
+        })
+        .collect();
+    Shown {
+        message: out,
+        protected,
+    }
+}
+
 /// `bytes` with every line ending a CRLF: the canonical form RFC 3156 signs.
 pub(crate) fn crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 40);

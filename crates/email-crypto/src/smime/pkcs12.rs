@@ -1,5 +1,5 @@
 //! PKCS#12 (RFC 7292) identity files: a private key and its certificate chain under a password,
-//! as certificate authorities and other clients export them.
+//! as certificate authorities and other programs export them.
 //!
 //! Reading takes what current exporters write — PBES2 with PBKDF2 and AES (RFC 8018), an
 //! HMAC-SHA-256 or HMAC-SHA-1 integrity check — and the triple-DES key encryption older ones
@@ -12,8 +12,7 @@ use super::asn1::{self, CertBag, SafeBag};
 use super::ber::{self, Implicit};
 use super::cert::Certificate;
 use super::keys::{Identity, PrivateKey};
-use super::smime_error;
-use crate::{Error, ErrorKind, Format, Limits, Passphrase, Result, Rng};
+use crate::{Error, ErrorKind, Format, Limit, Limits, Passphrase, Result, Rng};
 use cms::content_info::ContentInfo;
 use cms::encrypted_data::EncryptedData;
 use der::asn1::{OctetString, SetOfVec};
@@ -26,6 +25,35 @@ use spki::AlgorithmIdentifierOwned;
 use x509_cert::attr::Attribute;
 use zeroize::Zeroizing;
 
+/// A failure in a PKCS#12 file, with what it was.
+fn pkcs12_error(what: &str, e: impl std::fmt::Display) -> Error {
+    Error::malformed(Format::Pkcs12, format!("{what}: {e}"))
+}
+
+/// The key-derivation work a file may ask for, all of it together: each derivation takes its
+/// iterations out of what [`Limits::max_kdf_iterations`] allows, so a file of many small
+/// requests is held to the same total as one large one.
+struct Work {
+    remaining: u32,
+}
+
+impl Work {
+    fn new(limits: &Limits) -> Work {
+        Work {
+            remaining: limits.max_kdf_iterations,
+        }
+    }
+
+    /// Take `derivations` runs of `iterations` iterations out of what is left, or refuse.
+    fn spend(&mut self, iterations: u32, derivations: u32) -> Result<()> {
+        self.remaining = iterations
+            .checked_mul(derivations)
+            .and_then(|cost| self.remaining.checked_sub(cost))
+            .ok_or_else(|| Error::limit(Limit::KdfIterations))?;
+        Ok(())
+    }
+}
+
 /// The iteration count written: the key derivation's work factor. Well above what exporters
 /// use by default, and still a fraction of a second.
 const ITERATIONS: u32 = 100_000;
@@ -36,8 +64,8 @@ impl Identity {
     ///
     /// [`ErrorKind::WrongPassword`] when the password does not open it;
     /// [`ErrorKind::Unsupported`] naming the algorithm when it is one this crate does not read;
-    /// [`ErrorKind::LimitExceeded`] when the file asks for more key-derivation work than
-    /// [`Limits::default`] allows. See [`Identity::from_pkcs12_with`].
+    /// [`ErrorKind::LimitExceeded`] when the file asks for more key-derivation work, all of it
+    /// together, than [`Limits::default`] allows. See [`Identity::from_pkcs12_with`].
     pub fn from_pkcs12(bytes: &[u8], password: impl Into<Passphrase>) -> Result<Identity> {
         Identity::from_pkcs12_with(bytes, password, &Limits::default())
     }
@@ -68,45 +96,50 @@ impl Identity {
 
 fn read(bytes: &[u8], password: &str, limits: &Limits) -> Result<Identity> {
     limits.check_input(bytes.len())?;
-    let pfx = ber::decode::<Pfx>(bytes, Implicit::Keep)
-        .ok_or_else(|| Error::smime("that is not a PKCS#12 file".to_owned()))?;
+    let mut work = Work::new(limits);
+    let pfx = ber::decode::<Pfx>(bytes, Implicit::Keep, limits)
+        .ok_or_else(|| Error::malformed(Format::Pkcs12, "that is not a PKCS#12 file"))?;
     if pfx.auth_safe.content_type != asn1::DATA {
         return Err(Error::unsupported(
             Format::Pkcs12,
             "a PKCS#12 file protected by a public key is not read here",
         ));
     }
-    let safe = octets(&pfx.auth_safe.content)?;
+    let safe = octets(&pfx.auth_safe.content, limits)?;
     if let Some(mac) = &pfx.mac_data {
-        check_mac(mac, &safe, password, limits)?;
+        check_mac(mac, &safe, password, &mut work)?;
     }
-    let contents = ber::decode::<Vec<ContentInfo>>(&safe, Implicit::Keep)
-        .ok_or_else(|| Error::smime("the PKCS#12 contents could not be read".to_owned()))?;
+    let contents =
+        ber::decode::<Vec<ContentInfo>>(&safe, Implicit::Keep, limits).ok_or_else(|| {
+            Error::malformed(Format::Pkcs12, "the PKCS#12 contents could not be read")
+        })?;
     let mut keys: Vec<PrivateKey> = Vec::new();
     let mut certs: Vec<Certificate> = Vec::new();
     for info in &contents {
+        // The bags may hold a private key in the clear, or decrypted: wiped when done with.
         let bags = match info.content_type {
-            asn1::DATA => octets(&info.content)?,
+            asn1::DATA => octets(&info.content, limits)?,
             asn1::ENCRYPTED_DATA => {
                 let der = info
                     .content
                     .to_der()
-                    .map_err(|e| smime_error("PKCS#12", e))?;
-                let data = ber::decode::<EncryptedData>(&der, Implicit::Keep)
-                    .or_else(|| ber::decode::<EncryptedData>(&der, Implicit::Join))
-                    .ok_or_else(|| Error::smime("unreadable PKCS#12 contents".to_owned()))?;
+                    .map_err(|e| pkcs12_error("PKCS#12", e))?;
+                let data = ber::decode::<EncryptedData>(&der, Implicit::Keep, limits)
+                    .or_else(|| ber::decode::<EncryptedData>(&der, Implicit::Join, limits))
+                    .ok_or_else(|| {
+                        Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents")
+                    })?;
                 let content = &data.enc_content_info;
                 let ciphertext = content
                     .encrypted_content
                     .as_ref()
-                    .ok_or_else(|| Error::smime("empty PKCS#12 contents".to_owned()))?;
+                    .ok_or_else(|| Error::malformed(Format::Pkcs12, "empty PKCS#12 contents"))?;
                 decrypt(
                     &content.content_enc_alg,
                     ciphertext.as_bytes(),
                     password,
-                    limits,
+                    &mut work,
                 )?
-                .to_vec()
             }
             other => {
                 return Err(Error::unsupported(
@@ -115,22 +148,22 @@ fn read(bytes: &[u8], password: &str, limits: &Limits) -> Result<Identity> {
                 ));
             }
         };
-        let bags = ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep)
-            .ok_or_else(|| Error::smime("unreadable PKCS#12 bags".to_owned()))?;
+        let bags = ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep, limits)
+            .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 bags"))?;
         for bag in bags {
             limits.check_items(keys.len() + certs.len() + 1)?;
-            read_bag(&bag, password, &mut keys, &mut certs, limits)?;
+            read_bag(&bag, password, &mut keys, &mut certs, limits, &mut work)?;
         }
     }
     identity(keys, certs)
 }
 
 /// An OCTET STRING's contents, from the ANY it is carried as.
-fn octets(any: &Any) -> Result<Vec<u8>> {
-    let der = any.to_der().map_err(|e| smime_error("PKCS#12", e))?;
-    ber::decode::<OctetString>(&der, Implicit::Keep)
-        .map(|o| o.as_bytes().to_vec())
-        .ok_or_else(|| Error::smime("unreadable PKCS#12 contents".to_owned()))
+fn octets(any: &Any, limits: &Limits) -> Result<Zeroizing<Vec<u8>>> {
+    let der = any.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
+    ber::decode::<OctetString>(&der, Implicit::Keep, limits)
+        .map(|o| Zeroizing::new(o.as_bytes().to_vec()))
+        .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents"))
 }
 
 fn read_bag(
@@ -139,26 +172,29 @@ fn read_bag(
     keys: &mut Vec<PrivateKey>,
     certs: &mut Vec<Certificate>,
     limits: &Limits,
+    work: &mut Work,
 ) -> Result<()> {
-    let value = bag
-        .bag_value
-        .to_der()
-        .map_err(|e| smime_error("PKCS#12", e))?;
+    // A key bag holds the key in the clear.
+    let value = Zeroizing::new(
+        bag.bag_value
+            .to_der()
+            .map_err(|e| pkcs12_error("PKCS#12", e))?,
+    );
     match bag.bag_id {
         asn1::SHROUDED_KEY_BAG => {
             let shrouded = pkcs12::pbe_params::EncryptedPrivateKeyInfo::from_der(&value)
-                .map_err(|e| smime_error("a PKCS#12 key", e))?;
+                .map_err(|e| pkcs12_error("a PKCS#12 key", e))?;
             let clear = decrypt(
                 &shrouded.encryption_algorithm,
                 shrouded.encrypted_data.as_bytes(),
                 password,
-                limits,
+                work,
             )?;
-            keys.push(PrivateKey::from_pkcs8_der(&clear)?);
+            keys.push(PrivateKey::from_pkcs8_der_with(&clear, limits)?);
         }
-        asn1::KEY_BAG => keys.push(PrivateKey::from_pkcs8_der(&value)?),
+        asn1::KEY_BAG => keys.push(PrivateKey::from_pkcs8_der_with(&value, limits)?),
         asn1::CERT_BAG => {
-            let bag = CertBag::from_der(&value).map_err(|e| smime_error("a PKCS#12 bag", e))?;
+            let bag = CertBag::from_der(&value).map_err(|e| pkcs12_error("a PKCS#12 bag", e))?;
             if bag.cert_id == asn1::X509_CERTIFICATE {
                 certs.push(Certificate::from_der_with(
                     bag.cert_value.as_bytes(),
@@ -176,14 +212,18 @@ fn read_bag(
 /// issuer first as far as their names say.
 fn identity(keys: Vec<PrivateKey>, certs: Vec<Certificate>) -> Result<Identity> {
     let Some(key) = keys.into_iter().next() else {
-        return Err(Error::smime(
-            "the PKCS#12 file holds no private key".to_owned(),
+        return Err(Error::malformed(
+            Format::Pkcs12,
+            "the PKCS#12 file holds no private key",
         ));
     };
-    let public = key.public_spki_der();
-    let Some(at) = certs.iter().position(|c| c.spki_der() == public) else {
-        return Err(Error::smime(
-            "the PKCS#12 file holds no certificate for its key".to_owned(),
+    let Some(at) = certs
+        .iter()
+        .position(|c| c.spki_der() == key.public_spki_der())
+    else {
+        return Err(Error::malformed(
+            Format::Pkcs12,
+            "the PKCS#12 file holds no certificate for its key",
         ));
     };
     let mut rest = certs;
@@ -209,11 +249,13 @@ fn identity(keys: Vec<PrivateKey>, certs: Vec<Certificate>) -> Result<Identity> 
 }
 
 /// The integrity check: an HMAC over the contents, keyed from the password (RFC 7292 App. B).
-fn check_mac(mac: &MacData, data: &[u8], password: &str, limits: &Limits) -> Result<()> {
+fn check_mac(mac: &MacData, data: &[u8], password: &str, work: &mut Work) -> Result<()> {
     let oid = mac.mac.algorithm.oid;
     let iterations = mac.iterations;
-    limits.check_iterations(
-        u32::try_from(iterations).map_err(|_| Error::smime("a negative iteration count"))?,
+    work.spend(
+        u32::try_from(iterations)
+            .map_err(|_| Error::malformed(Format::Pkcs12, "a negative iteration count"))?,
+        1,
     )?;
     let salt = mac.mac_salt.as_bytes();
     let expected = mac.mac.digest.as_bytes();
@@ -221,10 +263,10 @@ fn check_mac(mac: &MacData, data: &[u8], password: &str, limits: &Limits) -> Res
         ($digest:ty, $len:expr) => {{
             let key = Zeroizing::new(
                 derive_key_utf8::<$digest>(password, salt, Pkcs12KeyType::Mac, iterations, $len)
-                    .map_err(|e| smime_error("the PKCS#12 password", e))?,
+                    .map_err(|e| pkcs12_error("the PKCS#12 password", e))?,
             );
             let mut hmac = <Hmac<$digest> as Mac>::new_from_slice(&key)
-                .map_err(|e| smime_error("PKCS#12", e))?;
+                .map_err(|e| pkcs12_error("PKCS#12", e))?;
             hmac.update(data);
             hmac.verify_slice(expected)
                 .map_err(|_| Error::new(ErrorKind::WrongPassword))
@@ -245,22 +287,22 @@ fn check_mac(mac: &MacData, data: &[u8], password: &str, limits: &Limits) -> Res
     }
 }
 
-/// Refuse a PBES2 scheme whose PBKDF2 asks for more iterations than `limits` allows: the file
-/// chooses the work, and the password check runs it before anything else is known.
-fn check_pbes2_work(algorithm: &AlgorithmIdentifierOwned, limits: &Limits) -> Result<()> {
+/// Charge a PBES2 scheme's PBKDF2 iterations to `work`: the file chooses them, and the password
+/// check runs them before anything else is known.
+fn charge_pbes2(algorithm: &AlgorithmIdentifierOwned, work: &mut Work) -> Result<()> {
     let params = algorithm
         .parameters
         .as_ref()
         .and_then(|p| p.decode_as::<asn1::Pbes2Params>().ok())
-        .ok_or_else(|| Error::smime("unreadable PKCS#12 parameters"))?;
+        .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters"))?;
     if params.key_derivation.oid == asn1::PBKDF2 {
         let pbkdf2 = params
             .key_derivation
             .parameters
             .as_ref()
             .and_then(|p| p.decode_as::<asn1::Pbkdf2Params>().ok())
-            .ok_or_else(|| Error::smime("unreadable PKCS#12 parameters"))?;
-        limits.check_iterations(pbkdf2.iterations)?;
+            .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters"))?;
+        work.spend(pbkdf2.iterations, 1)?;
     }
     Ok(())
 }
@@ -270,16 +312,16 @@ fn decrypt(
     algorithm: &AlgorithmIdentifierOwned,
     ciphertext: &[u8],
     password: &str,
-    limits: &Limits,
+    work: &mut Work,
 ) -> Result<Zeroizing<Vec<u8>>> {
     match algorithm.oid {
         asn1::PBES2 => {
-            check_pbes2_work(algorithm, limits)?;
+            charge_pbes2(algorithm, work)?;
             let der = algorithm
                 .to_der()
-                .map_err(|e| smime_error("PKCS#12 encryption", e))?;
+                .map_err(|e| pkcs12_error("PKCS#12 encryption", e))?;
             let scheme = pkcs5::EncryptionScheme::try_from(der.as_slice())
-                .map_err(|e| smime_error("PKCS#12 encryption", e))?;
+                .map_err(|e| pkcs12_error("PKCS#12 encryption", e))?;
             scheme
                 .decrypt(password.as_bytes(), ciphertext)
                 .map(Zeroizing::new)
@@ -291,10 +333,12 @@ fn decrypt(
                 .parameters
                 .as_ref()
                 .and_then(|p| p.decode_as::<pkcs12::pbe_params::Pkcs12PbeParams>().ok())
-                .ok_or_else(|| Error::smime("unreadable PKCS#12 parameters".to_owned()))?;
-            limits.check_iterations(
+                .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters"))?;
+            // The key and the initialisation vector are two derivations.
+            work.spend(
                 u32::try_from(params.iterations)
-                    .map_err(|_| Error::smime("a negative iteration count"))?,
+                    .map_err(|_| Error::malformed(Format::Pkcs12, "a negative iteration count"))?,
+                2,
             )?;
             let derive = |kind, len| {
                 derive_key_utf8::<sha1::Sha1>(
@@ -305,12 +349,12 @@ fn decrypt(
                     len,
                 )
                 .map(Zeroizing::new)
-                .map_err(|e| smime_error("the PKCS#12 password", e))
+                .map_err(|e| pkcs12_error("the PKCS#12 password", e))
             };
             let key = derive(Pkcs12KeyType::EncryptionKey, 24)?;
             let iv = derive(Pkcs12KeyType::Iv, 8)?;
             cbc::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
-                .map_err(|e| smime_error("PKCS#12", e))?
+                .map_err(|e| pkcs12_error("PKCS#12", e))?
                 .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
                 .map(Zeroizing::new)
                 .map_err(|_| Error::new(ErrorKind::WrongPassword))
@@ -335,16 +379,16 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut iv);
     let params = pkcs5::pbes2::Parameters::pbkdf2_sha256_aes256cbc(ITERATIONS, &salt, &iv)
-        .map_err(|e| smime_error("PKCS#12", e))?;
+        .map_err(|e| pkcs12_error("PKCS#12", e))?;
     let scheme = pkcs5::EncryptionScheme::from(params);
     let encrypted = scheme
         .encrypt(password.as_bytes(), &pkcs8)
-        .map_err(|e| smime_error("PKCS#12", e))?;
-    let scheme_der = scheme.to_der().map_err(|e| smime_error("PKCS#12", e))?;
+        .map_err(|e| pkcs12_error("PKCS#12", e))?;
+    let scheme_der = scheme.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
     let shrouded = pkcs12::pbe_params::EncryptedPrivateKeyInfo {
         encryption_algorithm: AlgorithmIdentifierOwned::from_der(&scheme_der)
-            .map_err(|e| smime_error("PKCS#12", e))?,
-        encrypted_data: OctetString::new(encrypted).map_err(|e| smime_error("PKCS#12", e))?,
+            .map_err(|e| pkcs12_error("PKCS#12", e))?,
+        encrypted_data: OctetString::new(encrypted).map_err(|e| pkcs12_error("PKCS#12", e))?,
     };
     let key_bag = SafeBag {
         bag_id: asn1::SHROUDED_KEY_BAG,
@@ -359,7 +403,7 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
         let bag = CertBag {
             cert_id: asn1::X509_CERTIFICATE,
             cert_value: OctetString::new(cert.as_der().to_vec())
-                .map_err(|e| smime_error("PKCS#12", e))?,
+                .map_err(|e| pkcs12_error("PKCS#12", e))?,
         };
         cert_bags.push(SafeBag {
             bag_id: asn1::CERT_BAG,
@@ -368,31 +412,31 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
         });
     }
     let data = |bags: &Vec<SafeBag>| -> Result<ContentInfo> {
-        let der = bags.to_der().map_err(|e| smime_error("PKCS#12", e))?;
+        let der = bags.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
         Ok(ContentInfo {
             content_type: asn1::DATA,
-            content: any(&OctetString::new(der).map_err(|e| smime_error("PKCS#12", e))?)?,
+            content: any(&OctetString::new(der).map_err(|e| pkcs12_error("PKCS#12", e))?)?,
         })
     };
     let safe = vec![data(&cert_bags)?, data(&vec![key_bag])?]
         .to_der()
-        .map_err(|e| smime_error("PKCS#12", e))?;
+        .map_err(|e| pkcs12_error("PKCS#12", e))?;
     let mut mac_salt = [0u8; 16];
     rng.fill_bytes(&mut mac_salt);
     let iterations = i32::try_from(ITERATIONS).unwrap_or(i32::MAX);
     let key = Zeroizing::new(
         derive_key_utf8::<sha2::Sha256>(password, &mac_salt, Pkcs12KeyType::Mac, iterations, 32)
-            .map_err(|e| smime_error("the PKCS#12 password", e))?,
+            .map_err(|e| pkcs12_error("the PKCS#12 password", e))?,
     );
-    let mut hmac =
-        <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key).map_err(|e| smime_error("PKCS#12", e))?;
+    let mut hmac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key)
+        .map_err(|e| pkcs12_error("PKCS#12", e))?;
     hmac.update(&safe);
     let digest = hmac.finalize().into_bytes().to_vec();
     let pfx = Pfx {
         version: Version::V3,
         auth_safe: ContentInfo {
             content_type: asn1::DATA,
-            content: any(&OctetString::new(safe).map_err(|e| smime_error("PKCS#12", e))?)?,
+            content: any(&OctetString::new(safe).map_err(|e| pkcs12_error("PKCS#12", e))?)?,
         },
         mac_data: Some(MacData {
             mac: pkcs12::digest_info::DigestInfo {
@@ -400,18 +444,19 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
                     oid: asn1::SHA256,
                     parameters: None,
                 },
-                digest: OctetString::new(digest).map_err(|e| smime_error("PKCS#12", e))?,
+                digest: OctetString::new(digest).map_err(|e| pkcs12_error("PKCS#12", e))?,
             },
-            mac_salt: OctetString::new(mac_salt.to_vec()).map_err(|e| smime_error("PKCS#12", e))?,
+            mac_salt: OctetString::new(mac_salt.to_vec())
+                .map_err(|e| pkcs12_error("PKCS#12", e))?,
             iterations,
         }),
     };
-    pfx.to_der().map_err(|e| smime_error("PKCS#12", e))
+    pfx.to_der().map_err(|e| pkcs12_error("PKCS#12", e))
 }
 
 fn any<T: Encode>(value: &T) -> Result<Any> {
-    let der = value.to_der().map_err(|e| smime_error("PKCS#12", e))?;
-    Any::from_der(&der).map_err(|e| smime_error("PKCS#12", e))
+    let der = value.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
+    Any::from_der(&der).map_err(|e| pkcs12_error("PKCS#12", e))
 }
 
 /// The bag attributes naming which key goes with which certificate (`localKeyId`).
@@ -419,14 +464,14 @@ fn attribute_set(id: Vec<u8>) -> Result<SetOfVec<Attribute>> {
     let mut values = SetOfVec::new();
     values
         .insert(any(
-            &OctetString::new(id).map_err(|e| smime_error("PKCS#12", e))?
+            &OctetString::new(id).map_err(|e| pkcs12_error("PKCS#12", e))?
         )?)
-        .map_err(|e| smime_error("PKCS#12", e))?;
+        .map_err(|e| pkcs12_error("PKCS#12", e))?;
     let mut set = SetOfVec::new();
     set.insert(Attribute {
         oid: asn1::LOCAL_KEY_ID,
         values,
     })
-    .map_err(|e| smime_error("PKCS#12", e))?;
+    .map_err(|e| pkcs12_error("PKCS#12", e))?;
     Ok(set)
 }

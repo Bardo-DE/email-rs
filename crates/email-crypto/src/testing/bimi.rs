@@ -9,13 +9,12 @@
 use crate::smime::Certificate;
 use der::asn1::Ia5String;
 use der::{Encode, Length, Writer};
-use jiff::Timestamp;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sha2::Digest;
 use spki::SubjectPublicKeyInfoOwned;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::ext::AsExtension;
 use x509_cert::ext::pkix::name::GeneralName;
@@ -32,27 +31,28 @@ pub const SERVER_AUTH: const_oid::ObjectIdentifier =
 /// A small SVG Tiny PS logo: a filled square and a circle, no text, nothing external.
 pub const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><title>Brand</title><rect width="64" height="64" fill="#1a73e8"/><circle cx="32" cy="32" r="16" fill="#ffffff"/></svg>"##;
 
-pub fn at(y: i16, m: i8, d: i8) -> Timestamp {
-    jiff::civil::date(y, m, d)
-        .at(12, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .unwrap()
-        .timestamp()
+/// Noon UTC on that date.
+pub fn at(y: i16, m: i8, d: i8) -> SystemTime {
+    crate::time::from_civil(i64::from(y), i64::from(m), i64::from(d), 12)
 }
 
 /// The instant the tests check certificates at.
-pub fn now() -> Timestamp {
+pub fn now() -> SystemTime {
     at(2026, 9, 27)
 }
 
-fn time(when: Timestamp) -> Time {
+fn time(when: SystemTime) -> Time {
     Time::UtcTime(
-        der::asn1::UtcTime::from_unix_duration(Duration::from_secs(when.as_second() as u64))
-            .unwrap(),
+        der::asn1::UtcTime::from_unix_duration(Duration::from_secs(
+            when.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        ))
+        .unwrap(),
     )
 }
 
-fn validity(from: Timestamp, to: Timestamp) -> Validity {
+fn validity(from: SystemTime, to: SystemTime) -> Validity {
     Validity {
         not_before: time(from),
         not_after: time(to),
@@ -64,7 +64,7 @@ fn key(seed: u64) -> p256::ecdsa::SigningKey {
 }
 
 fn cert_of(built: x509_cert::Certificate) -> Certificate {
-    Certificate::from_der(&built.to_der().unwrap()).unwrap()
+    Certificate::try_from(built.to_der().unwrap().as_slice()).unwrap()
 }
 
 /// A mark verifying authority: a root, and the intermediate that issues marks.
@@ -127,7 +127,7 @@ pub struct Mark<'a> {
     /// The SHA-256 it states for the logo; `None` for the true one.
     pub stated_hash: Option<Vec<u8>>,
     pub purposes: Vec<const_oid::ObjectIdentifier>,
-    pub valid: (Timestamp, Timestamp),
+    pub valid: (SystemTime, SystemTime),
 }
 
 impl<'a> Mark<'a> {
@@ -177,7 +177,12 @@ pub fn pem(by: &Authority, mark: &Mark<'_>) -> Vec<u8> {
         .add_extension(&Logotype(logotype(mark.logo, &hash)))
         .unwrap();
     let leaf = cert_of(builder.build::<p256::ecdsa::DerSignature>().unwrap());
-    format!("{}{}", leaf.to_pem(), by.intermediate.to_pem()).into_bytes()
+    format!(
+        "{}{}",
+        leaf.to_pem().unwrap(),
+        by.intermediate.to_pem().unwrap()
+    )
+    .into_bytes()
 }
 
 /// The logotype extension's value, DER, already encoded.

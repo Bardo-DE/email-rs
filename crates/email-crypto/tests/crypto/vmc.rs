@@ -2,8 +2,9 @@
 //! the dates, the purpose, the domain and the logo's hash. Against a throwaway authority made in
 //! `email_crypto::testing::bimi`.
 
+use email_crypto::ErrorKind;
 use email_crypto::testing::bimi::*;
-use email_crypto::vmc::{Error, same_logo, verify};
+use email_crypto::vmc::{MarkProblem, same_logo, verify};
 
 #[test]
 fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
@@ -14,7 +15,7 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
     let logo = LOGO.as_bytes();
 
     let good = Mark::new(domains, logo);
-    type Case<'a> = (&'a str, Vec<u8>, &'a str, Result<Vec<u8>, Error>);
+    type Case<'a> = (&'a str, Vec<u8>, &'a str, Result<Vec<u8>, MarkProblem>);
     let cases: Vec<Case> = vec![
         (
             "good",
@@ -32,19 +33,19 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
             "another domain",
             pem(&trusted, &good),
             "evil-brand.example",
-            Err(Error::NotForDomain),
+            Err(MarkProblem::NotForDomain),
         ),
         (
             "a parent of the named domain",
             pem(&trusted, &good),
             "example",
-            Err(Error::NotForDomain),
+            Err(MarkProblem::NotForDomain),
         ),
         (
             "an authority nobody trusts",
             pem(&stranger, &good),
             "brand.example",
-            Err(Error::Untrusted),
+            Err(MarkProblem::Untrusted),
         ),
         (
             "a server certificate",
@@ -56,7 +57,7 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
                 },
             ),
             "brand.example",
-            Err(Error::NotForMarks),
+            Err(MarkProblem::NotForMarks),
         ),
         (
             "expired",
@@ -68,7 +69,7 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
                 },
             ),
             "brand.example",
-            Err(Error::Expired),
+            Err(MarkProblem::Expired),
         ),
         (
             "a hash for another logo",
@@ -80,18 +81,27 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
                 },
             ),
             "brand.example",
-            Err(Error::LogoHash),
+            Err(MarkProblem::LogoHash),
         ),
         (
             "not a certificate",
             b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
             "brand.example",
-            Err(Error::Unreadable),
+            Err(MarkProblem::Unreadable),
         ),
-        ("empty", Vec::new(), "brand.example", Err(Error::Unreadable)),
+        (
+            "empty",
+            Vec::new(),
+            "brand.example",
+            Err(MarkProblem::Unreadable),
+        ),
     ];
     for (name, pem, domain, want) in cases {
-        assert_eq!(verify(&pem, domain, &anchors, now()), want, "case: {name}");
+        let got = verify(&pem, domain, &anchors, now()).map_err(|e| match e.kind() {
+            ErrorKind::MarkCertificate(problem) => problem,
+            other => panic!("case {name}: {other:?}"),
+        });
+        assert_eq!(got, want, "case: {name}");
     }
 }
 

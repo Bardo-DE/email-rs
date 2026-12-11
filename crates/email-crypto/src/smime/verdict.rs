@@ -4,8 +4,9 @@
 use super::{Fingerprint, RecipientId};
 use crate::Coverage;
 use crate::coverage::covering;
-use jiff::Timestamp;
+use crate::time::rfc3339;
 use std::fmt;
+use std::time::SystemTime;
 
 /// An ASN.1 object identifier (RFC 5280 section 4.1.1.2) naming an algorithm or a content type,
 /// as a message states it.
@@ -49,19 +50,20 @@ impl fmt::Display for ObjectIdentifier {
 /// the certificate that made it (RFC 8550 section 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CertProblem {
+pub enum CertificateProblem {
     /// No chain of issuers leads from it to a trust anchor.
     Untrusted,
-    /// It, or an issuer in its chain, had expired at the moment it was checked for: the signing
-    /// time the message states, or now when it states none.
+    /// It, or an issuer in its chain, had expired at the moment the caller checked it at
+    /// ([`Keys::now`](crate::smime::Keys::now)): never at the signing time the message states,
+    /// which the signer chose.
     Expired {
         /// When it expired.
-        not_after: Timestamp,
+        not_after: SystemTime,
     },
     /// It, or an issuer in its chain, was not yet valid at that moment.
     NotYetValid {
         /// When it becomes valid.
-        not_before: Timestamp,
+        not_before: SystemTime,
     },
     /// Its key usage or extended key usage does not allow signing mail (RFC 8550 section 4.4).
     NotForEmail,
@@ -72,14 +74,20 @@ pub enum CertProblem {
     },
 }
 
-impl fmt::Display for CertProblem {
+impl fmt::Display for CertificateProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CertProblem::Untrusted => f.write_str("no chain of issuers leads to a trust anchor"),
-            CertProblem::Expired { not_after } => write!(f, "expired on {not_after}"),
-            CertProblem::NotYetValid { not_before } => write!(f, "not valid before {not_before}"),
-            CertProblem::NotForEmail => f.write_str("not for signing mail"),
-            CertProblem::NotFrom { from } => write!(f, "does not name {from}"),
+            CertificateProblem::Untrusted => {
+                f.write_str("no chain of issuers leads to a trust anchor")
+            }
+            CertificateProblem::Expired { not_after } => {
+                write!(f, "expired on {}", rfc3339(*not_after))
+            }
+            CertificateProblem::NotYetValid { not_before } => {
+                write!(f, "not valid before {}", rfc3339(*not_before))
+            }
+            CertificateProblem::NotForEmail => f.write_str("not for signing mail"),
+            CertificateProblem::NotFrom { from } => write!(f, "does not name {from}"),
         }
     }
 }
@@ -94,7 +102,8 @@ pub enum BadSignature {
     /// The signature does not verify with the key of the certificate it names: forged, or
     /// damaged.
     Forged,
-    /// Made with an algorithm too weak to mean anything now: MD5, or SHA-1 after 2020.
+    /// Made with an algorithm too weak to mean anything now: MD5, or SHA-1 once the caller's
+    /// clock is past 2020 (unless [`Keys::allow_deprecated`](crate::smime::Keys::allow_deprecated)).
     Weak {
         /// The algorithm.
         algorithm: ObjectIdentifier,
@@ -173,21 +182,29 @@ pub enum Verification {
     /// The message carries no S/MIME signature.
     NoSignature,
     /// Signed by the certificate named, the signed bytes are the bytes here, and the certificate
-    /// chains to a trust anchor, was valid, is for mail, and names the sender.
+    /// chains to a trust anchor, was valid at the caller's `now`, is for mail, and names the
+    /// sender.
     Good {
         /// The fingerprint of the signer's certificate.
         signer: Fingerprint,
         /// How much of the message the signature covers.
         coverage: Coverage,
+        /// When the signer says it signed (the `signingTime` attribute, RFC 5652 section
+        /// 11.3), if it says. An unauthenticated claim: the signer chose it, and nothing was
+        /// checked against it. To show, never to trust.
+        claimed_signing_time: Option<SystemTime>,
     },
-    /// The signed bytes are the bytes here, and the certificate falls short: each problem named.
-    Doubtful {
+    /// The signed bytes are the bytes here, and the certificate falls short of certificate path
+    /// validation (RFC 5280 section 6) for mail: each problem named.
+    InvalidCertificate {
         /// The fingerprint of the signer's certificate.
         signer: Fingerprint,
         /// Each thing wrong with the certificate.
-        problems: Vec<CertProblem>,
+        problems: Vec<CertificateProblem>,
         /// How much of the message the signature covers.
         coverage: Coverage,
+        /// As in [`Verification::Good`]: the signer's unauthenticated claim.
+        claimed_signing_time: Option<SystemTime>,
     },
     /// A signature is there and does not hold.
     Bad {
@@ -208,15 +225,18 @@ impl fmt::Display for Verification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Verification::NoSignature => f.write_str("no signature"),
-            Verification::Good { signer, coverage } => {
+            Verification::Good {
+                signer, coverage, ..
+            } => {
                 write!(f, "good signature from {signer}{}", covering(*coverage))
             }
-            Verification::Doubtful {
+            Verification::InvalidCertificate {
                 signer,
                 problems,
                 coverage,
+                ..
             } => {
-                write!(f, "signature from {signer} is doubtful: ")?;
+                write!(f, "signature from {signer} has an invalid certificate: ")?;
                 for (i, problem) in problems.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
@@ -331,7 +351,8 @@ pub enum UnreadableReason {
     KeySize,
     /// The content could not be decrypted: damaged, or not for this key.
     Damaged,
-    /// Encrypted with triple DES, which is refused for mail sent after 2023.
+    /// Encrypted with triple DES, which is refused once the caller's clock is past 2023 (unless
+    /// [`Keys::allow_deprecated`](crate::smime::Keys::allow_deprecated)).
     TripleDes,
     /// AES-GCM outside authenticated-enveloped data.
     GcmOutsideAuthenticatedData,
@@ -389,7 +410,7 @@ impl fmt::Display for UnreadableReason {
                 f.write_str("the content could not be decrypted: damaged, or not for this key")
             }
             UnreadableReason::TripleDes => {
-                f.write_str("encrypted with triple DES, which is refused for mail sent after 2023")
+                f.write_str("encrypted with triple DES, which is no longer read")
             }
             UnreadableReason::GcmOutsideAuthenticatedData => {
                 f.write_str("AES-GCM outside authenticated enveloped data")

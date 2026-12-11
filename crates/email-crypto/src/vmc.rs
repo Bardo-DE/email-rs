@@ -5,7 +5,8 @@
 //! and put it in the certificate, so all of this must hold before a logo is shown:
 //!
 //! - the chain reaches one of the given trust anchors, every link signed by the next and within
-//!   its dates (the S/MIME path check, `smime::chain`; no revocation is asked);
+//!   its dates at the instant the caller gives (the S/MIME path check, `smime::chain`; no
+//!   revocation is asked);
 //! - the certificate is for marks: its extended key usage names
 //!   `id-kp-BrandIndicatorforMessageIdentification` (1.3.6.1.5.5.7.3.31);
 //! - it names the domain: a subject alternative name `dNSName` equal to it, whole;
@@ -16,13 +17,15 @@
 //! The logo returned is the certificate's. The caller also fetched the record's `l=`, and shows
 //! nothing unless the two are the same image ([`same_logo`]).
 
-use crate::Timestamp;
 use crate::smime::Certificate;
 use crate::smime::chain_to_anchor;
+use crate::{Error, ErrorKind, Limits, Result};
 use base64::Engine as _;
 use const_oid::ObjectIdentifier as Oid;
 use sha2::Digest as _;
+use std::fmt;
 use std::io::Read as _;
+use std::time::SystemTime;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
 
@@ -38,42 +41,65 @@ const SHA512: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.3");
 /// The largest SVG this reads, compressed or not. The draft asks for logos of at most 32 KiB.
 pub const MAX_SVG: usize = 32 * 1024;
 
-/// Why a mark certificate does not vouch for a logo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+/// The most bytes of PEM read: a mark certificate carries its logo (at most [`MAX_SVG`]) as
+/// base64, and its issuers beside it. The file comes from the domain of a stranger, so this is far
+/// smaller than [`Limits::default`]'s input size.
+pub const MAX_PEM: usize = 256 * 1024;
+
+/// The most certificates read from the PEM: the mark certificate and the issuers it chains
+/// through, which is three or four in practice.
+pub const MAX_CERTIFICATES: usize = 8;
+
+/// Why a mark certificate does not vouch for a logo: the reason in an
+/// [`ErrorKind::MarkCertificate`](crate::ErrorKind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum Error {
-    /// Not a PEM certificate, or no certificate in it.
-    #[error("not a readable mark certificate")]
+pub enum MarkProblem {
+    /// Not a PEM certificate, no certificate in it, or past [`MAX_PEM`] or [`MAX_CERTIFICATES`].
     Unreadable,
     /// It, or an issuer, had expired at the time checked.
-    #[error("the certificate has expired")]
     Expired,
     /// It, or an issuer, was not yet valid at the time checked.
-    #[error("the certificate is not yet valid")]
     NotYetValid,
     /// Its extended key usage does not name marks.
-    #[error("the certificate is not for marks")]
     NotForMarks,
     /// No subject alternative name is the domain.
-    #[error("the certificate is not for the domain")]
     NotForDomain,
     /// No chain from it reaches a trust anchor.
-    #[error("the certificate does not chain to a trust anchor")]
     Untrusted,
     /// It carries no SVG logo this reader can find.
-    #[error("the certificate carries no logo")]
     NoLogo,
     /// No hash it states for the logo is one this reader accepts, or none matches.
-    #[error("no hash the certificate states matches its logo")]
     LogoHash,
 }
 
+impl fmt::Display for MarkProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MarkProblem::Unreadable => "not a readable mark certificate",
+            MarkProblem::Expired => "the certificate has expired",
+            MarkProblem::NotYetValid => "the certificate is not yet valid",
+            MarkProblem::NotForMarks => "the certificate is not for marks",
+            MarkProblem::NotForDomain => "the certificate is not for the domain",
+            MarkProblem::Untrusted => "the certificate does not chain to a trust anchor",
+            MarkProblem::NoLogo => "the certificate carries no logo",
+            MarkProblem::LogoHash => "no hash the certificate states matches its logo",
+        })
+    }
+}
+
+impl From<MarkProblem> for Error {
+    fn from(problem: MarkProblem) -> Error {
+        Error::new(ErrorKind::MarkCertificate(problem))
+    }
+}
+
 /// Whether `cert` is within its dates at `at`: the error that says how it is not.
-fn dating(cert: &Certificate, at: Timestamp) -> Result<(), Error> {
+fn dating(cert: &Certificate, at: SystemTime) -> Result<()> {
     if at > cert.not_after() {
-        Err(Error::Expired)
+        Err(MarkProblem::Expired.into())
     } else if at < cert.not_before() {
-        Err(Error::NotYetValid)
+        Err(MarkProblem::NotYetValid.into())
     } else {
         Ok(())
     }
@@ -82,23 +108,29 @@ fn dating(cert: &Certificate, at: Timestamp) -> Result<(), Error> {
 /// The SVG `pem`'s mark certificate vouches for, for mail from `domain` at `at`, decompressed.
 ///
 /// `pem` is the BIMI record's `a=` file: the mark certificate first, then the issuers it chains
-/// through. `anchors` are the trust anchors.
+/// through. `anchors` are the trust anchors. The file is read within [`MAX_PEM`] bytes and
+/// [`MAX_CERTIFICATES`] certificates; the failure is an [`ErrorKind::MarkCertificate`].
 pub fn verify(
     pem: &[u8],
     domain: &str,
     anchors: &[Certificate],
-    at: Timestamp,
-) -> Result<Vec<u8>, Error> {
-    let certs = crate::smime::read_certs(pem).map_err(|_| Error::Unreadable)?;
-    let (leaf, pool) = certs.split_first().ok_or(Error::Unreadable)?;
+    at: SystemTime,
+) -> Result<Vec<u8>> {
+    let limits = Limits::default()
+        .with_max_input(MAX_PEM)
+        .with_max_items(MAX_CERTIFICATES);
+    let certs = crate::smime::read_certs_with(pem, &limits).map_err(|source| {
+        Error::with_source(ErrorKind::MarkCertificate(MarkProblem::Unreadable), source)
+    })?;
+    let (leaf, pool) = certs.split_first().ok_or(MarkProblem::Unreadable)?;
     dating(leaf, at)?;
     if !for_marks(leaf) {
-        return Err(Error::NotForMarks);
+        return Err(MarkProblem::NotForMarks.into());
     }
     if !names(leaf, domain) {
-        return Err(Error::NotForDomain);
+        return Err(MarkProblem::NotForDomain.into());
     }
-    let issuers = chain_to_anchor(leaf, pool, anchors).ok_or(Error::Untrusted)?;
+    let issuers = chain_to_anchor(leaf, pool, anchors).ok_or(MarkProblem::Untrusted)?;
     for issuer in issuers {
         dating(issuer, at)?;
     }
@@ -110,9 +142,9 @@ pub fn verify(
         .unwrap_or_default()
         .iter()
         .find(|ext| ext.extn_id == ID_PE_LOGOTYPE)
-        .ok_or(Error::NoLogo)?;
-    let logo = subject_logo(extension.extn_value.as_bytes()).ok_or(Error::NoLogo)?;
-    let data = svg_data_url(&logo.uri).ok_or(Error::NoLogo)?;
+        .ok_or(MarkProblem::NoLogo)?;
+    let logo = subject_logo(extension.extn_value.as_bytes()).ok_or(MarkProblem::NoLogo)?;
+    let data = svg_data_url(&logo.uri).ok_or(MarkProblem::NoLogo)?;
     let matched = logo.hashes.iter().any(|(alg, value)| {
         let computed: Vec<u8> = if *alg == SHA256 {
             sha2::Sha256::digest(&data).to_vec()
@@ -126,9 +158,9 @@ pub fn verify(
         computed == *value
     });
     if !matched {
-        return Err(Error::LogoHash);
+        return Err(MarkProblem::LogoHash.into());
     }
-    svg_bytes(&data).ok_or(Error::NoLogo)
+    svg_bytes(&data).ok_or_else(|| MarkProblem::NoLogo.into())
 }
 
 /// Whether the logo fetched from the record's `l=` is the certificate's: the same SVG once

@@ -13,7 +13,7 @@ mod header;
 mod preference;
 
 #[cfg(feature = "openpgp")]
-pub(super) use header::gossip_of;
+pub use header::Header;
 #[cfg(feature = "openpgp")]
-pub use header::{Header, with_field};
+pub(super) use header::gossip_of;
 pub use preference::PreferEncrypt;
