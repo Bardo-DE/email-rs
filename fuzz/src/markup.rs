@@ -247,47 +247,91 @@ fn depth(rest: &str) -> usize {
         .1
 }
 
-/// The declarations in `rest`: the text from one `;`, `{` or `}` to the next `;` or `}`, outside
-/// brackets of any other kind, and not inside a block that is a custom property's value
-/// (`--x:{...}`). `top_only` (a `style` attribute) leaves out declarations inside a `{}` block;
-/// otherwise (a style sheet) only those inside one are declarations, since text outside any
-/// block is a rule's prelude, which a browser applies nothing from.
-fn declarations(rest: &str, top_only: bool) -> Vec<&str> {
+/// The declarations in `css` as a browser reads them, with `cssparser` (the tokenizer the
+/// scrub reads with, which follows CSS Syntax): each `property: value` that starts a declaration
+/// in a style attribute (`declarations_only`) or in a `{}` block of a sheet, lower-cased, with
+/// the value's text. Nothing inside a function, a `()` or a `[]` is a declaration; a `{}` block in
+/// a value is one only under a property that is not a custom property (`--x: {...}` is a value).
+fn css_declarations(css: &str, declarations_only: bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    let mut blocks: Vec<bool> = Vec::new();
-    let mut parens = 0usize;
-    let mut start = 0;
-    for (at, c) in rest.char_indices() {
-        let hidden = blocks.iter().any(|&value| value) || top_only != blocks.is_empty();
-        match c {
-            '(' | '[' => parens += 1,
-            ')' | ']' => parens = parens.saturating_sub(1),
-            '{' if parens == 0 => {
-                let before = rest.get(start..at).unwrap_or_default().trim_end();
-                blocks.push(before.ends_with(':'));
-                start = at + 1;
+    let mut parser = cssparser::Parser::new(css);
+    read_declarations(&mut parser, declarations_only, &mut found);
+    found
+}
+
+fn read_declarations(
+    parser: &mut cssparser::Parser<'_>,
+    in_list: bool,
+    found: &mut Vec<(String, String)>,
+) {
+    use cssparser::Token;
+    let mut at_start = in_list;
+    let mut property: Option<String> = None;
+    let mut value_from = None;
+    let finish = |parser: &cssparser::Parser<'_>,
+                  property: &mut Option<String>,
+                  value_from: &mut Option<cssparser::SourcePosition>,
+                  found: &mut Vec<(String, String)>| {
+        if let (Some(name), Some(from)) = (property.take(), value_from.take()) {
+            let value = parser
+                .slice_from(from)
+                .trim_end_matches(';')
+                .trim()
+                .to_ascii_lowercase();
+            found.push((name, value));
+        }
+    };
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        let token = token.clone();
+        match token {
+            Token::WhiteSpace(_) | Token::Comment(_) => {}
+            Token::Semicolon => {
+                finish(parser, &mut property, &mut value_from, found);
+                at_start = in_list;
             }
-            '}' if parens == 0 => {
-                if !hidden {
-                    found.push(rest.get(start..at).unwrap_or_default());
+            Token::Ident(name) if at_start && property.is_none() => {
+                property = Some(name.to_ascii_lowercase());
+                at_start = false;
+            }
+            Token::Colon if property.is_some() && value_from.is_none() => {
+                value_from = Some(parser.position());
+            }
+            Token::CurlyBracketBlock => {
+                let custom = property
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("--"));
+                let in_value = value_from.is_some();
+                if !in_value {
+                    // A rule's block (or a nested rule's): what came before was its prelude.
+                    property = None;
                 }
-                blocks.pop();
-                start = at + 1;
-            }
-            ';' if parens == 0 => {
-                if !hidden {
-                    found.push(rest.get(start..at).unwrap_or_default());
+                let descend = !(in_value && custom);
+                let _ = parser.parse_nested_block(|inner| {
+                    if descend {
+                        read_declarations(inner, true, found);
+                    }
+                    Ok::<(), cssparser::ParseError<()>>(())
+                });
+                if !in_value {
+                    at_start = in_list;
                 }
-                start = at + 1;
             }
-            _ => {}
+            Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                if value_from.is_none() {
+                    property = None;
+                    at_start = false;
+                }
+                let _ = parser.parse_nested_block(|_| Ok::<(), cssparser::ParseError<()>>(()));
+            }
+            _ => {
+                if value_from.is_none() {
+                    property = None;
+                    at_start = false;
+                }
+            }
         }
     }
-    let hidden = blocks.iter().any(|&value| value) || top_only != blocks.is_empty();
-    if !hidden {
-        found.push(rest.get(start..).unwrap_or_default());
-    }
-    found
+    finish(parser, &mut property, &mut value_from, found);
 }
 
 /// Panics when `css`, which came out of the CSS scrub, still has what the scrub says it takes
@@ -320,24 +364,71 @@ pub fn assert_scrubbed(css: &str, max_depth: usize, declarations_only: bool) {
         "nesting {} past {max_depth}: {css:?}",
         depth(&rest)
     );
-    for declaration in declarations(&rest, declarations_only) {
-        let Some((property, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let property = property.trim();
+    for (property, value) in css_declarations(css, declarations_only) {
         assert!(
-            !RUNNING.contains(&property),
+            !RUNNING.contains(&property.as_str()),
             "a declaration of {property} survived: {css:?}"
         );
         if property == "position" {
-            let value = value.trim();
-            let value = value.strip_suffix("important").map_or(value, |before| {
-                before.trim_end().trim_end_matches('!').trim_end()
-            });
+            let value = value
+                .strip_suffix("important")
+                .map_or(value.as_str(), |before| {
+                    before.trim_end().trim_end_matches('!').trim_end()
+                });
             assert!(
                 PLACED.contains(&value),
                 "position:{value} survived the CSS scrub: {css:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::css_declarations;
+
+    fn names(css: &str, declarations_only: bool) -> Vec<String> {
+        css_declarations(css, declarations_only)
+            .into_iter()
+            .map(|(property, value)| format!("{property}:{value}"))
+            .collect()
+    }
+
+    /// The oracle finds what a browser would apply, and only that.
+    #[test]
+    fn the_oracle_reads_declarations_as_a_browser_does() {
+        assert_eq!(names("a{position:fixed}", false), ["position:fixed"]);
+        assert_eq!(
+            names("position:fixed;color:red", true),
+            ["position:fixed", "color:red"]
+        );
+        assert_eq!(
+            names("a{b{position:FIXED !important}}", false),
+            ["position:fixed !important"]
+        );
+        assert_eq!(
+            names("@media x{a{position:fixed}}", false),
+            ["position:fixed"]
+        );
+        assert_eq!(
+            names("a{&:hover{position:fixed}}", false),
+            ["position:fixed"]
+        );
+        // An escape spells the same name.
+        assert_eq!(names("a{p\\6fsition:fixed}", false), ["position:fixed"]);
+        // Top-level text in a sheet is a prelude, not a declaration.
+        assert!(names("position:fixed", false).is_empty());
+        // Inside a function's arguments nothing is a declaration.
+        assert!(
+            names("a{width:x(b{position:fixed})}", false)
+                .iter()
+                .all(|d| !d.starts_with("position"))
+        );
+        // A custom property's block is its value.
+        assert!(
+            names("a{--x:{position:fixed}}", false)
+                .iter()
+                .all(|d| !d.starts_with("position"))
+        );
     }
 }

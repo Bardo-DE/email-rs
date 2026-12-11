@@ -25,6 +25,8 @@ email-quote = { path = "../crates/email-quote" }
 email-crypto = { path = "../crates/email-crypto", features = ["openpgp", "smime", "vmc", "testing"] }
 # The version the workspace pins, so the message parsed here is the type the crates take.
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+# The CSS tokenizer email-sanitize reads with: the oracle reads the scrub's output as a browser would.
+cssparser = "0.38.0"
 
 # S/MIME's fixtures generate RSA keys and PKCS#12 derives keys with 100 000 rounds of SHA-256:
 # unoptimised that takes tens of seconds, which the corpus replay (a dev-profile test) would pay.
