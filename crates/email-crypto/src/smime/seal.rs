@@ -17,6 +17,7 @@ use super::cert::Certificate;
 use super::keys::Identity;
 use super::sign::DigestAlg;
 use super::smime_error;
+use crate::common::random_bytes;
 use crate::entity::{Field, concat, crlf, entity};
 use crate::time::unix_secs;
 use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
@@ -76,10 +77,7 @@ fn split(message: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 
 /// The outer fields, `MIME-Version`, then the finished entity.
 fn finish(outer: &[u8], entity: &[u8]) -> Vec<u8> {
-    let mut out = outer.to_vec();
-    out.extend_from_slice(b"MIME-Version: 1.0\r\n");
-    out.extend_from_slice(entity);
-    out
+    [outer, &b"MIME-Version: 1.0\r\n"[..], entity].concat()
 }
 
 /// `message` — a whole message as a message builder writes it — as S/MIME `multipart/signed`
@@ -135,8 +133,7 @@ pub fn sign_and_encrypt(
 
 /// A boundary no content will contain: 128 random bits, hex.
 fn boundary(prefix: &str, rng: &mut impl Rng) -> String {
-    let mut bytes = [0u8; 16];
-    rng.fill_bytes(&mut bytes);
+    let bytes: [u8; 16] = random_bytes(rng);
     if prefix.is_empty() {
         format!("smime-{}", hex::encode(bytes))
     } else {
@@ -148,12 +145,11 @@ fn boundary(prefix: &str, rng: &mut impl Rng) -> String {
 fn base64_lines(bytes: &[u8]) -> Vec<u8> {
     use base64::Engine;
     let text = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut out = Vec::with_capacity(text.len() + text.len() / 38 + 2);
-    for line in text.as_bytes().chunks(76) {
-        out.extend_from_slice(line);
-        out.extend_from_slice(b"\r\n");
-    }
-    out
+    text.as_bytes()
+        .chunks(76)
+        .flat_map(|line| [line, &b"\r\n"[..]])
+        .collect::<Vec<&[u8]>>()
+        .concat()
 }
 
 /// The `multipart/signed` entity: `entity` as it was signed, then its detached signature.
@@ -167,33 +163,30 @@ fn signed(
     let digest = signer.key().digest();
     let signature = signed_data(entity, signer, digest, now)?;
     let boundary = boundary(boundary_prefix, rng);
-    let mut out = format!(
+    let opening = format!(
         "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\";\r\n \
          micalg={}; boundary=\"{boundary}\"\r\n\r\n\
          This is an S/MIME signed message\r\n--{boundary}\r\n",
         digest.micalg()
-    )
-    .into_bytes();
-    out.extend_from_slice(entity);
-    out.extend_from_slice(
-        format!(
-            "\r\n--{boundary}\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
-             Content-Transfer-Encoding: base64\r\n\
-             Content-Disposition: attachment; filename=\"smime.p7s\"\r\n\
-             Content-Description: S/MIME Cryptographic Signature\r\n\r\n"
-        )
-        .as_bytes(),
     );
-    out.extend_from_slice(&base64_lines(&signature));
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Ok(out)
+    let signature_part = format!(
+        "\r\n--{boundary}\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"smime.p7s\"\r\n\
+         Content-Description: S/MIME Cryptographic Signature\r\n\r\n"
+    );
+    Ok([
+        opening.as_bytes(),
+        entity,
+        signature_part.as_bytes(),
+        &base64_lines(&signature)[..],
+        format!("--{boundary}--\r\n").as_bytes(),
+    ]
+    .concat())
 }
 
 fn attribute(oid: const_oid::ObjectIdentifier, value: Any) -> Result<Attribute> {
-    let mut values = SetOfVec::new();
-    values
-        .insert(value)
-        .map_err(|e| smime_error("an attribute", e))?;
+    let values = SetOfVec::try_from([value]).map_err(|e| smime_error("an attribute", e))?;
     Ok(Attribute { oid, values })
 }
 
@@ -307,7 +300,7 @@ fn enveloped(
     if recipients.is_empty() {
         return Err(Error::new(ErrorKind::NoRecipients));
     }
-    for cert in recipients {
+    recipients.iter().try_for_each(|cert| {
         let refused = |why: &str| {
             Error::with_source(
                 ErrorKind::CannotEncryptTo {
@@ -317,30 +310,33 @@ fn enveloped(
             )
         };
         if !cert.can_encrypt() {
-            return Err(refused(
+            Err(refused(
                 "it has no RSA key, or its key usage or extended key usage rules out encrypting mail",
-            ));
+            ))
+        } else if now < cert.not_before() {
+            Err(refused("it is not valid yet"))
+        } else if now > cert.not_after() {
+            Err(refused("it has expired"))
+        } else {
+            Ok(())
         }
-        if now < cert.not_before() {
-            return Err(refused("it is not valid yet"));
-        }
-        if now > cert.not_after() {
-            return Err(refused("it has expired"));
-        }
-    }
+    })?;
     // Each recipient needs its own draw from the generator for its key wrapping, and the builder
     // holds each one's until it is built; the content key and IV come from `rng` itself.
-    let mut draws: Vec<rand::rngs::StdRng> = Vec::with_capacity(recipients.len());
-    for _ in recipients {
-        let mut seed = [0u8; 32];
-        rng.fill_bytes(&mut seed);
-        draws.push(rand::SeedableRng::from_seed(seed));
-    }
+    let mut draws: Vec<rand::rngs::StdRng> = recipients
+        .iter()
+        .map(|_| <rand::rngs::StdRng as rand::SeedableRng>::from_seed(random_bytes(rng)))
+        .collect();
+    // The builder takes each recipient by `&mut self`, so it is the one thing here that is
+    // filled in place.
     let mut builder =
         EnvelopedDataBuilder::new(None, entity, ContentEncryptionAlgorithm::Aes256Cbc, None)
             .map_err(|e| smime_error("encrypting", e))?;
-    for (cert, draw) in recipients.iter().zip(draws.iter_mut()) {
-        let public = cert.rsa_public().ok_or_else(|| {
+    recipients
+        .iter()
+        .zip(draws.iter_mut())
+        .try_for_each(|(cert, draw)| -> Result<()> {
+            let public = cert.rsa_public().ok_or_else(|| {
             Error::with_source(
                 ErrorKind::CannotEncryptTo {
                     recipient: Recipient::Smime(cert.fingerprint()),
@@ -351,29 +347,31 @@ fn enveloped(
                 ),
             )
         })?;
-        let tbs = &cert.inner.tbs_certificate;
-        let recipient = KeyTransRecipientInfoBuilder::new(
-            RecipientIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-                issuer: tbs.issuer.clone(),
-                serial_number: tbs.serial_number.clone(),
-            }),
-            KeyEncryptionInfo::Rsa(public),
-            draw,
-        )
-        .map_err(|e| smime_error("encrypting", e))?;
-        builder
-            .add_recipient_info(recipient)
+            let tbs = &cert.inner.tbs_certificate;
+            let recipient = KeyTransRecipientInfoBuilder::new(
+                RecipientIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                    issuer: tbs.issuer.clone(),
+                    serial_number: tbs.serial_number.clone(),
+                }),
+                KeyEncryptionInfo::Rsa(public),
+                draw,
+            )
             .map_err(|e| smime_error("encrypting", e))?;
-    }
+            builder
+                .add_recipient_info(recipient)
+                .map(|_| ())
+                .map_err(|e| smime_error("encrypting", e))
+        })?;
     let data = builder
         .build_with_rng(rng)
         .map_err(|e| smime_error("encrypting", e))?;
     let der = wrap(asn1::ENVELOPED_DATA, &data)?;
-    let mut out = b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data;\r\n \
+    Ok([
+        &b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data;\r\n \
           name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\
           Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
-          Content-Description: S/MIME Encrypted Message\r\n\r\n"
-        .to_vec();
-    out.extend_from_slice(&base64_lines(&der));
-    Ok(out)
+          Content-Description: S/MIME Encrypted Message\r\n\r\n"[..],
+        &base64_lines(&der)[..],
+    ]
+    .concat())
 }

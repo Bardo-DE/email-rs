@@ -39,24 +39,22 @@ pub(crate) fn parser(limits: &Limits) -> MessageParser {
 ///
 /// Parts below [`MAX_DEPTH`] are not looked into, here or by any reader in this crate.
 pub(crate) fn check_parts(message: MessageRef<'_>, limits: &Limits) -> Result<()> {
-    fn walk(part: MessagePart<'_>, depth: usize, remaining: &mut usize) -> Result<()> {
+    /// How many parts of the budget are left once `part` and everything below it is counted.
+    fn walk(part: MessagePart<'_>, depth: usize, remaining: usize) -> Result<usize> {
         if depth > MAX_DEPTH {
-            return Ok(());
+            return Ok(remaining);
         }
         if part.flags().contains(PartFlags::LIMIT_REACHED) {
             return Err(Error::limit(Limit::Parts));
         }
-        for child in part.children() {
-            if *remaining == 0 {
-                return Err(Error::limit(Limit::Parts));
-            }
-            *remaining -= 1;
-            walk(child, depth + 1, remaining)?;
-        }
-        Ok(())
+        part.children().try_fold(remaining, |left, child| {
+            let left = left
+                .checked_sub(1)
+                .ok_or_else(|| Error::limit(Limit::Parts))?;
+            walk(child, depth + 1, left)
+        })
     }
-    let mut remaining = limits.max_parts;
-    walk(message.root_part(), 0, &mut remaining)
+    walk(message.root_part(), 0, limits.max_parts).map(|_| ())
 }
 
 /// Whether the part's media type is `kind/subtype`, compared whole and without regard to case. A
@@ -107,9 +105,8 @@ pub(crate) fn signed_pair(part: MessagePart<'_>) -> Option<(MessagePart<'_>, Mes
     if !part.is_multipart() || !strict(&part) {
         return None;
     }
-    let mut children = part.children();
-    let signed = children.next()?;
-    let signature = children.next()?;
+    let [signed, signature] =
+        <[MessagePart<'_>; 2]>::try_from(part.children().take(2).collect::<Vec<_>>()).ok()?;
     (strict(&signed) && strict(&signature)).then_some((signed, signature))
 }
 
@@ -212,16 +209,17 @@ pub(crate) fn entity<'a>(bytes: &'a [u8], limits: &Limits) -> Entity<'a> {
     let body_at = usize::try_from(part.offset_body()).unwrap_or(bytes.len());
     let fields = fields(root.headers(), bytes);
     // The block is the fields one after the other, then the blank line, then the body.
-    let mut cursor = 0;
-    let mut contiguous = true;
-    for header in root.headers() {
-        let start = usize::try_from(header.offset_field()).ok();
-        let end = usize::try_from(header.offset_end()).ok();
-        match (start, end) {
-            (Some(start), Some(end)) if start == cursor => cursor = end,
-            _ => contiguous = false,
-        }
-    }
+    let (cursor, contiguous) =
+        root.headers()
+            .iter()
+            .fold((0, true), |(cursor, contiguous), header| {
+                let start = usize::try_from(header.offset_field()).ok();
+                let end = usize::try_from(header.offset_end()).ok();
+                match (start, end) {
+                    (Some(start), Some(end)) if start == cursor => (end, contiguous),
+                    _ => (cursor, false),
+                }
+            });
     let blank = if part.flags().contains(PartFlags::NO_BLANK_LINE) {
         0
     } else if bytes
@@ -286,44 +284,44 @@ pub(crate) fn shown(
         .map(Field::name)
         .collect();
     let outer_fields = fields_of(outer);
-    let mut out = Vec::with_capacity(outer.raw().len() + content.len() + 32);
-    for field in &outer_fields {
-        if field.is_content() || carried.iter().any(|c| c.eq_ignore_ascii_case(field.name())) {
-            continue;
-        }
-        out.extend_from_slice(field.bytes);
-    }
-    out.extend_from_slice(b"MIME-Version: 1.0\r\n");
-    for &field in &inner_fields {
-        if replaces(field) {
-            out.extend_from_slice(field.bytes);
-        }
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(inner.body);
+    let kept = outer_fields
+        .iter()
+        .filter(|field| {
+            !(field.is_content() || carried.iter().any(|c| c.eq_ignore_ascii_case(field.name())))
+        })
+        .map(|field| field.bytes);
+    let replacing = inner_fields
+        .iter()
+        .copied()
+        .filter(|&field| replaces(field))
+        .map(|field| field.bytes);
+    let message = kept
+        .chain([&b"MIME-Version: 1.0\r\n"[..]])
+        .chain(replacing)
+        .chain([&b"\r\n"[..], inner.body])
+        .collect::<Vec<&[u8]>>()
+        .concat();
     let protected = inner_fields
         .iter()
         .filter(|field| !field.is_content())
         .map(|field| (field.name().to_owned(), field.value()))
         .collect();
-    Shown {
-        message: out,
-        protected,
-    }
+    Shown { message, protected }
 }
 
 /// `bytes` with every line ending a CRLF: the canonical form RFC 3156 signs.
 pub(crate) fn crlf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 40);
-    let mut previous = 0u8;
-    for &b in bytes {
-        if b == b'\n' && previous != b'\r' {
-            out.push(b'\r');
-        }
-        out.push(b);
-        previous = b;
-    }
-    out
+    bytes
+        .iter()
+        .enumerate()
+        .flat_map(|(at, &b)| {
+            let before = at.checked_sub(1).and_then(|before| bytes.get(before));
+            (b == b'\n' && before != Some(&b'\r'))
+                .then_some(b'\r')
+                .into_iter()
+                .chain([b])
+        })
+        .collect()
 }
 
 #[cfg(test)]

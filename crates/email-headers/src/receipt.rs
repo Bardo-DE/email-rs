@@ -153,29 +153,34 @@ fn is_disposition_report(message: MessageRef<'_>) -> bool {
 /// or more than `max`. Reading stops one past `max`, so a header naming thousands costs no more
 /// than one naming a handful.
 fn mailboxes(message: MessageRef<'_>, max: usize) -> Option<Vec<Mailbox>> {
-    let mut out: Vec<Mailbox> = Vec::new();
-    for header in message.headers().all(HeaderName::DispositionNotificationTo) {
-        let parsed = addresses(header);
-        let Some(list) = parsed.value().as_address() else {
-            continue;
-        };
-        for addr in list.mailboxes() {
-            let Ok(mailbox) = Mailbox::try_from(&addr) else {
-                continue;
-            };
-            if out
+    message
+        .headers()
+        .all(HeaderName::DispositionNotificationTo)
+        .flat_map(|header| {
+            let parsed = addresses(header);
+            parsed
+                .value()
+                .as_address()
+                .map(|list| {
+                    list.mailboxes()
+                        .filter_map(|addr| Mailbox::try_from(&addr).ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .try_fold(Vec::new(), |mut kept: Vec<Mailbox>, mailbox| {
+            if kept
                 .iter()
-                .any(|kept| kept.address.eq_ignore_ascii_case(&mailbox.address))
+                .any(|had| had.address.eq_ignore_ascii_case(&mailbox.address))
             {
-                continue;
+                return Some(kept);
             }
-            if out.len() >= max {
-                return None;
-            }
-            out.push(mailbox);
-        }
-    }
-    (!out.is_empty()).then_some(out)
+            (kept.len() < max).then(|| {
+                kept.push(mailbox);
+                kept
+            })
+        })
+        .filter(|kept| !kept.is_empty())
 }
 
 /// A field's raw value as an address list, whatever form the caller's parser gave it.

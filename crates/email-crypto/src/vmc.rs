@@ -131,9 +131,9 @@ pub fn verify(
         return Err(MarkProblem::NotForDomain.into());
     }
     let issuers = chain_to_anchor(leaf, pool, anchors).ok_or(MarkProblem::Untrusted)?;
-    for issuer in issuers {
-        dating(issuer, at)?;
-    }
+    issuers
+        .into_iter()
+        .try_for_each(|issuer| dating(issuer, at))?;
     let extension = leaf
         .inner
         .tbs_certificate
@@ -180,6 +180,7 @@ pub fn svg_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Some(bytes.to_vec());
     }
+    // `read_to_end` fills a buffer it is given: the reader's API takes `&mut`.
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(bytes)
         .take(MAX_SVG as u64 + 1)
@@ -211,11 +212,12 @@ fn names(cert: &Certificate, domain: &str) -> bool {
 fn svg_data_url(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (head, body) = rest.split_once(',')?;
-    let mut params = head.split(';').map(str::trim);
-    if !params.next()?.eq_ignore_ascii_case("image/svg+xml") {
-        return None;
-    }
-    if !params.any(|p| p.eq_ignore_ascii_case("base64")) {
+    let (media, params) = head.split_once(';')?;
+    if !media.trim().eq_ignore_ascii_case("image/svg+xml")
+        || !params
+            .split(';')
+            .any(|p| p.trim().eq_ignore_ascii_case("base64"))
+    {
         return None;
     }
     // Four characters of base64 carry three bytes; a larger body cannot hold an allowed SVG.
@@ -337,14 +339,15 @@ fn tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// The elements inside a constructed one's contents, each as its tag and contents.
-fn children(mut bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let mut out = Vec::new();
-    while !bytes.is_empty() {
-        let (tag, content, rest) = tlv(bytes)?;
-        out.push((tag, content));
-        bytes = rest;
-    }
-    Some(out)
+fn children(bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    // Each step is the element at the start of what the last left, or `None` where one does not
+    // read, which ends the walk and the whole read.
+    std::iter::successors((!bytes.is_empty()).then(|| tlv(bytes)), |step| match step {
+        Some((_, _, rest)) if !rest.is_empty() => Some(tlv(rest)),
+        _ => None,
+    })
+    .map(|step| step.map(|(tag, content, _)| (tag, content)))
+    .collect()
 }
 
 #[cfg(test)]

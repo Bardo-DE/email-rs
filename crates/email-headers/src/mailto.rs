@@ -82,33 +82,70 @@ impl MailtoUri {
         // write it into the last field.
         let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let mut out = Self {
-            to: recipients(path),
-            ..Self::default()
+        let fields: Vec<Field<'_>> = query.split('&').filter_map(Field::read).collect();
+        let values = |kind: Kind| {
+            fields
+                .iter()
+                .filter(move |field| field.kind == kind)
+                .map(|field| field.value)
         };
-        let (mut subject, mut body) = (None, None);
-        for field in query.split('&') {
-            let Some((name, value)) = field.split_once('=') else {
-                continue;
-            };
-            match percent_decode(name).to_ascii_lowercase().as_str() {
-                "to" => out.to.extend(recipients(value)),
-                "cc" => out.cc.extend(recipients(value)),
-                "bcc" => out.bcc.extend(recipients(value)),
-                "subject" if subject.is_none() => subject = Some(percent_decode(value)),
-                "body" if body.is_none() => body = Some(percent_decode(value)),
-                _ => {}
-            }
-        }
-        out.subject = one_line(&subject.unwrap_or_default());
-        out.body = body
-            .unwrap_or_default()
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let out = Self {
+            to: recipients(path)
+                .into_iter()
+                .chain(values(Kind::To).flat_map(recipients))
+                .collect(),
+            cc: values(Kind::Cc).flat_map(recipients).collect(),
+            bcc: values(Kind::Bcc).flat_map(recipients).collect(),
+            subject: one_line(
+                &values(Kind::Subject)
+                    .next()
+                    .map(percent_decode)
+                    .unwrap_or_default(),
+            ),
+            body: values(Kind::Body)
+                .next()
+                .map(percent_decode)
+                .unwrap_or_default()
+                .replace("\r\n", "\n")
+                .replace('\r', "\n"),
+        };
         if out.to.len() + out.cc.len() + out.bcc.len() > limits.max_recipients() {
             return Err(Error::limit(Limit::Recipients));
         }
         Ok(out)
+    }
+}
+
+/// The fields of a `mailto:` URI this reader keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    To,
+    Cc,
+    Bcc,
+    Subject,
+    Body,
+}
+
+/// One `name=value` of a URI's query, its value still as written.
+#[derive(Debug, Clone, Copy)]
+struct Field<'a> {
+    kind: Kind,
+    value: &'a str,
+}
+
+impl<'a> Field<'a> {
+    /// The field `text` is, or `None` for a part with no `=` or a name this reader drops.
+    fn read(text: &'a str) -> Option<Field<'a>> {
+        let (name, value) = text.split_once('=')?;
+        let kind = match percent_decode(name).to_ascii_lowercase().as_str() {
+            "to" => Kind::To,
+            "cc" => Kind::Cc,
+            "bcc" => Kind::Bcc,
+            "subject" => Kind::Subject,
+            "body" => Kind::Body,
+            _ => return None,
+        };
+        Some(Field { kind, value })
     }
 }
 

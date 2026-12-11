@@ -16,6 +16,7 @@ use super::autocrypt::Header;
 use super::keys::{PublicKey, timestamp};
 use super::rpgp::pgp_error;
 use super::standing;
+use crate::common::random_bytes;
 use crate::entity::{Field, concat, crlf, entity};
 use crate::time::unix_secs;
 use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
@@ -27,6 +28,7 @@ use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{KeyFlags, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{KeyDetails, Password, SigningKey};
+use std::borrow::Cow;
 use std::time::SystemTime;
 
 /// The fields copied into the encrypted part as protected headers unless [`Options`] names
@@ -209,8 +211,7 @@ fn seal(
 
 /// A boundary no content will contain: 128 random bits, hex.
 fn boundary(prefix: &str, rng: &mut impl Rng) -> String {
-    let mut bytes = [0u8; 16];
-    rng.fill_bytes(&mut bytes);
+    let bytes: [u8; 16] = random_bytes(rng);
     if prefix.is_empty() {
         format!("pgp-{}", hex::encode(bytes))
     } else {
@@ -220,56 +221,53 @@ fn boundary(prefix: &str, rng: &mut impl Rng) -> String {
 
 /// The multipart/signed message: the outer fields, the entity as it was signed, the signature.
 fn signed(outer: &[Field<'_>], entity: &[u8], signature: &str, boundary: &str) -> Vec<u8> {
-    let mut out = concat(outer);
-    out.extend_from_slice(
-        format!(
-            "MIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n \
-             protocol=\"application/pgp-signature\"; boundary=\"{boundary}\"\r\n\r\n\
-             This is an OpenPGP/MIME signed message (RFC 4880 and 3156)\r\n--{boundary}\r\n"
-        )
-        .as_bytes(),
+    let opening = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n \
+         protocol=\"application/pgp-signature\"; boundary=\"{boundary}\"\r\n\r\n\
+         This is an OpenPGP/MIME signed message (RFC 4880 and 3156)\r\n--{boundary}\r\n"
     );
-    out.extend_from_slice(entity);
-    out.extend_from_slice(
-        format!(
-            "\r\n--{boundary}\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\
-             Content-Description: OpenPGP digital signature\r\n\
-             Content-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n"
-        )
-        .as_bytes(),
+    let signature_part = format!(
+        "\r\n--{boundary}\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\
+         Content-Description: OpenPGP digital signature\r\n\
+         Content-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n"
     );
-    out.extend_from_slice(&crlf(signature.as_bytes()));
-    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    out
+    [
+        &concat(outer)[..],
+        opening.as_bytes(),
+        entity,
+        signature_part.as_bytes(),
+        &crlf(signature.as_bytes())[..],
+        format!("\r\n--{boundary}--\r\n").as_bytes(),
+    ]
+    .concat()
 }
 
 /// The multipart/encrypted message: the outer fields — with the subject hidden when
 /// `hides_subject`, because it travels inside — the version part, the OpenPGP message.
 fn encrypted(outer: &[Field<'_>], armored: &str, boundary: &str, hides_subject: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    for field in outer {
+    let fields = outer.iter().map(|field| {
         if hides_subject && field.is_named("Subject") {
-            out.extend_from_slice(b"Subject: ...\r\n");
+            &b"Subject: ...\r\n"[..]
         } else {
-            out.extend_from_slice(field.bytes);
+            field.bytes
         }
-    }
-    out.extend_from_slice(
-        format!(
-            "MIME-Version: 1.0\r\nContent-Type: multipart/encrypted;\r\n \
-             protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\"\r\n\r\n\
-             This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n\
-             --{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\
-             Content-Description: PGP/MIME version identification\r\n\r\nVersion: 1\r\n\r\n\
-             --{boundary}\r\nContent-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
-             Content-Description: OpenPGP encrypted message\r\n\
-             Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n"
-        )
-        .as_bytes(),
+    });
+    let opening = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/encrypted;\r\n \
+         protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\"\r\n\r\n\
+         This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n\
+         --{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\
+         Content-Description: PGP/MIME version identification\r\n\r\nVersion: 1\r\n\r\n\
+         --{boundary}\r\nContent-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
+         Content-Description: OpenPGP encrypted message\r\n\
+         Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n"
     );
-    out.extend_from_slice(&crlf(armored.as_bytes()));
-    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    out
+    let armored = crlf(armored.as_bytes());
+    let closing = format!("\r\n--{boundary}--\r\n");
+    fields
+        .chain([opening.as_bytes(), &armored[..], closing.as_bytes()])
+        .collect::<Vec<&[u8]>>()
+        .concat()
 }
 
 /// The entity that is encrypted: protected copies of the message's own fields, gossip, then
@@ -281,37 +279,37 @@ fn protected(
     gossip: &[Header],
     protected_headers: &[&str],
 ) -> Result<Vec<u8>> {
-    let mut inner = Vec::new();
-    for field in outer {
-        if protected_headers.iter().any(|name| field.is_named(name)) {
-            inner.extend_from_slice(field.bytes);
-        }
-    }
-    for header in gossip {
-        inner.extend_from_slice(&header.to_gossip_field()?);
-    }
-    let mut typed = false;
-    for field in content {
+    let kept = outer
+        .iter()
+        .filter(|field| protected_headers.iter().any(|name| field.is_named(name)))
+        .map(|field| Cow::Borrowed(field.bytes));
+    let gossiped = gossip
+        .iter()
+        .map(|header| header.to_gossip_field().map(Cow::Owned))
+        .collect::<Result<Vec<Cow<'_, [u8]>>>>()?;
+    let typed = content.iter().any(|field| field.is_named("Content-Type"));
+    let carried = content.iter().map(|field| {
         if field.is_named("Content-Type") {
             let bare = field
                 .bytes
                 .strip_suffix(b"\r\n")
                 .or_else(|| field.bytes.strip_suffix(b"\n"))
                 .unwrap_or(field.bytes);
-            inner.extend_from_slice(bare);
-            inner.extend_from_slice(b"; protected-headers=\"v1\"\r\n");
-            typed = true;
+            Cow::Owned([bare, &b"; protected-headers=\"v1\"\r\n"[..]].concat())
         } else {
-            inner.extend_from_slice(field.bytes);
+            Cow::Borrowed(field.bytes)
         }
-    }
-    if !typed {
-        inner.extend_from_slice(
-            b"Content-Type: text/plain; charset=utf-8; protected-headers=\"v1\"\r\n",
-        );
-    }
-    inner.extend_from_slice(b"\r\n");
-    inner.extend_from_slice(body);
+    });
+    let untyped = (!typed).then_some(Cow::Borrowed(
+        &b"Content-Type: text/plain; charset=utf-8; protected-headers=\"v1\"\r\n"[..],
+    ));
+    let inner = kept
+        .chain(gossiped)
+        .chain(carried)
+        .chain(untyped)
+        .chain([Cow::Borrowed(&b"\r\n"[..]), Cow::Borrowed(body)])
+        .collect::<Vec<_>>()
+        .concat();
     Ok(crlf(&inner))
 }
 
@@ -367,21 +365,23 @@ fn encrypt_armored(
 ) -> Result<String> {
     let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
         .seipd_v1(&mut *rng, SymmetricKeyAlgorithm::AES256);
-    for cert in recipients {
+    // The message builder is rPGP's: each step is a `&mut self` call on it.
+    recipients.iter().try_for_each(|cert| -> Result<()> {
         let targets = encryption_keys(cert, now);
         if targets.is_empty() {
             return Err(Error::new(ErrorKind::CannotEncryptTo {
                 recipient: Recipient::OpenPgp(cert.fingerprint()),
             }));
         }
-        for target in targets {
+        targets.into_iter().try_for_each(|target| {
             match target {
                 Target::Sub(sub) => builder.encrypt_to_key(&mut *rng, sub),
                 Target::Primary(primary) => builder.encrypt_to_key(&mut *rng, primary),
             }
-            .map_err(pgp_error)?;
-        }
-    }
+            .map(|_| ())
+            .map_err(pgp_error)
+        })
+    })?;
     if let Some(signer) = signer {
         unlocked(signer)?;
         let key = signing_key(signer)?;
@@ -391,9 +391,6 @@ fn encrypt_armored(
             HashAlgorithm::Sha256,
             subpackets(key, now)?,
         );
-        return builder
-            .to_armored_string(&mut *rng, ArmorOptions::default())
-            .map_err(pgp_error);
     }
     builder
         .to_armored_string(&mut *rng, ArmorOptions::default())

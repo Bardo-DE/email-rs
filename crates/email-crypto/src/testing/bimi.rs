@@ -210,17 +210,15 @@ impl AsExtension for Logotype {
 }
 
 fn element(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
     let len = content.len();
-    if len < 0x80 {
-        out.push(len as u8);
+    let length: Vec<u8> = if len < 0x80 {
+        vec![len as u8]
     } else if len < 0x100 {
-        out.extend_from_slice(&[0x81, len as u8]);
+        vec![0x81, len as u8]
     } else {
-        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
-    }
-    out.extend_from_slice(content);
-    out
+        vec![0x82, (len >> 8) as u8, len as u8]
+    };
+    [&[tag][..], &length[..], content].concat()
 }
 
 /// RFC 3709's LogotypeExtn with one subject logo: `logo` as a base64 `data:` URL, stated with

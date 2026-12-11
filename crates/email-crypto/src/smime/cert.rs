@@ -3,6 +3,7 @@
 use super::Fingerprint;
 use super::asn1;
 use super::smime_error;
+use crate::common::distinct;
 use crate::{Error, Limits, Result};
 use der::{Decode, Encode};
 use rsa::traits::PublicKeyParts as _;
@@ -52,28 +53,43 @@ pub fn read_certs(bytes: &[u8]) -> Result<Vec<Certificate>> {
 /// certificates, [`Limits::rsa_bits`] for an RSA key.
 pub fn read_certs_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>> {
     limits.check_input(bytes.len())?;
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
     let text = String::from_utf8_lossy(bytes);
-    if text.contains(BEGIN) {
-        let mut out = Vec::new();
-        let mut rest = text.as_ref();
-        while let Some(start) = rest.find(BEGIN) {
-            limits.check_items(out.len() + 1)?;
-            let from_start = rest.get(start..).unwrap_or_default();
-            let Some(end) = from_start.find(END) else {
-                return Err(Error::smime("a PEM certificate is cut short"));
-            };
-            let block_end = end + END.len();
-            let block = from_start.get(..block_end).unwrap_or_default();
+    if text.contains(PEM_BEGIN) {
+        // Each block in turn, until the text holds no more or one is cut short.
+        std::iter::successors(next_block(&text), |step| {
+            step.as_ref().ok().and_then(|&(_, tail)| next_block(tail))
+        })
+        .enumerate()
+        .map(|(count, step)| {
+            limits.check_items(count + 1)?;
+            let (block, _) = step?;
             let (_, der) = der::pem::decode_vec(block.as_bytes())
                 .map_err(|e| smime_error("a PEM certificate", e))?;
-            out.push(Certificate::from_der_with(&der, limits)?);
-            rest = from_start.get(block_end..).unwrap_or_default();
-        }
-        return Ok(out);
+            Certificate::from_der_with(&der, limits)
+        })
+        .collect()
+    } else {
+        Ok(vec![Certificate::from_der_with(bytes, limits)?])
     }
-    Ok(vec![Certificate::from_der_with(bytes, limits)?])
+}
+
+const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END: &str = "-----END CERTIFICATE-----";
+
+/// The first PEM certificate block in `text`, and the text after it. `None` when there is no
+/// block, an error when one is cut short.
+fn next_block(text: &str) -> Option<Result<(&str, &str)>> {
+    let from_start = text.get(text.find(PEM_BEGIN)?..).unwrap_or_default();
+    Some(match from_start.find(PEM_END) {
+        None => Err(Error::smime("a PEM certificate is cut short")),
+        Some(end) => {
+            let block_end = end + PEM_END.len();
+            Ok((
+                from_start.get(..block_end).unwrap_or_default(),
+                from_start.get(block_end..).unwrap_or_default(),
+            ))
+        }
+    })
 }
 
 impl TryFrom<&[u8]> for Certificate {
@@ -173,33 +189,36 @@ impl Certificate {
     /// only when there are none, the subject's `emailAddress` attributes (RFC 8550 §3).
     #[must_use]
     pub fn emails(&self) -> Vec<String> {
-        let mut found: Vec<String> = Vec::new();
-        if let Ok(Some((_, san))) = self.inner.tbs_certificate.get::<SubjectAltName>() {
-            for name in &san.0 {
-                if let GeneralName::Rfc822Name(email) = name {
-                    found.push(email.as_str().to_owned());
-                }
-            }
-        }
-        if found.is_empty() {
-            for rdn in self.inner.tbs_certificate.subject.0.iter() {
-                for attribute in rdn.0.iter() {
-                    if attribute.oid == asn1::EMAIL_ADDRESS
-                        && let Ok(text) = attribute.value.decode_as::<der::asn1::Ia5String>()
-                    {
-                        found.push(text.as_str().to_owned());
-                    }
-                }
-            }
-        }
-        let mut out: Vec<String> = Vec::new();
-        for email in found {
-            let email = email.trim().to_ascii_lowercase();
-            if !email.is_empty() && !out.contains(&email) {
-                out.push(email);
-            }
-        }
-        out
+        let tbs = &self.inner.tbs_certificate;
+        let named: Vec<String> = tbs
+            .get::<SubjectAltName>()
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|(_, san)| san.0)
+            .filter_map(|name| match name {
+                GeneralName::Rfc822Name(email) => Some(email.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let found: Vec<String> = if named.is_empty() {
+            tbs.subject
+                .0
+                .iter()
+                .flat_map(|rdn| rdn.0.iter())
+                .filter(|attribute| attribute.oid == asn1::EMAIL_ADDRESS)
+                .filter_map(|attribute| attribute.value.decode_as::<der::asn1::Ia5String>().ok())
+                .map(|text| text.as_str().to_owned())
+                .collect()
+        } else {
+            named
+        };
+        distinct(
+            found
+                .iter()
+                .map(|email| email.trim().to_ascii_lowercase())
+                .filter(|email| !email.is_empty()),
+        )
     }
 
     /// Whether it names `address`, compared whole and without regard to case.

@@ -487,9 +487,10 @@ fn detached(
             signer: None,
         });
     };
-    let mut checked = signed_data(&info, Some(&data), keys, coverage, from, limits);
-    checked.content = signed.raw().to_vec();
-    Some(checked)
+    Some(Checked {
+        content: signed.raw().to_vec(),
+        ..signed_data(&info, Some(&data), keys, coverage, from, limits)
+    })
 }
 
 /// The first S/MIME-signed part anywhere below `entity`, checked, as [`Coverage::Part`].
@@ -503,21 +504,23 @@ fn nested(
     if depth > MAX_DEPTH {
         return Ok(None);
     }
-    for child in entity.children() {
-        let found = if is_signed(child) {
-            check_unambiguous(child, Format::Smime)?;
-            detached(child, keys, Coverage::Part, from, limits)
-        } else if is_pkcs7(child) {
-            check_unambiguous(child, Format::Smime)?;
-            content_info(child, limits)
-                .filter(|info| info.content_type == asn1::SIGNED_DATA)
-                .map(|info| signed_data(&info, None, keys, Coverage::Part, from, limits))
-        } else {
-            nested(child, keys, from, depth + 1, limits)?
-        };
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
+    // The first child that has a signed part below it, or the first error, whichever comes first;
+    // the children after it are not read.
+    entity
+        .children()
+        .map(|child| -> Result<Option<Checked>> {
+            Ok(if is_signed(child) {
+                check_unambiguous(child, Format::Smime)?;
+                detached(child, keys, Coverage::Part, from, limits)
+            } else if is_pkcs7(child) {
+                check_unambiguous(child, Format::Smime)?;
+                content_info(child, limits)
+                    .filter(|info| info.content_type == asn1::SIGNED_DATA)
+                    .map(|info| signed_data(&info, None, keys, Coverage::Part, from, limits))
+            } else {
+                nested(child, keys, from, depth + 1, limits)?
+            })
+        })
+        .find_map(Result::transpose)
+        .transpose()
 }

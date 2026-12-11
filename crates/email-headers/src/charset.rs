@@ -23,6 +23,7 @@ use crate::header::{fields, split_head};
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
 use mail_parser::MessageParser;
+use std::borrow::Cow;
 
 /// `raw` with every top-level header field that is not UTF-8 decoded into UTF-8, or `None` when
 /// every field already was — the common case, which costs one UTF-8 check of the header block.
@@ -63,20 +64,24 @@ pub fn decode_headers(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
         .filter(|field| std::str::from_utf8(field).is_err())
         .collect();
     let encoding = choose(raw, &foreign, limits.max_charset_probe());
-    let mut out = Vec::with_capacity(raw.len() + raw.len() / 4);
-    for field in fields {
+    let decoded = fields.into_iter().map(|field| {
         if std::str::from_utf8(field).is_ok() {
-            out.extend_from_slice(field);
+            Cow::Borrowed(field)
         } else {
             // With replacement, as a last resort: a field the chosen charset cannot decode in
             // full keeps what it can, which is still more than U+FFFD for every byte.
-            let (text, _) = encoding.decode_without_bom_handling(field);
-            out.extend_from_slice(text.as_bytes());
+            match encoding.decode_without_bom_handling(field).0 {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            }
         }
-    }
-    out.extend_from_slice(unread);
-    out.extend_from_slice(body);
-    Some(out)
+    });
+    Some(
+        decoded
+            .chain([Cow::Borrowed(unread), Cow::Borrowed(body)])
+            .collect::<Vec<_>>()
+            .concat(),
+    )
 }
 
 /// How much of `head` to read: all of it when it fits in `max`, else up to the end of the last
@@ -135,19 +140,23 @@ fn usable(label: &str) -> Option<&'static Encoding> {
 }
 
 fn guess(foreign: &[&[u8]], tld: Option<&[u8]>, probe: usize) -> &'static Encoding {
-    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-    let mut left = probe;
-    for field in foreign {
-        if left == 0 {
-            break;
+    // The fields shown, each cut to what is left of the probe, up to the one that uses it up.
+    let shown = foreign.iter().scan(probe, |left, field| {
+        if *left == 0 {
+            return None;
         }
-        let shown = field.get(..left).unwrap_or(field);
-        left -= shown.len();
+        let shown = field.get(..*left).unwrap_or(field);
+        *left -= shown.len();
+        Some(shown)
+    });
+    // The detector's API is a sink: it takes its input by `&mut self`.
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    shown.for_each(|shown| {
         detector.feed(shown, false);
         // A field boundary is a line break in the message; telling the detector so keeps the
         // last byte of one field from pairing with the first of the next.
         detector.feed(b"\n", false);
-    }
+    });
     detector.feed(b"", true);
     detector.guess(tld, Utf8Detection::Deny)
 }

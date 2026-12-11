@@ -53,21 +53,27 @@ pub fn replace(message: &[u8], at: SystemTime) -> Vec<u8> {
     }
     let stamped = format!("Date: {date}{eol}");
 
-    let mut out = Vec::with_capacity(message.len() + stamped.len());
-    let mut placed = false;
-    for field in fields(head) {
-        if !is_date(field) {
-            out.extend_from_slice(field);
-        } else if !placed {
-            out.extend_from_slice(stamped.as_bytes());
-            placed = true;
+    let all = fields(head);
+    // The first `Date` is replaced where it stands, any later one is dropped, and a message with
+    // none gains one at the top.
+    let first = all.iter().position(|field| is_date(field));
+    let kept = all.iter().enumerate().filter_map(|(at, field)| {
+        if Some(at) == first {
+            Some(stamped.as_bytes())
+        } else if is_date(field) {
+            None
+        } else {
+            Some(*field)
         }
-    }
-    if !placed {
-        out.splice(0..0, stamped.bytes());
-    }
-    out.extend_from_slice(body);
-    out
+    });
+    first
+        .is_none()
+        .then_some(stamped.as_bytes())
+        .into_iter()
+        .chain(kept)
+        .chain([body])
+        .collect::<Vec<&[u8]>>()
+        .concat()
 }
 
 /// `at` as an RFC 5322 `date-time` in UTC, clamped to what a four-digit year holds.
@@ -114,43 +120,74 @@ pub fn is_resent(message: &[u8]) -> bool {
     fields(head).into_iter().any(is_resent_field)
 }
 
+/// The `Resent-` fields a block holds once each, by name.
+const ONCE: [&[u8]; 4] = [
+    b"Resent-Date",
+    b"Resent-From",
+    b"Resent-Sender",
+    b"Resent-Message-ID",
+];
+
+/// Where a walk down the header is in the newest block of `Resent-` fields.
+#[derive(Debug, Clone, Copy, Default)]
+struct Block {
+    /// Which of [`ONCE`] the block has had so far, one bit each.
+    seen: u8,
+    /// Whether the block is over: one of [`ONCE`] has come a second time.
+    over: bool,
+    /// Whether the block's `Resent-Date` has been found, and so replaced.
+    placed: bool,
+}
+
+impl Block {
+    /// Where the walk is after `field`, and whether `field` is the block's `Resent-Date` to be
+    /// replaced.
+    fn step(self, field: &[u8]) -> (Block, bool) {
+        if !is_resent_field(field) {
+            return (self, false);
+        }
+        let once = header::name(field)
+            .and_then(|n| ONCE.iter().position(|name| n.eq_ignore_ascii_case(name)));
+        let bit = once.map_or(0, |at| 1_u8 << at);
+        let over = self.over || (self.seen & bit) != 0;
+        let stamp = once == Some(0) && !over && !self.placed;
+        let next = Block {
+            seen: self.seen | bit,
+            over,
+            placed: self.placed || stamp,
+        };
+        (next, stamp)
+    }
+}
+
 /// [`replace`] for a redirected message, `stamped` being the whole `Resent-Date` line.
 fn replace_resent(head: &[u8], body: &[u8], stamped: &str) -> Vec<u8> {
-    const ONCE: [&[u8]; 4] = [
-        b"Resent-Date",
-        b"Resent-From",
-        b"Resent-Sender",
-        b"Resent-Message-ID",
-    ];
-    let mut out = Vec::with_capacity(head.len() + body.len() + stamped.len());
-    // Which of `ONCE` the newest block has had, and whether the block is over.
-    let mut seen = [false; 4];
-    let mut block_over = false;
-    let mut placed = false;
-    let mut block_start = None;
-    for field in fields(head) {
-        if is_resent_field(field) {
-            block_start.get_or_insert(out.len());
-            let once = ONCE
-                .iter()
-                .position(|name| header::name(field).is_some_and(|n| n.eq_ignore_ascii_case(name)));
-            if let Some(slot) = once.and_then(|at| seen.get_mut(at)) {
-                block_over |= std::mem::replace(slot, true);
-            }
-            if once == Some(0) && !block_over && !placed {
-                out.extend_from_slice(stamped.as_bytes());
-                placed = true;
-                continue;
-            }
-        }
-        out.extend_from_slice(field);
-    }
-    if !placed {
-        let at = block_start.unwrap_or(0);
-        out.splice(at..at, stamped.bytes());
-    }
-    out.extend_from_slice(body);
-    out
+    let all = fields(head);
+    let block_start = all.iter().position(|field| is_resent_field(field));
+    let marked: Vec<(&[u8], bool)> = all
+        .iter()
+        .scan(Block::default(), |block, field| {
+            let (next, stamp) = block.step(field);
+            *block = next;
+            Some((*field, stamp))
+        })
+        .collect();
+    let placed = marked.iter().any(|&(_, stamp)| stamp);
+    let pieces: Vec<&[u8]> = marked
+        .iter()
+        .map(|&(field, stamp)| if stamp { stamped.as_bytes() } else { field })
+        .collect();
+    // With no `Resent-Date` in the block, one goes before the block's first field (every field
+    // above it stays where it was), or at the top when there is no block.
+    let (before, after) = pieces.split_at(block_start.unwrap_or(0));
+    before
+        .iter()
+        .copied()
+        .chain((!placed).then_some(stamped.as_bytes()))
+        .chain(after.iter().copied())
+        .chain([body])
+        .collect::<Vec<&[u8]>>()
+        .concat()
 }
 
 #[cfg(test)]

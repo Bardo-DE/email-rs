@@ -12,11 +12,9 @@ pub(super) fn convert_fingerprint(fp: &pgp::types::Fingerprint) -> Option<Finger
 }
 
 pub(super) fn convert_key_id(id: &pgp::types::KeyId) -> KeyId {
-    let mut bytes = [0u8; 8];
     // A key id is eight bytes by construction; a shorter slice leaves the rest zero.
     let raw: &[u8] = id.as_ref();
-    for (to, from) in bytes.iter_mut().zip(raw) {
-        *to = *from;
-    }
-    KeyId::from(bytes)
+    KeyId::from(std::array::from_fn::<u8, 8, _>(|at| {
+        raw.get(at).copied().unwrap_or(0)
+    }))
 }

@@ -14,6 +14,7 @@
 
 use crate::Limits;
 use der::Decode;
+use std::borrow::Cow;
 
 /// How to read a constructed context-specific tag holding only OCTET STRINGs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,14 +42,8 @@ where
 /// `bytes`, one BER value and nothing after it, as DER, reading at most `max_nodes` elements.
 /// `None` when it is not BER, is past the limit, or is followed by anything.
 pub(crate) fn to_der(bytes: &[u8], implicit: Implicit, max_nodes: usize) -> Option<Vec<u8>> {
-    let mut budget = max_nodes;
-    let (node, used) = read(bytes, 0, &mut budget)?;
-    if used != bytes.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    write(&node, implicit, &mut out);
-    Some(out)
+    let Read { node, used, .. } = read(bytes, 0, max_nodes)?;
+    (used == bytes.len()).then(|| write(&node, implicit))
 }
 
 /// One value read: its tag bytes, and either its content or its children.
@@ -67,131 +62,197 @@ const OCTET_STRING: u8 = 0x04;
 const CONSTRUCTED: u8 = 0x20;
 const CONTEXT: u8 = 0x80;
 
-/// The value at the start of `bytes`, and how many bytes it took. Each value read, children
-/// included, comes out of `budget`: a few kilobytes of tiny elements would otherwise cost
-/// memory by the million.
-fn read<'a>(bytes: &'a [u8], depth: usize, budget: &mut usize) -> Option<(Node<'a>, usize)> {
+/// A value read, how many bytes it took, and what is left of the budget after it.
+struct Read<'a> {
+    node: Node<'a>,
+    used: usize,
+    budget: usize,
+}
+
+/// The value at the start of `bytes`. Each value read, children included, comes out of `budget`:
+/// a few kilobytes of tiny elements would otherwise cost memory by the million.
+fn read<'a>(bytes: &'a [u8], depth: usize, budget: usize) -> Option<Read<'a>> {
     if depth > MAX_DEPTH {
         return None;
     }
-    *budget = budget.checked_sub(1)?;
+    let budget = budget.checked_sub(1)?;
     let first = *bytes.first()?;
-    let mut at = 1;
-    if first & 0x1F == 0x1F {
-        // A tag number too big for five bits continues in base 128.
-        loop {
-            let b = *bytes.get(at)?;
-            at += 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-    }
-    let tag = bytes.get(..at)?;
-    let len_byte = *bytes.get(at)?;
-    at += 1;
+    // A tag number too big for five bits continues in base 128, up to a byte with its top bit
+    // clear.
+    let tag_end = if first & 0x1F == 0x1F {
+        bytes.get(1..)?.iter().position(|b| b & 0x80 == 0)? + 2
+    } else {
+        1
+    };
+    let tag = bytes.get(..tag_end)?;
+    let len_byte = *bytes.get(tag_end)?;
+    let after = bytes.get(tag_end + 1..)?;
     let constructed = first & CONSTRUCTED != 0;
     if len_byte == 0x80 {
         // Indefinite: children until the end-of-contents octets.
         if !constructed {
             return None;
         }
-        let mut children = Vec::new();
-        loop {
-            if bytes.get(at..at + 2)? == [0, 0] {
-                return Some((Node::Constructed { tag, children }, at + 2));
-            }
-            let (child, used) = read(bytes.get(at..)?, depth + 1, budget)?;
-            children.push(child);
-            at += used;
-        }
+        // The iterator is the scanner's state: afterwards it says where the children ended and
+        // what is left of the budget.
+        let mut siblings = Children {
+            rest: after,
+            depth: depth + 1,
+            budget,
+            ends: Ends::Indefinite,
+        };
+        let children = siblings.by_ref().collect::<Result<Vec<_>, _>>().ok()?;
+        return Some(Read {
+            node: Node::Constructed { tag, children },
+            used: bytes.len().saturating_sub(siblings.rest.len()) + 2,
+            budget: siblings.budget,
+        });
     }
-    let length = if len_byte < 0x80 {
-        usize::from(len_byte)
+    let (length, digits) = if len_byte < 0x80 {
+        (usize::from(len_byte), 0)
     } else {
-        let count = usize::from(len_byte & 0x7F);
-        if count > 4 {
+        let digits = usize::from(len_byte & 0x7F);
+        if digits > 4 {
             return None;
         }
-        let mut length = 0usize;
-        for _ in 0..count {
-            length = (length << 8) | usize::from(*bytes.get(at)?);
-            at += 1;
-        }
-        length
+        let length = after
+            .get(..digits)?
+            .iter()
+            .fold(0usize, |length, &b| (length << 8) | usize::from(b));
+        (length, digits)
     };
-    let content = bytes.get(at..at.checked_add(length)?)?;
-    let end = at + length;
+    let start = tag_end + 1 + digits;
+    let content = bytes.get(start..start.checked_add(length)?)?;
+    let used = start + length;
     if !constructed {
-        return Some((Node::Primitive { tag, content }, end));
+        return Some(Read {
+            node: Node::Primitive { tag, content },
+            used,
+            budget,
+        });
     }
-    let mut children = Vec::new();
-    let mut inner = 0;
-    while inner < content.len() {
-        let (child, used) = read(content.get(inner..)?, depth + 1, budget)?;
-        children.push(child);
-        inner += used;
+    let mut siblings = Children {
+        rest: content,
+        depth: depth + 1,
+        budget,
+        ends: Ends::Definite,
+    };
+    let children = siblings.by_ref().collect::<Result<Vec<_>, _>>().ok()?;
+    Some(Read {
+        node: Node::Constructed { tag, children },
+        used,
+        budget: siblings.budget,
+    })
+}
+
+/// What ends the children of a constructed value.
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    /// The end of its content, which its length gave.
+    Definite,
+    /// A pair of zero octets.
+    Indefinite,
+}
+
+/// A child that could not be read, or the end that never came.
+#[derive(Debug)]
+struct Unreadable;
+
+/// The children of a constructed value, read one at a time from where the last ended: the state
+/// of the walk along them is what is left of the bytes and of the budget.
+struct Children<'a> {
+    rest: &'a [u8],
+    depth: usize,
+    budget: usize,
+    ends: Ends,
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = Result<Node<'a>, Unreadable>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.ends, self.rest.get(..2)) {
+            (Ends::Definite, _) if self.rest.is_empty() => None,
+            (Ends::Indefinite, Some([0, 0])) => None,
+            (Ends::Indefinite, None) => Some(Err(Unreadable)),
+            _ => {
+                let next = read(self.rest, self.depth, self.budget)
+                    .and_then(|child| Some((self.rest.get(child.used..)?, child)));
+                Some(next.ok_or(Unreadable).map(|(rest, child)| {
+                    self.rest = rest;
+                    self.budget = child.budget;
+                    child.node
+                }))
+            }
+        }
     }
-    Some((Node::Constructed { tag, children }, end))
 }
 
 /// The OCTET STRING pieces under `node` joined, when `node` is made of nothing else.
 fn joined(children: &[Node<'_>]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    for child in children {
-        match child {
+    children
+        .iter()
+        .map(|child| match child {
             Node::Primitive { tag, content } if *tag == [OCTET_STRING] => {
-                out.extend_from_slice(content);
+                Some(Cow::Borrowed(*content))
             }
             Node::Constructed { tag, children } if *tag == [OCTET_STRING | CONSTRUCTED] => {
-                out.extend_from_slice(&joined(children)?);
+                joined(children).map(Cow::Owned)
             }
-            _ => return None,
-        }
-    }
-    Some(out)
+            _ => None,
+        })
+        .collect::<Option<Vec<Cow<'_, [u8]>>>>()
+        .map(|pieces| pieces.concat())
 }
 
-fn write(node: &Node<'_>, implicit: Implicit, out: &mut Vec<u8>) {
+/// `node` as DER.
+fn write(node: &Node<'_>, implicit: Implicit) -> Vec<u8> {
     match node {
-        Node::Primitive { tag, content } => header(tag, content.len(), out, content),
+        Node::Primitive { tag, content } => header(tag, content),
         Node::Constructed { tag, children } => {
             let first = tag.first().copied().unwrap_or_default();
             // A constructed OCTET STRING is always joined: DER has only the primitive form.
-            if *tag == [OCTET_STRING | CONSTRUCTED]
-                && let Some(bytes) = joined(children)
-            {
-                return header(&[OCTET_STRING], bytes.len(), out, &bytes);
-            }
-            if implicit == Implicit::Join
+            let primitive = if *tag == [OCTET_STRING | CONSTRUCTED] {
+                joined(children).map(|bytes| (OCTET_STRING, bytes))
+            } else if implicit == Implicit::Join
                 && first & 0xC0 == CONTEXT
                 && tag.len() == 1
                 && !children.is_empty()
-                && let Some(bytes) = joined(children)
             {
-                return header(&[first & !CONSTRUCTED], bytes.len(), out, &bytes);
+                joined(children).map(|bytes| (first & !CONSTRUCTED, bytes))
+            } else {
+                None
+            };
+            match primitive {
+                Some((tag, bytes)) => header(&[tag], &bytes),
+                None => header(
+                    tag,
+                    &children
+                        .iter()
+                        .flat_map(|child| write(child, implicit))
+                        .collect::<Vec<u8>>(),
+                ),
             }
-            let mut content = Vec::new();
-            for child in children {
-                write(child, implicit, &mut content);
-            }
-            header(tag, content.len(), out, &content);
         }
     }
 }
 
-/// `tag`, the DER length of `len`, then `content`.
-fn header(tag: &[u8], len: usize, out: &mut Vec<u8>, content: &[u8]) {
-    out.extend_from_slice(tag);
-    if len < 0x80 {
-        out.push(len as u8);
+/// `tag`, the DER length of `content`, then `content`.
+fn header(tag: &[u8], content: &[u8]) -> Vec<u8> {
+    let len = content.len();
+    let length: Vec<u8> = if len < 0x80 {
+        vec![len as u8]
     } else {
-        let bytes = len.to_be_bytes();
-        let skip = bytes.iter().take_while(|b| **b == 0).count();
-        out.push(0x80 | (bytes.len() - skip) as u8);
-        out.extend_from_slice(bytes.get(skip..).unwrap_or_default());
-    }
-    out.extend_from_slice(content);
+        let digits: Vec<u8> = len
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&b| b == 0)
+            .collect();
+        std::iter::once(0x80 | digits.len() as u8)
+            .chain(digits)
+            .collect()
+    };
+    [tag, &length[..], content].concat()
 }
 
 #[cfg(test)]

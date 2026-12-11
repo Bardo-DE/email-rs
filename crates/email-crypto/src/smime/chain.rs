@@ -8,6 +8,8 @@
 use super::CertificateProblem;
 use super::cert::Certificate;
 use super::sign::issued;
+use crate::common::distinct;
+use std::ops::ControlFlow;
 use std::time::SystemTime;
 
 /// The longest chain followed. Real ones are three or four long.
@@ -26,38 +28,30 @@ pub(crate) fn problems(
     at: SystemTime,
     from: Option<&str>,
 ) -> Vec<CertificateProblem> {
-    let mut out = Vec::new();
-    let mut note = |problem: CertificateProblem| {
-        if !out.contains(&problem) {
-            out.push(problem);
-        }
-    };
-    if let Some(problem) = dated(signer, at) {
-        note(problem);
-    }
-    if !signer.may_sign_mail() {
-        note(CertificateProblem::NotForEmail);
-    }
-    match from {
-        Some(from) if signer.is_for(from) => {}
-        Some(from) => note(CertificateProblem::NotFrom {
+    let address = match from {
+        Some(from) if signer.is_for(from) => None,
+        Some(from) => Some(CertificateProblem::NotFrom {
             from: from.trim().to_owned(),
         }),
-        None => note(CertificateProblem::NotFrom {
+        None => Some(CertificateProblem::NotFrom {
             from: String::new(),
         }),
-    }
-    match chain(signer, pool, anchors) {
-        Some(issuers) => {
-            for issuer in issuers {
-                if let Some(problem) = dated(issuer, at) {
-                    note(problem);
-                }
-            }
-        }
-        None => note(CertificateProblem::Untrusted),
-    }
-    out
+    };
+    let issuers: Vec<CertificateProblem> = match chain(signer, pool, anchors) {
+        Some(issuers) => issuers
+            .into_iter()
+            .filter_map(|issuer| dated(issuer, at))
+            .collect(),
+        None => vec![CertificateProblem::Untrusted],
+    };
+    // In the order found, each once.
+    distinct(
+        dated(signer, at)
+            .into_iter()
+            .chain((!signer.may_sign_mail()).then_some(CertificateProblem::NotForEmail))
+            .chain(address)
+            .chain(issuers),
+    )
 }
 
 /// The certificate's dates against `at`.
@@ -98,27 +92,55 @@ fn chain<'a>(
     if is_anchor(leaf) {
         return Some(Vec::new());
     }
-    let mut path: Vec<&Certificate> = Vec::new();
-    let mut current = leaf;
-    for _ in 0..MAX_CHAIN {
-        let issuer_name = &current.inner.tbs_certificate.issuer;
-        let named =
-            |candidate: &&Certificate| candidate.inner.tbs_certificate.subject == *issuer_name;
-        if anchors
-            .iter()
-            .filter(named)
-            .any(|anchor| anchor.may_issue_as_anchor() && issued(current, anchor))
-        {
-            return Some(path);
+    // One link per step, at most `MAX_CHAIN` of them, from the leaf up.
+    match (0..MAX_CHAIN).try_fold((Vec::new(), leaf), |(path, current), _| {
+        match link(current, &path, pool, anchors) {
+            Link::Anchored => ControlFlow::Break(Some(path)),
+            Link::Broken => ControlFlow::Break(None),
+            Link::Issuer(next) => ControlFlow::Continue((
+                path.into_iter().chain(std::iter::once(next)).collect(),
+                next,
+            )),
         }
-        let next = pool.iter().filter(named).find(|candidate| {
+    }) {
+        ControlFlow::Break(found) => found,
+        ControlFlow::Continue(_) => None,
+    }
+}
+
+/// What stands above a certificate in a chain.
+enum Link<'a> {
+    /// A trust anchor issued it.
+    Anchored,
+    /// An intermediate certificate from the pool did.
+    Issuer(&'a Certificate),
+    /// Nothing that may issue it.
+    Broken,
+}
+
+/// What issued `current`, the certificates of `path` below it not to be used again.
+fn link<'a>(
+    current: &Certificate,
+    path: &[&Certificate],
+    pool: &'a [Certificate],
+    anchors: &[Certificate],
+) -> Link<'a> {
+    let issuer_name = &current.inner.tbs_certificate.issuer;
+    let named = |candidate: &&Certificate| candidate.inner.tbs_certificate.subject == *issuer_name;
+    if anchors
+        .iter()
+        .filter(named)
+        .any(|anchor| anchor.may_issue_as_anchor() && issued(current, anchor))
+    {
+        return Link::Anchored;
+    }
+    pool.iter()
+        .filter(named)
+        .find(|candidate| {
             candidate.as_der() != current.as_der()
                 && !path.iter().any(|p| p.as_der() == candidate.as_der())
                 && candidate.may_issue()
                 && issued(current, candidate)
-        })?;
-        path.push(next);
-        current = next;
-    }
-    None
+        })
+        .map_or(Link::Broken, Link::Issuer)
 }

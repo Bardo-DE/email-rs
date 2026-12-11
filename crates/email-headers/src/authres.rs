@@ -193,23 +193,22 @@ impl AuthenticationResults {
         limits: &Limits,
     ) -> Option<AuthenticationResults> {
         // In the order they appear: the topmost is the first.
-        let mut fields = headers
+        let field = headers
             .all(HeaderName::AuthenticationResults)
             .take(limits.max_auth_fields())
-            .map(|header: Header<'_>| unfold(&String::from_utf8_lossy(header.raw_value())));
-        let field = match trusted {
-            Trusted::Topmost => fields.next()?,
-            Trusted::AuthservIds(domains) => fields.find(|field| {
-                authserv_id(field).is_some_and(|id| {
+            .map(|header: Header<'_>| unfold(&String::from_utf8_lossy(header.raw_value())))
+            .find(|field| match trusted {
+                Trusted::Topmost => true,
+                Trusted::AuthservIds(domains) => authserv_id(field).is_some_and(|id| {
                     domains
                         .iter()
                         .any(|domain| under(&id, &domain.to_ascii_lowercase()))
-                })
-            })?,
-        };
-        let mut out = results(&field)?;
-        out.from_domain = from_domain(headers);
-        Some(out)
+                }),
+            })?;
+        results(&field).map(|out| AuthenticationResults {
+            from_domain: from_domain(headers),
+            ..out
+        })
     }
 
     /// Whether the receiving server's word lets a message show `from_domain`'s logo, or
@@ -260,50 +259,81 @@ fn unfold(value: &str) -> String {
 /// The field's authserv-id, lower case, or `None` when it has none: it opens with a result.
 fn authserv_id(field: &str) -> Option<String> {
     let bare = tighten(&strip_comments(field));
-    let first = split_outside_quotes(&bare, ';').into_iter().next()?;
-    let word = first.split_whitespace().next()?;
-    if word.contains('=') {
-        return None;
-    }
-    Some(unquote(word).to_ascii_lowercase())
+    let word = split_outside_quotes(&bare, ';')
+        .first()
+        .copied()?
+        .split_whitespace()
+        .next()?;
+    (!word.contains('=')).then(|| unquote(word).to_ascii_lowercase())
 }
 
 /// Read one field. `None` when it is not a field this reader understands: an authres-version
 /// other than 1 (§2.2 has a reader ignore a version it does not know), or nothing parseable.
 fn results(field: &str) -> Option<AuthenticationResults> {
     let bare = tighten(&strip_comments(field));
-    let mut parts = split_outside_quotes(&bare, ';').into_iter();
-    let head = parts.next()?;
+    let parts = split_outside_quotes(&bare, ';');
+    let (head, rest) = parts.split_first()?;
     let mut words = head.split_whitespace();
     let first = words.next()?;
-    let mut out = AuthenticationResults::default();
-    if first.contains('=') {
-        // No authserv-id: the first part is already a result.
-        resinfo(&head, &mut out);
+    // With no authserv-id the first part is already a result; with one, a version after it must
+    // be 1.
+    let (authserv_id, leading) = if first.contains('=') {
+        (None, Some(*head))
+    } else if words.next().is_some_and(|version| version.trim() != "1") {
+        return None;
     } else {
-        out.authserv_id = Some(unquote(first).to_ascii_lowercase());
-        if let Some(version) = words.next()
-            && version.trim() != "1"
-        {
-            return None;
-        }
-    }
-    for part in parts {
-        let part = part.trim();
-        if part.eq_ignore_ascii_case("none") {
-            // `none`: nothing was checked (§2.2).
-            continue;
-        }
-        resinfo(part, &mut out);
-    }
-    Some(out)
+        (Some(unquote(first).to_ascii_lowercase()), None)
+    };
+    let infos: Vec<(Method, Resinfo)> = leading
+        .into_iter()
+        .chain(
+            rest.iter()
+                .map(|part| part.trim())
+                // `none`: nothing was checked (§2.2).
+                .filter(|part| !part.eq_ignore_ascii_case("none")),
+        )
+        .filter_map(resinfo)
+        .collect();
+    let of = |method: Method| {
+        infos
+            .iter()
+            .filter(move |(kind, _)| *kind == method)
+            .map(|(_, check)| check.clone())
+    };
+    Some(AuthenticationResults {
+        authserv_id,
+        spf: of(Method::Spf).fold(None, better),
+        dkim: of(Method::Dkim).fold(None, better),
+        dkim_results: of(Method::Dkim).collect(),
+        dmarc: of(Method::Dmarc).fold(None, better),
+        from_domain: None,
+    })
 }
 
-/// One `method=result ptype.property=value …` into `out`.
-fn resinfo(part: &str, out: &mut AuthenticationResults) {
-    let Some((method, verdict, rest)) = method_spec(part) else {
-        return;
-    };
+/// The methods this reader keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Spf,
+    Dkim,
+    Dmarc,
+}
+
+/// What a method has come to once `check`, its next result, is read: a second result for the
+/// same method (several DKIM signatures) replaces the first only when it passes and the first
+/// did not.
+fn better(had: Option<Resinfo>, check: Resinfo) -> Option<Resinfo> {
+    match had {
+        Some(had) if had.result == AuthResult::Pass || check.result != AuthResult::Pass => {
+            Some(had)
+        }
+        _ => Some(check),
+    }
+}
+
+/// One `method=result ptype.property=value …`, and the method it is for. `None` for a part that
+/// is no result or a method this reader does not keep.
+fn resinfo(part: &str) -> Option<(Method, Resinfo)> {
+    let (method, result, rest) = method_spec(part)?;
     let props = properties(rest);
     let prop = |name: &str| {
         props
@@ -311,28 +341,22 @@ fn resinfo(part: &str, out: &mut AuthenticationResults) {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| domain_of(value))
     };
-    let (slot, domain) = match method.as_str() {
+    let (kind, domain) = match method.as_str() {
         "spf" => (
-            &mut out.spf,
+            Method::Spf,
             prop("smtp.mailfrom").or_else(|| prop("smtp.helo")),
         ),
-        "dkim" => (&mut out.dkim, prop("header.d").or_else(|| prop("header.i"))),
-        "dmarc" => (&mut out.dmarc, prop("header.from")),
-        _ => return,
+        "dkim" => (Method::Dkim, prop("header.d").or_else(|| prop("header.i"))),
+        "dmarc" => (Method::Dmarc, prop("header.from")),
+        _ => return None,
     };
-    let check = Resinfo {
-        result: verdict,
-        domain: domain.filter(|d| !d.is_empty()),
-    };
-    if method == "dkim" {
-        out.dkim_results.push(check.clone());
-    }
-    // A second result for the same method (several DKIM signatures) replaces the first only
-    // when it passes and the first did not.
-    match slot {
-        Some(had) if had.result == AuthResult::Pass || verdict != AuthResult::Pass => {}
-        _ => *slot = Some(check),
-    }
+    Some((
+        kind,
+        Resinfo {
+            result,
+            domain: domain.filter(|d| !d.is_empty()),
+        },
+    ))
 }
 
 /// `method [/ version] = result`, lower case, and what follows it.
@@ -388,108 +412,146 @@ fn unquote(word: &str) -> &str {
         .unwrap_or(word)
 }
 
+/// Where a scan of a field is: in plain text, inside a quoted string, just after a `\` inside
+/// one, or inside a comment (how deep, and whether just after a `\`).
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Open,
+    Quoted,
+    QuotedPair,
+    Comment(usize),
+    CommentPair(usize),
+}
+
+/// What a scan does with `c`: where it is next, and the character it keeps, if any.
+fn comment_step(mode: Mode, c: char) -> (Mode, Option<char>) {
+    match (mode, c) {
+        (Mode::Open, '"') => (Mode::Quoted, Some(c)),
+        (Mode::Open, '(') => (Mode::Comment(1), Some(' ')),
+        (Mode::Open, _) => (Mode::Open, Some(c)),
+        (Mode::Quoted, '\\') => (Mode::QuotedPair, Some(c)),
+        (Mode::Quoted, '"') => (Mode::Open, Some(c)),
+        (Mode::Quoted, _) => (Mode::Quoted, Some(c)),
+        (Mode::QuotedPair, _) => (Mode::Quoted, Some(c)),
+        (Mode::Comment(depth), '\\') => (Mode::CommentPair(depth), None),
+        (Mode::Comment(depth), '(') => (Mode::Comment(depth + 1), None),
+        (Mode::Comment(1), ')') => (Mode::Open, None),
+        (Mode::Comment(depth), ')') => (Mode::Comment(depth.saturating_sub(1)), None),
+        (Mode::Comment(depth), _) | (Mode::CommentPair(depth), _) => (Mode::Comment(depth), None),
+    }
+}
+
 /// `field` with every comment (RFC 5322 §3.2.2, nested, with quoted pairs) made a space. Quoted
 /// strings are kept as they are, parentheses in them included. An unclosed comment runs to the
 /// end.
 fn strip_comments(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut chars = field.chars();
-    while let Some(c) = chars.next() {
-        match (depth, quoted, c) {
-            (0, true, '\\') => {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            (0, _, '"') => {
-                quoted = !quoted;
-                out.push(c);
-            }
-            (0, true, _) => out.push(c),
-            (0, false, '(') => {
-                depth = 1;
-                out.push(' ');
-            }
-            (0, false, _) => out.push(c),
-            (_, _, '\\') => {
-                chars.next();
-            }
-            (_, _, '(') => depth += 1,
-            (_, _, ')') => depth -= 1,
-            _ => {}
+    field
+        .chars()
+        .scan(Mode::Open, |mode, c| {
+            let (next, kept) = comment_step(*mode, c);
+            *mode = next;
+            Some(kept)
+        })
+        .flatten()
+        .collect()
+}
+
+/// Where a scan is with respect to quoted strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quote {
+    Out,
+    In,
+    /// Just after a `\` inside a quoted string: the next character is plain.
+    Pair,
+}
+
+impl Quote {
+    /// Where the scan is after `c`.
+    fn after(self, c: char) -> Quote {
+        match (self, c) {
+            (Quote::Pair, _) => Quote::In,
+            (Quote::In, '\\') => Quote::Pair,
+            (Quote::Out, '"') => Quote::In,
+            (Quote::In, '"') => Quote::Out,
+            (quote, _) => quote,
         }
     }
-    out
+}
+
+/// [`tighten`]'s scan: where it is in quotes, whether the last character kept was a `=` or `/`
+/// (so the spaces after it go), and the text so far.
+struct Tight {
+    quote: Quote,
+    joined: bool,
+    out: String,
+}
+
+/// `tight` with `c` read: a `=` or `/` outside quotes takes the spaces before it back out, and
+/// spaces after it are not kept.
+fn tighten_step(tight: Tight, c: char) -> Tight {
+    let Tight {
+        quote,
+        joined,
+        mut out,
+    } = tight;
+    let outside = quote == Quote::Out;
+    let quote = quote.after(c);
+    match c {
+        '=' | '/' if outside => {
+            out.truncate(out.trim_end_matches(' ').len());
+            out.push(c);
+            Tight {
+                quote,
+                joined: true,
+                out,
+            }
+        }
+        ' ' if outside && joined => Tight { quote, joined, out },
+        _ => {
+            out.push(c);
+            Tight {
+                quote,
+                joined: false,
+                out,
+            }
+        }
+    }
 }
 
 /// `text` with the space around each `=` and `/` outside quoted strings taken out, so
 /// `dkim = pass header.d = example.com` reads as `dkim=pass header.d=example.com`: the grammar
 /// allows folding whitespace on both sides of either.
 fn tighten(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut joined = false;
-    for c in text.chars() {
-        if escaped {
-            escaped = false;
-            out.push(c);
-            continue;
-        }
-        match c {
-            '\\' if quoted => {
-                escaped = true;
-                out.push(c);
-            }
-            '"' => {
-                quoted = !quoted;
-                out.push(c);
-            }
-            '=' | '/' if !quoted => {
-                out.truncate(out.trim_end_matches(' ').len());
-                out.push(c);
-                joined = true;
-                continue;
-            }
-            ' ' if !quoted && joined => continue,
-            c => out.push(c),
-        }
-        joined = false;
-    }
-    out
+    text.chars()
+        .fold(
+            Tight {
+                quote: Quote::Out,
+                joined: false,
+                out: String::with_capacity(text.len()),
+            },
+            tighten_step,
+        )
+        .out
 }
 
-/// `text` split at `at` where it is not inside a quoted string, empty pieces dropped.
-fn split_outside_quotes(text: &str, at: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut piece = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    for c in text.chars() {
-        if escaped {
-            escaped = false;
-            piece.push(c);
-            continue;
-        }
-        match c {
-            '\\' if quoted => {
-                escaped = true;
-                piece.push(c);
-            }
-            '"' => {
-                quoted = !quoted;
-                piece.push(c);
-            }
-            c if c == at && !quoted => out.push(std::mem::take(&mut piece)),
-            c => piece.push(c),
-        }
-    }
-    out.push(piece);
-    out.into_iter()
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
+/// `text` split at `at` where it is not inside a quoted string, each piece trimmed and empty
+/// pieces dropped.
+fn split_outside_quotes(text: &str, at: char) -> Vec<&str> {
+    let cuts: Vec<usize> = text
+        .char_indices()
+        .scan(Quote::Out, |quote, (index, c)| {
+            let before = *quote;
+            *quote = before.after(c);
+            Some((before == Quote::Out && c == at).then_some(index))
+        })
+        .flatten()
+        .collect();
+    let starts = std::iter::once(0).chain(cuts.iter().map(|cut| cut + at.len_utf8()));
+    let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
+    starts
+        .zip(ends)
+        .filter_map(|(start, end)| text.get(start..end))
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
         .collect()
 }

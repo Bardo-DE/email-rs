@@ -118,6 +118,7 @@ impl Limits {
     ) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read as _;
         let cap = u64::try_from(self.max_output).unwrap_or(u64::MAX);
+        // `read_to_end` fills a buffer it is given: the reader's API takes `&mut`.
         let mut out = Vec::new();
         reader.take(cap.saturating_add(1)).read_to_end(&mut out)?;
         Ok((out.len() <= self.max_output).then_some(out))

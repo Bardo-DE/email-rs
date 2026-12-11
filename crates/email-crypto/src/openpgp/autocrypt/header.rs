@@ -79,19 +79,23 @@ impl Header {
     /// The key data is folded into 76-column lines so the field stays inside RFC 5322's line
     /// limit whatever the key's size.
     fn field(&self, name: &str) -> Result<Vec<u8>> {
-        let mut out = format!("{name}: addr={}; ", self.addr.trim());
-        if self.prefer_encrypt == PreferEncrypt::Mutual {
-            out.push_str("prefer-encrypt=mutual; ");
-        }
-        out.push_str("keydata=");
+        let preference = if self.prefer_encrypt == PreferEncrypt::Mutual {
+            "prefer-encrypt=mutual; "
+        } else {
+            ""
+        };
         let encoded = STANDARD.encode(self.key.to_bytes()?);
-        for chunk in encoded.as_bytes().chunks(76) {
-            out.push_str("\r\n ");
-            // Base64 is ASCII, so any byte boundary is a character boundary.
-            out.extend(chunk.iter().map(|&b| char::from(b)));
-        }
-        out.push_str("\r\n");
-        Ok(out.into_bytes())
+        // Base64 is ASCII, so any byte boundary is a character boundary.
+        let keydata: String = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|chunk| format!("\r\n {}", String::from_utf8_lossy(chunk)))
+            .collect();
+        Ok(format!(
+            "{name}: addr={}; {preference}keydata={keydata}\r\n",
+            self.addr.trim()
+        )
+        .into_bytes())
     }
 }
 
@@ -104,27 +108,48 @@ pub(crate) fn gossip_of(headers: Headers<'_>, limits: &Limits) -> Vec<Header> {
 }
 
 fn attributes(text: &str, limits: &Limits) -> Option<Header> {
-    let mut addr = None;
-    let mut prefer_encrypt = PreferEncrypt::NoPreference;
-    let mut keydata = None;
-    for pair in text.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (name, value) = pair.split_once('=')?;
-        let (name, value) = (name.trim(), value.trim());
-        match name.to_ascii_lowercase().as_str() {
-            "addr" => addr = Some(value.to_ascii_lowercase()),
-            "prefer-encrypt" if value.eq_ignore_ascii_case("mutual") => {
-                prefer_encrypt = PreferEncrypt::Mutual;
-            }
-            "prefer-encrypt" => {}
-            "keydata" => keydata = Some(value),
-            other if other.starts_with('_') => {}
-            _ => return None,
-        }
+    /// The attributes read so far; the last of a repeated one wins.
+    struct Attributes<'a> {
+        addr: Option<String>,
+        prefer_encrypt: PreferEncrypt,
+        keydata: Option<&'a str>,
     }
+    let Attributes {
+        addr,
+        prefer_encrypt,
+        keydata,
+    } = text
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .try_fold(
+            Attributes {
+                addr: None,
+                prefer_encrypt: PreferEncrypt::NoPreference,
+                keydata: None,
+            },
+            |read, pair| {
+                let (name, value) = pair.split_once('=')?;
+                let (name, value) = (name.trim(), value.trim());
+                match name.to_ascii_lowercase().as_str() {
+                    "addr" => Some(Attributes {
+                        addr: Some(value.to_ascii_lowercase()),
+                        ..read
+                    }),
+                    "prefer-encrypt" if value.eq_ignore_ascii_case("mutual") => Some(Attributes {
+                        prefer_encrypt: PreferEncrypt::Mutual,
+                        ..read
+                    }),
+                    "prefer-encrypt" => Some(read),
+                    "keydata" => Some(Attributes {
+                        keydata: Some(value),
+                        ..read
+                    }),
+                    other if other.starts_with('_') => Some(read),
+                    _ => None,
+                }
+            },
+        )?;
     let compact: String = keydata?.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = STANDARD.decode(compact).ok()?;
     let key = match read_keys_with(&bytes, limits).ok()?.into_iter().next()? {

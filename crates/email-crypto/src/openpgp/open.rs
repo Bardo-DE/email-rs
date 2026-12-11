@@ -12,6 +12,7 @@ use super::keys::find;
 use super::rpgp::{convert_fingerprint, convert_key_id};
 use super::standing::{self, Problem};
 use super::{Fingerprint, KeyId, Keys, PublicKey, Unlocking};
+use crate::common::comma_separated;
 use crate::coverage::covering;
 use crate::entity::{
     MAX_DEPTH, check_parts, check_unambiguous, crlf, has_protocol, is_type, parser, shown,
@@ -25,6 +26,7 @@ use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::packet::{Signature, SignatureType};
 use pgp::types::{Password, VerifyingKey};
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// How far past the reader's clock a signature's creation time may be before it is refused as
 /// made in the future: a day, for clocks that disagree.
@@ -154,14 +156,16 @@ fn problem_with(
     if !candidate.signs() {
         return Some(SignatureProblem::KeyCannotSign);
     }
-    for standing in candidate.standings() {
-        for at in [created, now] {
-            if let Some(problem) = standing.problem(at) {
-                return Some(problem.into());
-            }
-        }
-    }
-    None
+    // Each key's standing, at the signature's time and then now, the first problem found.
+    candidate
+        .standings()
+        .into_iter()
+        .find_map(|standing| {
+            [created, now]
+                .into_iter()
+                .find_map(|at| standing.problem(at))
+        })
+        .map(SignatureProblem::from)
 }
 
 /// What checking a message's signature found.
@@ -261,13 +265,7 @@ impl fmt::Display for Encryption {
             Encryption::Decrypted => f.write_str("encrypted"),
             Encryption::CannotDecrypt { to } => {
                 f.write_str("encrypted to keys none of which is held: ")?;
-                for (i, id) in to.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{id}")?;
-                }
-                Ok(())
+                comma_separated(f, to)
             }
             Encryption::Locked { key } => {
                 write!(f, "encrypted to key {key}, which needs its passphrase")
@@ -511,19 +509,22 @@ fn open_encrypted(
             // The decrypted content is read with the caller's limits, as the message it came
             // out of was.
             let inner = parser(limits).parse(plain.data.as_slice());
-            let mut gossip = Vec::new();
-            let mut nested = None;
-            if let Some(inner) = &inner {
-                check_parts(inner.root(), limits)?;
-                gossip = gossip_of(inner.headers(), limits);
-                // Signed, then encrypted, as two MIME layers (RFC 3156 §6.1) rather than one
-                // OpenPGP message: the signature is on the inner multipart/signed.
-                let top = inner.root().root_part();
-                if is_signed(top) {
-                    check_unambiguous(top, Format::OpenPgp)?;
-                    nested = verify_signed(top, keys, Coverage::Whole);
+            let (gossip, nested) = match &inner {
+                Some(inner) => {
+                    check_parts(inner.root(), limits)?;
+                    // Signed, then encrypted, as two MIME layers (RFC 3156 §6.1) rather than one
+                    // OpenPGP message: the signature is on the inner multipart/signed.
+                    let top = inner.root().root_part();
+                    let nested = if is_signed(top) {
+                        check_unambiguous(top, Format::OpenPgp)?;
+                        verify_signed(top, keys, Coverage::Whole)
+                    } else {
+                        None
+                    };
+                    (gossip_of(inner.headers(), limits), nested)
                 }
-            }
+                None => (Vec::new(), None),
+            };
             let (content, verification) = match nested {
                 Some(found) => found,
                 None => (
@@ -605,6 +606,7 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
         }
         other => (other, Encryption::NotEncrypted),
     };
+    // The message is a reader, and reading it takes `&mut`.
     let mut message = if message.is_compressed() {
         message
             .decompress()
@@ -623,12 +625,15 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
         Message::Signed { reader, .. } => {
             let broken = |_| unreadable(UnreadableReason::Content);
             let count = reader.num_signatures().map_err(broken)?;
-            let mut signatures: Vec<(usize, Signature)> = Vec::with_capacity(count);
-            for i in 0..count {
-                if let Some(sig) = reader.signature(i).map_err(broken)? {
-                    signatures.push((i, sig.clone()));
-                }
-            }
+            let signatures = (0..count)
+                .filter_map(|i| {
+                    reader
+                        .signature(i)
+                        .map(|sig| sig.map(|sig| (i, sig.clone())))
+                        .map_err(broken)
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<(usize, Signature)>, Stop>>()?;
             Some(judge(
                 &signatures,
                 &keys.public,
@@ -692,18 +697,100 @@ fn nested_signed(
     if depth > MAX_DEPTH {
         return Ok(None);
     }
-    for child in entity.children() {
-        let found = if is_signed(child) {
-            check_unambiguous(child, Format::OpenPgp)?;
-            verify_signed(child, keys, Coverage::Part)
-        } else {
-            nested_signed(child, keys, depth + 1)?
-        };
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
+    // The first child with a signed part below it, or the first error; the children after it are
+    // not read.
+    entity
+        .children()
+        .map(|child| -> Result<Option<(Vec<u8>, Verification)>> {
+            Ok(if is_signed(child) {
+                check_unambiguous(child, Format::OpenPgp)?;
+                verify_signed(child, keys, Coverage::Part)
+            } else {
+                nested_signed(child, keys, depth + 1)?
+            })
+        })
+        .find_map(Result::transpose)
+        .transpose()
+}
+
+/// One signature, and one key it may have been made by.
+struct Attempt<'a> {
+    /// The signature's place among those being judged.
+    index: usize,
+    signature: &'a Signature,
+    /// The certificate the key belongs to.
+    signer: &'a PublicKey,
+    candidate: Candidate<'a>,
+}
+
+/// What one [`Attempt`] came to.
+enum Outcome {
+    /// It verifies and is acceptable, as made by the certificate with this fingerprint.
+    Good(Fingerprint),
+    /// It verifies and is not acceptable.
+    Invalid(Fingerprint, SignatureProblem),
+    /// It does not verify.
+    Bad,
+}
+
+/// What the attempts so far have said short of a good one.
+#[derive(Default)]
+struct Tally {
+    bad: bool,
+    /// The first that verified and was not acceptable.
+    invalid: Option<(Fingerprint, SignatureProblem)>,
+}
+
+/// The ids a signature names its signer by: the issuer key id, and the key id of the issuer
+/// fingerprint.
+fn issuer_ids(signature: &Signature) -> Vec<KeyId> {
+    signature
+        .issuer_key_id()
+        .into_iter()
+        .map(convert_key_id)
+        .chain(
+            signature
+                .issuer_fingerprint()
+                .into_iter()
+                .filter_map(convert_fingerprint)
+                .map(|fp| fp.key_id()),
+        )
+        .collect()
+}
+
+/// The keys of `known`, the primary key then each subkey, that one of `ids` names.
+fn candidates<'a>(known: &'a PublicKey, ids: &[KeyId]) -> Vec<Candidate<'a>> {
+    let key = &known.inner;
+    std::iter::once(Candidate::Primary(key))
+        .chain(
+            key.public_subkeys
+                .iter()
+                .map(|sub| Candidate::Sub(key, sub)),
+        )
+        .filter(|k| ids.contains(&convert_key_id(&k.key().legacy_key_id())))
+        .collect()
+}
+
+/// Every key of `certs` that `signature`, the one at `index`, names as its signer.
+fn attempts_for<'a>(
+    index: usize,
+    signature: &'a Signature,
+    certs: &'a [PublicKey],
+) -> Vec<Attempt<'a>> {
+    let ids = issuer_ids(signature);
+    certs
+        .iter()
+        .flat_map(|signer| {
+            candidates(signer, &ids)
+                .into_iter()
+                .map(move |candidate| Attempt {
+                    index,
+                    signature,
+                    signer,
+                    candidate,
+                })
+        })
+        .collect()
 }
 
 /// The verdict on a set of signatures at `now` (seconds since the epoch): good if any signature
@@ -716,55 +803,40 @@ fn judge(
     now: u64,
     verifies: impl Fn(usize, Candidate<'_>) -> bool,
 ) -> Verification {
-    let mut bad = false;
-    let mut invalid: Option<(Fingerprint, SignatureProblem)> = None;
-    for (index, signature) in signatures {
-        let ids: Vec<KeyId> = signature
-            .issuer_key_id()
-            .into_iter()
-            .map(convert_key_id)
-            .chain(
-                signature
-                    .issuer_fingerprint()
-                    .into_iter()
-                    .filter_map(convert_fingerprint)
-                    .map(|fp| fp.key_id()),
-            )
-            .collect();
-        for known in certs {
-            let key = &known.inner;
-            let primary = std::iter::once(Candidate::Primary(key))
-                .filter(|k| ids.contains(&convert_key_id(&k.key().legacy_key_id())));
-            let subkeys = key
-                .public_subkeys
-                .iter()
-                .map(|sub| Candidate::Sub(key, sub))
-                .filter(|k| ids.contains(&convert_key_id(&k.key().legacy_key_id())));
-            for candidate in primary.chain(subkeys) {
-                if !verifies(*index, candidate) {
-                    bad = true;
-                    continue;
-                }
-                match problem_with(signature, candidate, now) {
-                    None => {
-                        let signer = known.fingerprint();
-                        return Verification::Good { signer, coverage };
-                    }
-                    Some(problem) => {
-                        invalid.get_or_insert((known.fingerprint(), problem));
-                    }
+    // The first good one settles it, and the rest are not checked.
+    let tally = match signatures
+        .iter()
+        .flat_map(|(index, signature)| attempts_for(*index, signature, certs))
+        .map(|attempt| {
+            if !verifies(attempt.index, attempt.candidate) {
+                Outcome::Bad
+            } else {
+                let signer = attempt.signer.fingerprint();
+                match problem_with(attempt.signature, attempt.candidate, now) {
+                    None => Outcome::Good(signer),
+                    Some(problem) => Outcome::Invalid(signer, problem),
                 }
             }
-        }
-    }
-    if let Some((signer, problem)) = invalid {
+        })
+        .try_fold(Tally::default(), |tally, outcome| match outcome {
+            Outcome::Good(signer) => ControlFlow::Break(signer),
+            Outcome::Invalid(signer, problem) => ControlFlow::Continue(Tally {
+                invalid: tally.invalid.or(Some((signer, problem))),
+                ..tally
+            }),
+            Outcome::Bad => ControlFlow::Continue(Tally { bad: true, ..tally }),
+        }) {
+        ControlFlow::Break(signer) => return Verification::Good { signer, coverage },
+        ControlFlow::Continue(tally) => tally,
+    };
+    if let Some((signer, problem)) = tally.invalid {
         return Verification::Invalid {
             signer,
             problem,
             coverage,
         };
     }
-    if bad {
+    if tally.bad {
         return Verification::Bad { coverage };
     }
     let issuer = signatures
@@ -889,9 +961,9 @@ fn coverage_of(before: &[u8], after: &[u8]) -> Coverage {
 
 /// A plain-text entity holding `text`.
 fn plain_text(text: &[u8]) -> Vec<u8> {
-    let mut out =
-        b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
-            .to_vec();
-    out.extend_from_slice(text);
-    out
+    [
+        &b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"[..],
+        text,
+    ]
+    .concat()
 }

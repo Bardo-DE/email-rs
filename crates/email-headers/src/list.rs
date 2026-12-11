@@ -166,27 +166,28 @@ fn phrase(value: &[u8]) -> String {
 /// names any, since the URIs are alternatives (RFC 2369 §3.4), its `cc` and `bcc` dropped for the
 /// reason [`Unsubscribe::Mailto`] drops them. `NO` has no URI and so none.
 fn posts_to(value: &str, limits: &Limits) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for uri in uris_of(value, limits) {
-        let Some((scheme, rest)) = uri.split_once(':') else {
-            continue;
-        };
-        if !scheme.eq_ignore_ascii_case("mailto") {
-            continue;
-        }
-        let Ok(mailto) = MailtoUri::after_scheme(rest, limits) else {
-            continue;
-        };
-        for to in mailto.to {
-            if !out.iter().any(|kept| kept.eq_ignore_ascii_case(&to)) {
-                out.push(to);
+    uris_of(value, limits)
+        .iter()
+        .find_map(|uri| {
+            let (scheme, rest) = uri.split_once(':')?;
+            if !scheme.eq_ignore_ascii_case("mailto") {
+                return None;
             }
+            let mailto = MailtoUri::after_scheme(rest, limits).ok()?;
+            let to = distinct(mailto.to, |had, to| had.eq_ignore_ascii_case(to));
+            (!to.is_empty()).then_some(to)
+        })
+        .unwrap_or_default()
+}
+
+/// `items` without any that repeats an earlier one, as `same` says.
+fn distinct<T>(items: impl IntoIterator<Item = T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    items.into_iter().fold(Vec::new(), |mut kept, item| {
+        if !kept.iter().any(|had| same(had, &item)) {
+            kept.push(item);
         }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
+        kept
+    })
 }
 
 /// The methods `uris` offer, in order, duplicates removed.
@@ -194,34 +195,32 @@ fn posts_to(value: &str, limits: &Limits) -> Vec<String> {
 /// With one-click on, the first `https:` URI is the one-click target (RFC 8058 §3.1 requires
 /// exactly one); any other web link is still offered as a page.
 fn methods(uris: &[String], one_click: bool, limits: &Limits) -> Vec<Unsubscribe> {
-    let mut out: Vec<Unsubscribe> = Vec::new();
-    let mut claimed = !one_click;
-    for uri in uris {
-        let Some(method) = method_of(uri, &mut claimed, limits) else {
-            continue;
-        };
-        if !out.contains(&method) {
-            out.push(method);
-        }
-    }
-    out
+    let offered = uris
+        .iter()
+        .scan(!one_click, |claimed, uri| {
+            let (method, now_claimed) = method_of(uri, *claimed, limits);
+            *claimed = now_claimed;
+            Some(method)
+        })
+        .flatten();
+    distinct(offered, |had, method| had == method)
 }
 
-/// What one URI offers. `claimed` is whether the one-click slot is already taken.
-fn method_of(uri: &str, claimed: &mut bool, limits: &Limits) -> Option<Unsubscribe> {
-    let (scheme, rest) = uri.split_once(':')?;
+/// What one URI offers, and whether the one-click slot is taken after it. `claimed` is whether
+/// it was already.
+fn method_of(uri: &str, claimed: bool, limits: &Limits) -> (Option<Unsubscribe>, bool) {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return (None, claimed);
+    };
     match scheme.to_ascii_lowercase().as_str() {
-        "mailto" => mailto(rest, limits).map(Unsubscribe::Mailto),
-        "https" => {
-            if !*claimed && let Ok(url) = HttpsUrl::parse(uri, limits) {
-                *claimed = true;
-                return Some(Unsubscribe::OneClick { url });
-            }
-            web(uri)
-        }
-        "http" => web(uri),
+        "mailto" => (mailto(rest, limits).map(Unsubscribe::Mailto), claimed),
+        "https" if !claimed => match HttpsUrl::parse(uri, limits) {
+            Ok(url) => (Some(Unsubscribe::OneClick { url }), true),
+            Err(_) => (web(uri), claimed),
+        },
+        "https" | "http" => (web(uri), claimed),
         // `ftp:`, `javascript:`, `data:`, and anything else nobody should act on.
-        _ => None,
+        _ => (None, claimed),
     }
 }
 
@@ -257,33 +256,31 @@ fn uris_of(value: &str, limits: &Limits) -> Vec<String> {
             .filter(keep)
             .collect();
     }
-    let mut out = Vec::new();
-    let mut rest = value;
-    while out.len() < limits.max_uris()
-        && let Some((_, after)) = rest.split_once('<')
-    {
-        let Some((inside, tail)) = after.split_once('>') else {
-            break;
-        };
-        let uri = strip(inside);
-        if keep(&uri) {
-            out.push(uri);
-        }
-        rest = tail;
-    }
-    out
+    std::iter::successors(bracketed(value), |&(_, tail)| bracketed(tail))
+        .map(|(inside, _)| strip(inside))
+        .filter(keep)
+        .take(limits.max_uris())
+        .collect()
+}
+
+/// The first `<…>` in `text`: what is inside, and what follows. `None` when there is none, or
+/// it is never closed.
+fn bracketed(text: &str) -> Option<(&str, &str)> {
+    let (_, after) = text.split_once('<')?;
+    after.split_once('>')
 }
 
 /// The part of a `mailto:` URI after the scheme, as a message (RFC 6068 §2), when it names
 /// somebody to send it to. Its `cc` and `bcc` are dropped (see [`Unsubscribe::Mailto`]).
 fn mailto(rest: &str, limits: &Limits) -> Option<MailtoUri> {
-    let mut read = MailtoUri::after_scheme(rest, limits).ok()?;
-    if read.to.is_empty() {
-        return None;
-    }
-    read.cc.clear();
-    read.bcc.clear();
-    Some(read)
+    let read = MailtoUri::after_scheme(rest, limits)
+        .ok()
+        .filter(|read| !read.to.is_empty())?;
+    Some(MailtoUri {
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        ..read
+    })
 }
 
 /// `Description <id>` (RFC 2919 §2). The id is required; the description is not.

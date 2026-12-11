@@ -12,6 +12,7 @@ use super::asn1::{self, CertBag, SafeBag};
 use super::ber::{self, Implicit};
 use super::cert::Certificate;
 use super::keys::{Identity, PrivateKey};
+use crate::common::random_bytes;
 use crate::{Error, ErrorKind, Format, Limit, Limits, Passphrase, Result, Rng};
 use cms::content_info::ContentInfo;
 use cms::encrypted_data::EncryptedData;
@@ -33,6 +34,9 @@ fn pkcs12_error(what: &str, e: impl std::fmt::Display) -> Error {
 /// The key-derivation work a file may ask for, all of it together: each derivation takes its
 /// iterations out of what [`Limits::max_kdf_iterations`] allows, so a file of many small
 /// requests is held to the same total as one large one.
+///
+/// A meter, drawn on in the order the file asks: the one `&mut` of the read, shared by every
+/// derivation it makes.
 struct Work {
     remaining: u32,
 }
@@ -113,49 +117,80 @@ fn read(bytes: &[u8], password: &str, limits: &Limits) -> Result<Identity> {
         ber::decode::<Vec<ContentInfo>>(&safe, Implicit::Keep, limits).ok_or_else(|| {
             Error::malformed(Format::Pkcs12, "the PKCS#12 contents could not be read")
         })?;
-    let mut keys: Vec<PrivateKey> = Vec::new();
-    let mut certs: Vec<Certificate> = Vec::new();
-    for info in &contents {
-        // The bags may hold a private key in the clear, or decrypted: wiped when done with.
-        let bags = match info.content_type {
-            asn1::DATA => octets(&info.content, limits)?,
-            asn1::ENCRYPTED_DATA => {
-                let der = info
-                    .content
-                    .to_der()
-                    .map_err(|e| pkcs12_error("PKCS#12", e))?;
-                let data = ber::decode::<EncryptedData>(&der, Implicit::Keep, limits)
-                    .or_else(|| ber::decode::<EncryptedData>(&der, Implicit::Join, limits))
-                    .ok_or_else(|| {
-                        Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents")
-                    })?;
-                let content = &data.enc_content_info;
-                let ciphertext = content
-                    .encrypted_content
-                    .as_ref()
-                    .ok_or_else(|| Error::malformed(Format::Pkcs12, "empty PKCS#12 contents"))?;
-                decrypt(
-                    &content.content_enc_alg,
-                    ciphertext.as_bytes(),
-                    password,
-                    &mut work,
-                )?
-            }
-            other => {
-                return Err(Error::unsupported(
-                    Format::Pkcs12,
-                    format!("PKCS#12 contents of type {other} are not read here"),
-                ));
-            }
-        };
-        let bags = ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep, limits)
-            .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 bags"))?;
-        for bag in bags {
-            limits.check_items(keys.len() + certs.len() + 1)?;
-            read_bag(&bag, password, &mut keys, &mut certs, limits, &mut work)?;
+    let kept = contents.iter().try_fold(Vec::new(), |kept, info| {
+        read_contents(kept, info, password, limits, &mut work)
+    })?;
+    identity(kept)
+}
+
+/// What a bag of a file holds that an identity is made of.
+enum Kept {
+    Key(PrivateKey),
+    Cert(Box<Certificate>),
+}
+
+impl Kept {
+    fn key(self) -> Option<PrivateKey> {
+        match self {
+            Kept::Key(key) => Some(key),
+            Kept::Cert(_) => None,
         }
     }
-    identity(keys, certs)
+
+    fn cert(self) -> Option<Certificate> {
+        match self {
+            Kept::Cert(cert) => Some(*cert),
+            Kept::Key(_) => None,
+        }
+    }
+}
+
+/// `kept`, and the keys and certificates in the bags of one of the file's contents.
+fn read_contents(
+    kept: Vec<Kept>,
+    info: &ContentInfo,
+    password: &str,
+    limits: &Limits,
+    work: &mut Work,
+) -> Result<Vec<Kept>> {
+    // The bags may hold a private key in the clear, or decrypted: wiped when done with.
+    let bags = match info.content_type {
+        asn1::DATA => octets(&info.content, limits)?,
+        asn1::ENCRYPTED_DATA => {
+            let der = info
+                .content
+                .to_der()
+                .map_err(|e| pkcs12_error("PKCS#12", e))?;
+            let data = ber::decode::<EncryptedData>(&der, Implicit::Keep, limits)
+                .or_else(|| ber::decode::<EncryptedData>(&der, Implicit::Join, limits))
+                .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents"))?;
+            let content = &data.enc_content_info;
+            let ciphertext = content
+                .encrypted_content
+                .as_ref()
+                .ok_or_else(|| Error::malformed(Format::Pkcs12, "empty PKCS#12 contents"))?;
+            decrypt(
+                &content.content_enc_alg,
+                ciphertext.as_bytes(),
+                password,
+                work,
+            )?
+        }
+        other => {
+            return Err(Error::unsupported(
+                Format::Pkcs12,
+                format!("PKCS#12 contents of type {other} are not read here"),
+            ));
+        }
+    };
+    ber::decode::<Vec<SafeBag>>(&bags, Implicit::Keep, limits)
+        .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 bags"))?
+        .iter()
+        .try_fold(kept, |mut kept, bag| {
+            limits.check_items(kept.len() + 1)?;
+            kept.extend(read_bag(bag, password, limits, work)?);
+            Ok(kept)
+        })
 }
 
 /// An OCTET STRING's contents, from the ANY it is carried as.
@@ -166,14 +201,13 @@ fn octets(any: &Any, limits: &Limits) -> Result<Zeroizing<Vec<u8>>> {
         .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 contents"))
 }
 
+/// What one bag holds that an identity is made of, if anything.
 fn read_bag(
     bag: &SafeBag,
     password: &str,
-    keys: &mut Vec<PrivateKey>,
-    certs: &mut Vec<Certificate>,
     limits: &Limits,
     work: &mut Work,
-) -> Result<()> {
+) -> Result<Option<Kept>> {
     // A key bag holds the key in the clear.
     let value = Zeroizing::new(
         bag.bag_value
@@ -190,62 +224,87 @@ fn read_bag(
                 password,
                 work,
             )?;
-            keys.push(PrivateKey::from_pkcs8_der_with(&clear, limits)?);
+            Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der_with(
+                &clear, limits,
+            )?)))
         }
-        asn1::KEY_BAG => keys.push(PrivateKey::from_pkcs8_der_with(&value, limits)?),
+        asn1::KEY_BAG => Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der_with(
+            &value, limits,
+        )?))),
         asn1::CERT_BAG => {
             let bag = CertBag::from_der(&value).map_err(|e| pkcs12_error("a PKCS#12 bag", e))?;
-            if bag.cert_id == asn1::X509_CERTIFICATE {
-                certs.push(Certificate::from_der_with(
-                    bag.cert_value.as_bytes(),
-                    limits,
-                )?);
-            }
+            (bag.cert_id == asn1::X509_CERTIFICATE)
+                .then(|| Certificate::from_der_with(bag.cert_value.as_bytes(), limits))
+                .transpose()
+                .map(|cert| cert.map(|cert| Kept::Cert(Box::new(cert))))
         }
         // CRLs, secrets, nested contents: nothing an identity needs.
-        _ => {}
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 /// The key and the certificate it belongs to; the other certificates are its chain, nearest
 /// issuer first as far as their names say.
-fn identity(keys: Vec<PrivateKey>, certs: Vec<Certificate>) -> Result<Identity> {
-    let Some(key) = keys.into_iter().next() else {
-        return Err(Error::malformed(
-            Format::Pkcs12,
-            "the PKCS#12 file holds no private key",
-        ));
-    };
-    let Some(at) = certs
+fn identity(kept: Vec<Kept>) -> Result<Identity> {
+    let (keys, certs): (Vec<Kept>, Vec<Kept>) = kept
+        .into_iter()
+        .partition(|kept| matches!(kept, Kept::Key(_)));
+    let key = keys
+        .into_iter()
+        .find_map(Kept::key)
+        .ok_or_else(|| Error::malformed(Format::Pkcs12, "the PKCS#12 file holds no private key"))?;
+    let certs: Vec<Certificate> = certs.into_iter().filter_map(Kept::cert).collect();
+    let (cert, rest) = certs
         .iter()
         .position(|c| c.spki_der() == key.public_spki_der())
-    else {
-        return Err(Error::malformed(
-            Format::Pkcs12,
-            "the PKCS#12 file holds no certificate for its key",
-        ));
-    };
-    let mut rest = certs;
-    let cert = rest.remove(at);
+        .and_then(|at| take_at(certs, at))
+        .ok_or_else(|| {
+            Error::malformed(
+                Format::Pkcs12,
+                "the PKCS#12 file holds no certificate for its key",
+            )
+        })?;
     // Nearest first: follow issuer names up from the certificate.
-    let mut chain = Vec::with_capacity(rest.len());
-    let mut current = cert.inner.tbs_certificate.issuer.clone();
-    while let Some(next) = rest
-        .iter()
-        .position(|c| c.inner.tbs_certificate.subject == current)
-    {
-        let issuer = rest.remove(next);
-        let self_signed =
-            issuer.inner.tbs_certificate.issuer == issuer.inner.tbs_certificate.subject;
-        current = issuer.inner.tbs_certificate.issuer.clone();
-        chain.push(issuer);
-        if self_signed {
-            break;
-        }
+    let mut climb = Climb {
+        issuer: Some(cert.inner.tbs_certificate.issuer.clone()),
+        rest,
+    };
+    let chain: Vec<Certificate> = climb.by_ref().collect();
+    Identity::new(key, cert, chain.into_iter().chain(climb.rest).collect())
+}
+
+/// `items` without the one at `at`, and that one. `None` when there is none there.
+fn take_at<T>(items: Vec<T>, at: usize) -> Option<(T, Vec<T>)> {
+    // A cursor over the vector, as the standard iterator API gives one.
+    let mut items = items.into_iter();
+    let before: Vec<T> = items.by_ref().take(at).collect();
+    let item = items.next()?;
+    Some((item, before.into_iter().chain(items).collect()))
+}
+
+/// The walk up from a certificate through the issuers its names point to: each step takes the
+/// certificate of the issuer named out of `rest`, and the walk ends after a self-signed one, or
+/// where no certificate has the name. What it leaves in `rest` is what the walk did not reach.
+struct Climb {
+    /// The name the next certificate must have as its subject; `None` once the walk is over.
+    issuer: Option<x509_cert::name::Name>,
+    rest: Vec<Certificate>,
+}
+
+impl Iterator for Climb {
+    type Item = Certificate;
+
+    fn next(&mut self) -> Option<Certificate> {
+        let issuer = self.issuer.take()?;
+        let at = self
+            .rest
+            .iter()
+            .position(|c| c.inner.tbs_certificate.subject == issuer)?;
+        let found = self.rest.remove(at);
+        let tbs = &found.inner.tbs_certificate;
+        self.issuer = (tbs.issuer != tbs.subject).then(|| tbs.issuer.clone());
+        Some(found)
     }
-    chain.extend(rest);
-    Identity::new(key, cert, chain)
 }
 
 /// The integrity check: an HMAC over the contents, keyed from the password (RFC 7292 App. B).
@@ -265,10 +324,10 @@ fn check_mac(mac: &MacData, data: &[u8], password: &str, work: &mut Work) -> Res
                 derive_key_utf8::<$digest>(password, salt, Pkcs12KeyType::Mac, iterations, $len)
                     .map_err(|e| pkcs12_error("the PKCS#12 password", e))?,
             );
-            let mut hmac = <Hmac<$digest> as Mac>::new_from_slice(&key)
-                .map_err(|e| pkcs12_error("PKCS#12", e))?;
-            hmac.update(data);
-            hmac.verify_slice(expected)
+            <Hmac<$digest> as Mac>::new_from_slice(&key)
+                .map_err(|e| pkcs12_error("PKCS#12", e))?
+                .chain_update(data)
+                .verify_slice(expected)
                 .map_err(|_| Error::new(ErrorKind::WrongPassword))
         }};
     }
@@ -374,10 +433,8 @@ fn decrypt(
 fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<u8>> {
     let local_id = attribute_set(identity.cert().fingerprint().as_bytes().to_vec())?;
     let pkcs8 = identity.key().to_pkcs8_der()?;
-    let mut salt = [0u8; 16];
-    let mut iv = [0u8; 16];
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut iv);
+    let salt: [u8; 16] = random_bytes(rng);
+    let iv: [u8; 16] = random_bytes(rng);
     let params = pkcs5::pbes2::Parameters::pbkdf2_sha256_aes256cbc(ITERATIONS, &salt, &iv)
         .map_err(|e| pkcs12_error("PKCS#12", e))?;
     let scheme = pkcs5::EncryptionScheme::from(params);
@@ -395,22 +452,22 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
         bag_value: any(&shrouded)?,
         bag_attributes: Some(local_id.clone()),
     };
-    let mut cert_bags = Vec::new();
-    for (index, cert) in std::iter::once(identity.cert())
+    let cert_bags = std::iter::once(identity.cert())
         .chain(identity.chain())
         .enumerate()
-    {
-        let bag = CertBag {
-            cert_id: asn1::X509_CERTIFICATE,
-            cert_value: OctetString::new(cert.as_der().to_vec())
-                .map_err(|e| pkcs12_error("PKCS#12", e))?,
-        };
-        cert_bags.push(SafeBag {
-            bag_id: asn1::CERT_BAG,
-            bag_value: any(&bag)?,
-            bag_attributes: (index == 0).then(|| local_id.clone()),
-        });
-    }
+        .map(|(index, cert)| {
+            let bag = CertBag {
+                cert_id: asn1::X509_CERTIFICATE,
+                cert_value: OctetString::new(cert.as_der().to_vec())
+                    .map_err(|e| pkcs12_error("PKCS#12", e))?,
+            };
+            Ok(SafeBag {
+                bag_id: asn1::CERT_BAG,
+                bag_value: any(&bag)?,
+                bag_attributes: (index == 0).then(|| local_id.clone()),
+            })
+        })
+        .collect::<Result<Vec<SafeBag>>>()?;
     let data = |bags: &Vec<SafeBag>| -> Result<ContentInfo> {
         let der = bags.to_der().map_err(|e| pkcs12_error("PKCS#12", e))?;
         Ok(ContentInfo {
@@ -421,17 +478,18 @@ fn write(identity: &Identity, password: &str, rng: &mut impl Rng) -> Result<Vec<
     let safe = vec![data(&cert_bags)?, data(&vec![key_bag])?]
         .to_der()
         .map_err(|e| pkcs12_error("PKCS#12", e))?;
-    let mut mac_salt = [0u8; 16];
-    rng.fill_bytes(&mut mac_salt);
+    let mac_salt: [u8; 16] = random_bytes(rng);
     let iterations = i32::try_from(ITERATIONS).unwrap_or(i32::MAX);
     let key = Zeroizing::new(
         derive_key_utf8::<sha2::Sha256>(password, &mac_salt, Pkcs12KeyType::Mac, iterations, 32)
             .map_err(|e| pkcs12_error("the PKCS#12 password", e))?,
     );
-    let mut hmac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key)
-        .map_err(|e| pkcs12_error("PKCS#12", e))?;
-    hmac.update(&safe);
-    let digest = hmac.finalize().into_bytes().to_vec();
+    let digest = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key)
+        .map_err(|e| pkcs12_error("PKCS#12", e))?
+        .chain_update(&safe)
+        .finalize()
+        .into_bytes()
+        .to_vec();
     let pfx = Pfx {
         version: Version::V3,
         auth_safe: ContentInfo {
@@ -461,17 +519,13 @@ fn any<T: Encode>(value: &T) -> Result<Any> {
 
 /// The bag attributes naming which key goes with which certificate (`localKeyId`).
 fn attribute_set(id: Vec<u8>) -> Result<SetOfVec<Attribute>> {
-    let mut values = SetOfVec::new();
-    values
-        .insert(any(
-            &OctetString::new(id).map_err(|e| pkcs12_error("PKCS#12", e))?
-        )?)
-        .map_err(|e| pkcs12_error("PKCS#12", e))?;
-    let mut set = SetOfVec::new();
-    set.insert(Attribute {
+    let values = SetOfVec::try_from([any(
+        &OctetString::new(id).map_err(|e| pkcs12_error("PKCS#12", e))?
+    )?])
+    .map_err(|e| pkcs12_error("PKCS#12", e))?;
+    SetOfVec::try_from([Attribute {
         oid: asn1::LOCAL_KEY_ID,
         values,
-    })
-    .map_err(|e| pkcs12_error("PKCS#12", e))?;
-    Ok(set)
+    }])
+    .map_err(|e| pkcs12_error("PKCS#12", e))
 }

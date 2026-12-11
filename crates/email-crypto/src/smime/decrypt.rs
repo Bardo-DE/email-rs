@@ -11,6 +11,7 @@ use cms::enveloped_data::RecipientInfo;
 use der::Encode;
 use der::asn1::OctetString;
 use spki::AlgorithmIdentifierOwned;
+use std::ops::ControlFlow;
 use zeroize::Zeroizing;
 
 /// Why [`decrypt`] produced nothing: what the message is, or a limit it went past.
@@ -62,39 +63,48 @@ fn decrypt_content(
         (data.recip_infos, data.encrypted_content, None)
     };
     let to = ids(&infos);
-    let mut why = None;
-    for (ri, id) in infos.0.iter().zip(&to) {
-        let RecipientInfo::Ktri(ktri) = ri else {
-            continue;
-        };
-        for identity in keys.identities.iter().filter(|i| id.identifies(i.cert())) {
-            match identity
-                .key()
-                .unwrap_key(&ktri.key_enc_alg, ktri.enc_key.as_bytes())
-            {
-                Ok(cek) => {
-                    let ciphertext = content
-                        .encrypted_content
-                        .as_ref()
-                        .map(OctetString::as_bytes)
-                        .ok_or_else(|| unreadable(UnreadableReason::NoContent))?;
-                    return content_decrypt(
-                        &content.content_enc_alg,
-                        &cek,
-                        ciphertext,
-                        auth.as_ref(),
-                        keys,
-                    )
-                    .map_err(unreadable);
-                }
-                Err(e) => why = Some(e),
-            }
+    // Every key the message is wrapped for that an identity given holds, in the message's order:
+    // the first to unwrap is used, and when none does, the last one's reason is the answer.
+    match infos
+        .0
+        .iter()
+        .zip(&to)
+        .filter_map(|(info, id)| match info {
+            RecipientInfo::Ktri(ktri) => Some((ktri, id)),
+            _ => None,
+        })
+        .flat_map(|(ktri, id)| {
+            keys.identities
+                .iter()
+                .filter(move |identity| id.identifies(identity.cert()))
+                .map(move |identity| {
+                    identity
+                        .key()
+                        .unwrap_key(&ktri.key_enc_alg, ktri.enc_key.as_bytes())
+                })
+        })
+        .try_fold(None, |_, attempt| match attempt {
+            Ok(cek) => ControlFlow::Break(cek),
+            Err(why) => ControlFlow::Continue(Some(why)),
+        }) {
+        ControlFlow::Break(cek) => {
+            let ciphertext = content
+                .encrypted_content
+                .as_ref()
+                .map(OctetString::as_bytes)
+                .ok_or_else(|| unreadable(UnreadableReason::NoContent))?;
+            content_decrypt(
+                &content.content_enc_alg,
+                &cek,
+                ciphertext,
+                auth.as_ref(),
+                keys,
+            )
+            .map_err(unreadable)
         }
+        ControlFlow::Continue(Some(why)) => Err(unreadable(why)),
+        ControlFlow::Continue(None) => Err(Encryption::CannotDecrypt { to }),
     }
-    Err(match why {
-        Some(why) => unreadable(why),
-        None => Encryption::CannotDecrypt { to },
-    })
 }
 
 /// When triple DES stops being read, as seconds after the epoch: 2024-01-01T00:00:00Z. NIST
@@ -174,8 +184,7 @@ fn gcm(
         return Err(UnreadableReason::GcmTagMismatch);
     }
     let nonce = Nonce::<U12>::from_slice(params.nonce.as_bytes());
-    let mut sealed = ciphertext.to_vec();
-    sealed.extend_from_slice(mac);
+    let sealed = [ciphertext, mac].concat();
     let payload = Payload { msg: &sealed, aad };
     let failed = |_| UnreadableReason::Integrity;
     macro_rules! open {

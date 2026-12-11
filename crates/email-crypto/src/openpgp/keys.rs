@@ -8,6 +8,7 @@
 use super::rpgp::{convert_fingerprint, convert_key_id, pgp_error};
 use super::standing;
 use super::{Fingerprint, KeyId};
+use crate::common::distinct;
 use crate::time::{from_unix_secs, unix_secs};
 use crate::{Error, Limits, Passphrase, Result, Rng};
 use pgp::composed::{
@@ -107,13 +108,7 @@ impl PublicKey {
 
     /// The addresses in the user ids, lower-cased, in order, each once.
     pub fn emails(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for email in self.user_ids().iter().filter_map(|uid| address_in(uid)) {
-            if !out.contains(&email) {
-                out.push(email);
-            }
-        }
-        out
+        distinct(self.user_ids().iter().filter_map(|uid| address_in(uid)))
     }
 
     /// The transferable public key, binary: what a key store keeps and Autocrypt carries.
@@ -248,16 +243,17 @@ impl SecretKey {
     ) -> Result<SecretKey> {
         let passphrase = passphrase.into();
         let password = Password::from(passphrase.expose());
+        // rPGP locks a key in place: its API takes `&mut self`.
         let mut inner = self.inner.clone();
         inner
             .primary_key
             .set_password(&mut *rng, &password)
             .map_err(pgp_error)?;
-        for sub in &mut inner.secret_subkeys {
+        inner.secret_subkeys.iter_mut().try_for_each(|sub| {
             sub.key
                 .set_password(&mut *rng, &password)
-                .map_err(pgp_error)?;
-        }
+                .map_err(pgp_error)
+        })?;
         Ok(SecretKey {
             inner,
             fingerprint: self.fingerprint,
@@ -299,25 +295,27 @@ pub fn read_keys(bytes: &[u8]) -> Result<Vec<Transferable>> {
 /// keys.
 pub fn read_keys_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
     limits.check_input(bytes.len())?;
+    // With no armor in it, the whole input is one binary keyring.
     let blocks = armor_blocks(bytes);
-    let mut out = Vec::new();
-    if blocks.is_empty() {
-        read_block(bytes, &mut out, limits)?;
+    let blocks = if blocks.is_empty() {
+        vec![bytes]
     } else {
-        for block in blocks {
-            read_block(block, &mut out, limits)?;
-        }
-    }
-    if out.is_empty() {
+        blocks
+    };
+    let keys = blocks
+        .into_iter()
+        .try_fold(Vec::new(), |keys, block| read_block(block, keys, limits))?;
+    if keys.is_empty() {
         return Err(Error::openpgp("no OpenPGP key was found"));
     }
-    Ok(out)
+    Ok(keys)
 }
 
-fn read_block(bytes: &[u8], out: &mut Vec<Transferable>, limits: &Limits) -> Result<()> {
-    let (keys, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
-    for key in keys {
-        limits.check_items(out.len() + 1)?;
+/// `keys` and the keys in `bytes`, each checked, at most [`Limits::max_items`] in all.
+fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<Vec<Transferable>> {
+    let (read, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
+    read.into_iter().try_fold(keys, |mut keys, key| {
+        limits.check_items(keys.len() + 1)?;
         let key = key.map_err(pgp_error)?;
         if let Err(e) = key.verify_bindings() {
             let fingerprint = match &key {
@@ -328,35 +326,40 @@ fn read_block(bytes: &[u8], out: &mut Vec<Transferable>, limits: &Limits) -> Res
                 "key {fingerprint:X} is not bound by its own signatures: {e}"
             )));
         }
-        out.push(match key {
+        keys.push(match key {
             PublicOrSecret::Public(inner) => Transferable::Public(Box::new(PublicKey::new(inner)?)),
             PublicOrSecret::Secret(inner) => Transferable::Secret(Box::new(SecretKey::new(inner)?)),
         });
-    }
-    Ok(())
+        Ok(keys)
+    })
 }
 
 /// The armored blocks in `bytes`, each from its `-----BEGIN PGP` line to its `-----END PGP`
 /// line. Empty when there are none, which is what a binary keyring looks like.
 fn armor_blocks(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut rest = bytes;
-    while let Some(start) = find(rest, b"-----BEGIN PGP ") {
-        let after = rest.get(start..).unwrap_or_default();
-        let Some(end_marker) = find(after, b"-----END PGP ") else {
-            break;
-        };
-        // To the end of the END line.
-        let line_end = after
-            .get(end_marker..)
-            .unwrap_or_default()
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(after.len(), |at| end_marker + at + 1);
-        out.push(after.get(..line_end).unwrap_or_default());
-        rest = after.get(line_end..).unwrap_or_default();
-    }
-    out
+    std::iter::successors(next_armor(bytes), |&(_, tail)| next_armor(tail))
+        .map(|(block, _)| block)
+        .collect()
+}
+
+/// The first armored block in `rest`, and what follows it. `None` when there is none, or it never
+/// ends.
+fn next_armor(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let after = rest
+        .get(find(rest, b"-----BEGIN PGP ")?..)
+        .unwrap_or_default();
+    let end_marker = find(after, b"-----END PGP ")?;
+    // To the end of the END line.
+    let line_end = after
+        .get(end_marker..)
+        .unwrap_or_default()
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(after.len(), |at| end_marker + at + 1);
+    Some((
+        after.get(..line_end).unwrap_or_default(),
+        after.get(line_end..).unwrap_or_default(),
+    ))
 }
 
 pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

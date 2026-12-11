@@ -10,48 +10,40 @@
 /// A message with no blank line is all header, which is what a reader would make of it too.
 #[must_use]
 pub(crate) fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
-    let mut start = 0;
-    while let Some(rest) = message.get(start..).filter(|rest| !rest.is_empty()) {
-        let len = rest
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(rest.len(), |at| at + 1);
-        let line = rest.get(..len).unwrap_or(rest);
-        if line == b"\r\n" || line == b"\n" {
-            return message.split_at(start);
-        }
-        start += len;
-    }
-    (message, &[])
+    let start = lines(message)
+        .find_map(|(start, line)| matches!(line, b"\r\n" | b"\n").then_some(start))
+        .unwrap_or(message.len());
+    message.split_at(start)
+}
+
+/// The lines of `bytes`, each with its terminator and the offset it starts at.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .scan(0, |start, line| {
+            let at = *start;
+            *start += line.len();
+            Some((at, line))
+        })
 }
 
 /// Each header field, with its continuation lines and line endings, so that concatenating them
 /// gives back the block exactly.
 #[must_use]
 pub(crate) fn fields(head: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut field_start = 0;
-    let mut line_start = 0;
-    while let Some(rest) = head.get(line_start..).filter(|rest| !rest.is_empty()) {
-        let len = rest
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(rest.len(), |at| at + 1);
-        // A line that opens with white space continues the field above it (RFC 5322 §2.2.3).
-        let continues = matches!(rest.first(), Some(b' ' | b'\t'));
-        if !continues
-            && line_start > field_start
-            && let Some(field) = head.get(field_start..line_start)
-        {
-            out.push(field);
-            field_start = line_start;
-        }
-        line_start += len;
-    }
-    if let Some(field) = head.get(field_start..).filter(|field| !field.is_empty()) {
-        out.push(field);
-    }
-    out
+    // A line that opens with white space continues the field above it (RFC 5322 §2.2.3); any
+    // other line but the first starts a field.
+    let cuts: Vec<usize> = lines(head)
+        .filter(|&(start, line)| start > 0 && !matches!(line.first(), Some(b' ' | b'\t')))
+        .map(|(start, _)| start)
+        .collect();
+    let starts = std::iter::once(0).chain(cuts.iter().copied());
+    let ends = cuts.iter().copied().chain(std::iter::once(head.len()));
+    starts
+        .zip(ends)
+        .filter_map(|(start, end)| head.get(start..end))
+        .filter(|field| !field.is_empty())
+        .collect()
 }
 
 /// A field's name, without the space some senders put before the colon; `None` for a line with

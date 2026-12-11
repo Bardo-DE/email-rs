@@ -3,6 +3,7 @@
 
 use super::{Fingerprint, RecipientId};
 use crate::Coverage;
+use crate::common::comma_separated;
 use crate::coverage::covering;
 use crate::time::rfc3339;
 use std::fmt;
@@ -237,12 +238,7 @@ impl fmt::Display for Verification {
                 ..
             } => {
                 write!(f, "signature from {signer} has an invalid certificate: ")?;
-                for (i, problem) in problems.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{problem}")?;
-                }
+                comma_separated(f, problems)?;
                 f.write_str(covering(*coverage))
             }
             Verification::Bad { why, coverage } => {
@@ -292,13 +288,7 @@ impl fmt::Display for Encryption {
             Encryption::DecryptedAuthenticated => f.write_str("encrypted and authenticated"),
             Encryption::CannotDecrypt { to } => {
                 f.write_str("encrypted to certificates none of which is held: ")?;
-                for (i, id) in to.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{id}")?;
-                }
-                Ok(())
+                comma_separated(f, to)
             }
             Encryption::Unreadable { why } => write!(f, "encrypted, and unreadable: {why}"),
         }

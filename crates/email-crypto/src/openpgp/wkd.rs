@@ -134,29 +134,18 @@ pub fn key_for_address_with(body: &[u8], address: &str, limits: &Limits) -> Opti
 /// z-base-32 (Zooko's human-oriented base-32), as the draft uses it: no padding.
 fn zbase32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
-    let mut out = String::with_capacity(bytes.len() * 8 / 5 + 1);
-    let mut buffer: u32 = 0;
-    let mut bits = 0;
-    for &byte in bytes {
-        buffer = (buffer << 8) | u32::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.extend(
-                ALPHABET
-                    .get(((buffer >> bits) & 31) as usize)
-                    .map(|&b| char::from(b)),
-            );
-        }
-    }
-    if bits > 0 {
-        out.extend(
-            ALPHABET
-                .get(((buffer << (5 - bits)) & 31) as usize)
-                .map(|&b| char::from(b)),
-        );
-    }
-    out
+    // Group `n` is the five bits that start at bit `5n` of the bytes, the last one padded with
+    // zeros: read from the two bytes that hold it.
+    (0..(bytes.len() * 8).div_ceil(5))
+        .filter_map(|group| {
+            let bit = group * 5;
+            let at = bit / 8;
+            let window = (u16::from(*bytes.get(at)?) << 8)
+                | bytes.get(at + 1).map_or(0, |&byte| u16::from(byte));
+            let index = (window >> (11 - bit % 8)) & 31;
+            ALPHABET.get(usize::from(index)).map(|&b| char::from(b))
+        })
+        .collect()
 }
 
 /// RFC 3986's unreserved set stays as it is; every other byte is escaped.

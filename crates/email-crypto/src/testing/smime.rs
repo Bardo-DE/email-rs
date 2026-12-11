@@ -141,6 +141,7 @@ fn authorities(label: &str, seed: u64) -> Pki {
 pub fn rsa_key(seed: u64) -> rsa::RsaPrivateKey {
     static KEYS: OnceLock<std::sync::Mutex<Vec<(u64, rsa::RsaPrivateKey)>>> = OnceLock::new();
     let keys = KEYS.get_or_init(Default::default);
+    // A cache shared by the tests of a binary: the one place that is filled in place.
     let mut keys = keys.lock().unwrap();
     if let Some((_, key)) = keys.iter().find(|(s, _)| *s == seed) {
         return key.clone();
@@ -241,50 +242,62 @@ pub fn rng(seed: u64) -> StdRng {
 /// indefinite length, every OCTET STRING longer than 16 bytes cut into a constructed string of
 /// 16-byte pieces, and `[0] IMPLICIT` encrypted content as constructed pieces too.
 pub fn as_streaming_ber(der: &[u8]) -> Vec<u8> {
-    fn walk(bytes: &[u8], out: &mut Vec<u8>) -> usize {
-        let tag = bytes[0];
-        let (len, header) = if bytes[1] < 0x80 {
-            (bytes[1] as usize, 2)
-        } else {
-            let n = (bytes[1] & 0x7F) as usize;
-            let mut len = 0usize;
-            for b in &bytes[2..2 + n] {
-                len = (len << 8) | *b as usize;
-            }
-            (len, 2 + n)
-        };
-        let content = &bytes[header..header + len];
-        let piece = |out: &mut Vec<u8>, tag: u8, content: &[u8]| {
-            out.push(tag | 0x20);
-            out.push(0x80);
-            for chunk in content.chunks(16) {
-                out.push(0x04);
-                out.push(chunk.len() as u8);
-                out.extend_from_slice(chunk);
-            }
-            out.extend_from_slice(&[0, 0]);
-        };
-        if tag == 0x04 && len > 16 {
-            piece(out, 0x04, content);
-        } else if tag == 0x80 && len > 16 {
-            // [0] IMPLICIT OCTET STRING: EncryptedContentInfo's encryptedContent.
-            piece(out, 0x80, content);
-        } else if tag & 0x20 != 0 {
-            out.push(tag);
-            out.push(0x80);
-            let mut at = 0;
-            while at < content.len() {
-                at += walk(&content[at..], out);
-            }
-            out.extend_from_slice(&[0, 0]);
-        } else {
-            out.extend_from_slice(&bytes[..header + len]);
-        }
-        header + len
+    walk(der).0
+}
+
+/// The element at the start of `bytes` as streaming BER, and how many bytes of `bytes` it took.
+fn walk(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let tag = bytes[0];
+    let (len, header) = if bytes[1] < 0x80 {
+        (bytes[1] as usize, 2)
+    } else {
+        let n = (bytes[1] & 0x7F) as usize;
+        let len = bytes[2..2 + n]
+            .iter()
+            .fold(0usize, |len, b| (len << 8) | *b as usize);
+        (len, 2 + n)
+    };
+    let content = &bytes[header..header + len];
+    let encoded = if tag == 0x04 && len > 16 {
+        pieces(0x04, content)
+    } else if tag == 0x80 && len > 16 {
+        // [0] IMPLICIT OCTET STRING: EncryptedContentInfo's encryptedContent.
+        pieces(0x80, content)
+    } else if tag & 0x20 != 0 {
+        [vec![tag, 0x80], walk_all(content), vec![0, 0]].concat()
+    } else {
+        bytes[..header + len].to_vec()
+    };
+    (encoded, header + len)
+}
+
+/// Every element in `content`, one after the other, as streaming BER.
+fn walk_all(content: &[u8]) -> Vec<u8> {
+    /// The first element of `bytes` as streaming BER, and what follows it.
+    fn step(bytes: &[u8]) -> (Vec<u8>, &[u8]) {
+        let (encoded, used) = walk(bytes);
+        (encoded, &bytes[used..])
     }
-    let mut out = Vec::new();
-    walk(der, &mut out);
-    out
+    std::iter::successors(
+        (!content.is_empty()).then(|| step(content)),
+        |&(_, rest)| (!rest.is_empty()).then(|| step(rest)),
+    )
+    .flat_map(|(encoded, _)| encoded)
+    .collect()
+}
+
+/// `content` as a constructed string of 16-byte OCTET STRING pieces, of indefinite length.
+fn pieces(tag: u8, content: &[u8]) -> Vec<u8> {
+    let each = content.chunks(16).flat_map(|chunk| {
+        [0x04, chunk.len() as u8]
+            .into_iter()
+            .chain(chunk.iter().copied())
+    });
+    [tag | 0x20, 0x80]
+        .into_iter()
+        .chain(each)
+        .chain([0, 0])
+        .collect()
 }
 
 /// The base64 body of a message's single S/MIME part, decoded: its CMS object.
@@ -303,27 +316,26 @@ pub fn cms_of(sealed: &[u8]) -> Vec<u8> {
 pub fn pkcs7_message(head: &str, smime_type: &str, der: &[u8]) -> Vec<u8> {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut out = format!(
+    let opening = format!(
         "{head}MIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; \
          smime-type={smime_type}; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\n"
-    )
-    .into_bytes();
-    for line in encoded.as_bytes().chunks(76) {
-        out.extend_from_slice(line);
-        out.extend_from_slice(b"\r\n");
-    }
-    out
+    );
+    std::iter::once(opening.as_bytes())
+        .chain(
+            encoded
+                .as_bytes()
+                .chunks(76)
+                .flat_map(|line| [line, &b"\r\n"[..]]),
+        )
+        .collect::<Vec<&[u8]>>()
+        .concat()
 }
 
 /// A CMS attribute with one value.
 pub fn attribute(oid: &str, value: &impl Encode) -> x509_cert::attr::Attribute {
-    let mut values = SetOfVec::new();
-    values
-        .insert(Any::from_der(&value.to_der().unwrap()).unwrap())
-        .unwrap();
     x509_cert::attr::Attribute {
         oid: const_oid::ObjectIdentifier::new_unwrap(oid),
-        values,
+        values: SetOfVec::try_from([Any::from_der(&value.to_der().unwrap()).unwrap()]).unwrap(),
     }
 }
 
