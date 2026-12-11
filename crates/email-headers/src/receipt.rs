@@ -5,7 +5,7 @@
 use crate::Limits;
 use crate::charset::decode_headers_with;
 use crate::header::split_head;
-use mail_parser::{HeaderName, Message, MessageParser, MimeHeaders};
+use mail_parser::{HeaderForm, HeaderName, Message, MessageParser};
 
 /// A mailbox: an address, and the display name that came with it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -28,7 +28,7 @@ pub struct Mailbox {
 /// assert_eq!(ask.notify_to[0].address, "ada@example.test");
 /// assert_eq!(ask.return_path, ReturnPathCheck::Agrees);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ReceiptRequest {
     /// Where the receipt would go: the `Disposition-Notification-To` mailboxes. Never empty.
@@ -44,13 +44,12 @@ pub struct ReceiptRequest {
 /// exists and is read. Compared by domain: a list or a newsletter routinely has a `bounce+…`
 /// return path on its own domain, and that is not what the warning is about.
 ///
-/// Not `#[non_exhaustive]`: a program that decides what to show on each answer should be told by
-/// the compiler when there is a fourth.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ReturnPathCheck {
     /// Every receipt address is on the return path's domain.
     Agrees,
-    /// At least one is not. Show this before asking.
+    /// At least one is not.
     Differs {
         /// The `Return-Path` mailbox it differs from.
         return_path: String,
@@ -84,7 +83,7 @@ impl ReceiptRequest {
     ///
     /// `None` when it does not ask, when every address it names is unusable, when it names
     /// more than [`Limits::max_notify_to`] (a request to a crowd is read as no request at
-    /// all), or when the message is itself a disposition notification: RFC 8098 §3 forbids
+    /// all; that bound is this crate's hardening, not RFC 8098's), or when the message is itself a disposition notification: RFC 8098 §3 forbids
     /// answering one, which is what stops two clients receipting each other's receipts for ever.
     #[must_use]
     pub fn from_message(raw: &[u8]) -> Option<ReceiptRequest> {
@@ -96,14 +95,14 @@ impl ReceiptRequest {
     #[must_use]
     pub fn from_message_with(raw: &[u8], limits: &Limits) -> Option<ReceiptRequest> {
         let head = split_head(raw).0;
-        let head = head.get(..limits.max_headers).unwrap_or(head);
+        let head = head.get(..limits.max_headers()).unwrap_or(head);
         let decoded = decode_headers_with(head, limits);
         let head = decoded.as_deref().unwrap_or(head);
         let message = parser().parse_headers(head)?;
         if is_disposition_report(&message) {
             return None;
         }
-        let notify_to = mailboxes(&message, limits.max_notify_to)?;
+        let notify_to = mailboxes(&message, limits.max_notify_to())?;
         let return_path = compare(&notify_to, return_path(&message));
         Some(ReceiptRequest {
             notify_to,
@@ -114,9 +113,9 @@ impl ReceiptRequest {
 
 fn parser() -> MessageParser {
     MessageParser::new()
-        .with_mime_headers()
-        .header_address(HeaderName::DispositionNotificationTo)
-        .header_address(HeaderName::ReturnPath)
+        .header(HeaderName::DispositionNotificationTo, HeaderForm::Addresses)
+        .header(HeaderName::ReturnPath, HeaderForm::Addresses)
+        .unknown_headers(HeaderForm::Ignore)
 }
 
 fn is_disposition_report(message: &Message<'_>) -> bool {
@@ -136,11 +135,11 @@ fn is_disposition_report(message: &Message<'_>) -> bool {
 /// than one naming a handful.
 fn mailboxes(message: &Message<'_>, max: usize) -> Option<Vec<Mailbox>> {
     let mut out: Vec<Mailbox> = Vec::new();
-    for value in message.header_values(HeaderName::DispositionNotificationTo) {
-        let Some(list) = value.as_address() else {
+    for header in message.headers().all(HeaderName::DispositionNotificationTo) {
+        let Some(list) = header.value().as_address() else {
             continue;
         };
-        for addr in list.iter() {
+        for addr in list.mailboxes() {
             let Some(email) = addr.address().map(str::trim).filter(|e| is_mailbox(e)) else {
                 continue;
             };
@@ -168,7 +167,7 @@ fn mailboxes(message: &Message<'_>, max: usize) -> Option<Vec<Mailbox>> {
 
 /// The topmost `Return-Path`, the one the final delivery wrote, when it names a mailbox.
 fn return_path(message: &Message<'_>) -> Option<String> {
-    let value = message.header_values(HeaderName::ReturnPath).next()?;
+    let value = message.headers().value(HeaderName::ReturnPath)?;
     let addr = value.as_address()?.first()?.address()?.trim();
     is_mailbox(addr).then(|| addr.to_owned())
 }

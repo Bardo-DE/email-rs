@@ -4,5 +4,9 @@
 //! `cargo test -p email-headers --test headers -- <file>::`.
 
 mod authres;
+mod charset;
+mod date;
+mod header;
+mod https_url;
 mod list;
 mod receipt;

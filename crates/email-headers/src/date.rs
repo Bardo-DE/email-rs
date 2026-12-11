@@ -8,9 +8,19 @@
 //! as DKIM, covers `Date`, so sign after this, never before.
 
 use crate::header::{self, fields, split_head};
-use jiff::Timestamp;
+use mail_parser::DateTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The last second RFC 5322 can write, 9999-12-31T23:59:59Z: a year has four digits.
+const LAST: i64 = 253_402_300_799;
 
 /// `message` with its `Date` header field saying `at`, and every other byte as it was.
+///
+/// The date is written in UTC (`+0000`), to the second. A moment before 1970-01-01T00:00:00Z
+/// is written as that instant, and one after 9999-12-31T23:59:59Z (the last second a four-digit
+/// year holds) as that one: a date this field cannot say is clamped, never wrong. A new line
+/// is ended the way the message's own first one is, CRLF or a bare LF, and with CRLF when the
+/// header block has no line end at all.
 ///
 /// Exactly one `Date` comes out: the first one in the header is replaced in place, any later
 /// duplicate is dropped (RFC 5322 §3.6 allows one), and a message with none gains one at the top.
@@ -19,16 +29,29 @@ use jiff::Timestamp;
 /// line in it that happens to begin `Date:` is text.
 ///
 /// A redirected message (one [`is_resent`] says yes to) is the exception: its `Date` is its author's
-/// and goes out unchanged, and the moment it leaves is its newest `Resent-Date`, the one at the
-/// top of the block the redirect put first (RFC 5322 §3.6.6). That one is replaced in place, and
-/// an older block's, from an earlier redirect, is history and stays.
+/// and goes out unchanged, and the moment it leaves is its newest `Resent-Date` (RFC 5322
+/// §3.6.6). The newest block of `Resent-` fields is the topmost one, and a block holds each of
+/// `Resent-Date`, `Resent-From`, `Resent-Sender` and `Resent-Message-ID` once, so the block ends
+/// where one of them comes a second time. Its `Resent-Date` is replaced in place, or put before
+/// its first field when it has none; an older block's, from an earlier redirect, is history and
+/// stays. Fields above the block (`Received`, `Return-Path`) are not part of it and do not hide it.
+///
+/// ```
+/// use std::time::{Duration, UNIX_EPOCH};
+///
+/// let at = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+/// let out = email_headers::date::replace(b"Date: old\r\nSubject: hi\r\n\r\nbody", at);
+/// assert_eq!(out, b"Date: Mon, 21 Sep 2026 14:13:20 +0000\r\nSubject: hi\r\n\r\nbody");
+/// ```
 #[must_use]
-pub fn replace(message: &[u8], at: Timestamp) -> Vec<u8> {
-    if is_resent(message) {
-        return replace_resent(message, at);
-    }
-    let stamped = format!("Date: {}\r\n", at.strftime("%a, %-d %b %Y %H:%M:%S %z"));
+pub fn replace(message: &[u8], at: SystemTime) -> Vec<u8> {
+    let date = rfc5322(at);
     let (head, body) = split_head(message);
+    let eol = line_ending(head);
+    if is_resent(message) {
+        return replace_resent(head, body, &format!("Resent-Date: {date}{eol}"));
+    }
+    let stamped = format!("Date: {date}{eol}");
 
     let mut out = Vec::with_capacity(message.len() + stamped.len());
     let mut placed = false;
@@ -47,48 +70,84 @@ pub fn replace(message: &[u8], at: Timestamp) -> Vec<u8> {
     out
 }
 
+/// `at` as an RFC 5322 `date-time` in UTC, clamped to what a four-digit year holds.
+fn rfc5322(at: SystemTime) -> String {
+    let secs = match at.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(LAST).min(LAST),
+        Err(_) => 0,
+    };
+    DateTime::from_timestamp(secs).to_rfc822()
+}
+
+/// The line ending of the first line of `head`: LF when it has no CR before it, else CRLF, and
+/// CRLF when `head` has no line at all.
+fn line_ending(head: &[u8]) -> &'static str {
+    match head.iter().position(|&b| b == b'\n') {
+        Some(at) if at > 0 && head.get(at - 1) != Some(&b'\r') => "\n",
+        Some(0) => "\n",
+        _ => "\r\n",
+    }
+}
+
 /// Whether this field is `Date`, by its name and nothing else.
 fn is_date(field: &[u8]) -> bool {
     header::name(field).is_some_and(|name| name.eq_ignore_ascii_case(b"Date"))
 }
 
-/// Whether `message` is a redirect (RFC 5322 §3.6.6): its first field opens a `Resent-` block,
-/// which is where a redirect puts it and where a message written from scratch never has one.
+/// Whether the field is one of the `Resent-` fields (RFC 5322 §3.6.6).
+fn is_resent_field(field: &[u8]) -> bool {
+    header::name(field).is_some_and(|name| {
+        name.len() > 7
+            && name
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Resent-"))
+    })
+}
+
+/// Whether `message` is a redirect (RFC 5322 §3.6.6): its header has a `Resent-` field.
+///
+/// Fields of other names above it, such as `Received` and `Return-Path`, which a mail system
+/// adds on top of the redirect's own, do not matter.
 #[must_use]
 pub fn is_resent(message: &[u8]) -> bool {
     let (head, _) = split_head(message);
-    fields(head)
-        .first()
-        .and_then(|field| header::name(field))
-        .is_some_and(|name| {
-            name.get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Resent-"))
-                && name.len() > 7
-        })
+    fields(head).into_iter().any(is_resent_field)
 }
 
-/// [`replace`] for a redirected message: its first `Resent-Date` says `at`, or one is put at the
-/// top of its block when the block has none.
-fn replace_resent(message: &[u8], at: Timestamp) -> Vec<u8> {
-    let stamped = format!(
-        "Resent-Date: {}\r\n",
-        at.strftime("%a, %-d %b %Y %H:%M:%S %z")
-    );
-    let (head, body) = split_head(message);
-    let mut out = Vec::with_capacity(message.len() + stamped.len());
+/// [`replace`] for a redirected message, `stamped` being the whole `Resent-Date` line.
+fn replace_resent(head: &[u8], body: &[u8], stamped: &str) -> Vec<u8> {
+    const ONCE: [&[u8]; 4] = [
+        b"Resent-Date",
+        b"Resent-From",
+        b"Resent-Sender",
+        b"Resent-Message-ID",
+    ];
+    let mut out = Vec::with_capacity(head.len() + body.len() + stamped.len());
+    // Which of `ONCE` the newest block has had, and whether the block is over.
+    let mut seen = [false; 4];
+    let mut block_over = false;
     let mut placed = false;
+    let mut block_start = None;
     for field in fields(head) {
-        let resent_date =
-            header::name(field).is_some_and(|name| name.eq_ignore_ascii_case(b"Resent-Date"));
-        if resent_date && !placed {
-            out.extend_from_slice(stamped.as_bytes());
-            placed = true;
-        } else {
-            out.extend_from_slice(field);
+        if is_resent_field(field) {
+            block_start.get_or_insert(out.len());
+            let once = ONCE
+                .iter()
+                .position(|name| header::name(field).is_some_and(|n| n.eq_ignore_ascii_case(name)));
+            if let Some(slot) = once.and_then(|at| seen.get_mut(at)) {
+                block_over |= std::mem::replace(slot, true);
+            }
+            if once == Some(0) && !block_over && !placed {
+                out.extend_from_slice(stamped.as_bytes());
+                placed = true;
+                continue;
+            }
         }
+        out.extend_from_slice(field);
     }
     if !placed {
-        out.splice(0..0, stamped.bytes());
+        let at = block_start.unwrap_or(0);
+        out.splice(at..at, stamped.bytes());
     }
     out.extend_from_slice(body);
     out
@@ -97,13 +156,11 @@ fn replace_resent(message: &[u8], at: Timestamp) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn leaving() -> Timestamp {
-        jiff::civil::date(2026, 9, 25)
-            .at(9, 0, 0, 0)
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .unwrap()
-            .timestamp()
+    fn leaving() -> SystemTime {
+        // 2026-09-25T09:00:00Z.
+        UNIX_EPOCH + Duration::from_secs(1_790_326_800)
     }
 
     const STAMP: &str = "Date: Fri, 25 Sep 2026 09:00:00 +0000\r\n";
@@ -153,7 +210,7 @@ mod tests {
             (
                 "with bare line feeds",
                 "Date: old\nSubject: hi\n\nbody\n",
-                "{STAMP}Subject: hi\n\nbody\n",
+                "Date: Fri, 25 Sep 2026 09:00:00 +0000\nSubject: hi\n\nbody\n",
             ),
         ];
         for (case, input, expected) in CASES {

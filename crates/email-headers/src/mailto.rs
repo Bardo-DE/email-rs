@@ -20,7 +20,7 @@ use crate::{Error, ErrorKind, Limit, Limits};
 ///
 /// Any field may be empty: `mailto:?subject=hello` is a well-formed link that names nobody, and
 /// the person fills in the rest.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub struct MailtoUri {
     /// The URI's path, then every `to` field, in order: addr-specs, with no name.
@@ -39,6 +39,10 @@ impl std::str::FromStr for MailtoUri {
     type Err = Error;
 
     /// Read `uri` with [`Limits::default`]; see [`MailtoUri::parse`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MailtoUri::parse`].
     fn from_str(uri: &str) -> Result<Self, Error> {
         MailtoUri::parse(uri, &Limits::default())
     }
@@ -47,13 +51,14 @@ impl std::str::FromStr for MailtoUri {
 impl MailtoUri {
     /// Read `uri`, which must start with the `mailto:` scheme (in any case).
     ///
-    /// Refused when it is some other scheme or no URI at all ([`ErrorKind::NotMailto`]), when it
-    /// is longer than [`Limits::max_uri`], or when it names more than [`Limits::max_recipients`]
-    /// recipients ([`ErrorKind::LimitExceeded`]).
+    /// Refused, not truncated, when it cannot be used whole.
     ///
     /// # Errors
     ///
-    /// As above.
+    /// [`ErrorKind::NotMailto`] when `uri` is another scheme or no URI at all;
+    /// [`ErrorKind::LimitExceeded`] with [`Limit::Uri`] when it is longer than
+    /// [`Limits::max_uri`], or with [`Limit::Recipients`] when it names more than
+    /// [`Limits::max_recipients`] recipients.
     pub fn parse(uri: &str, limits: &Limits) -> Result<Self, Error> {
         let (scheme, rest) = uri
             .trim()
@@ -70,7 +75,7 @@ impl MailtoUri {
     /// A field that appears twice: the address lists gather every occurrence, the subject and
     /// body keep the first, so a second one cannot quietly replace what the first said.
     pub(crate) fn after_scheme(rest: &str, limits: &Limits) -> Result<Self, Error> {
-        if rest.len() > limits.max_uri {
+        if rest.len() > limits.max_uri() {
             return Err(Error::limit(Limit::Uri));
         }
         // A fragment is not part of a `mailto:` (RFC 6068 §2 has none); drop it rather than
@@ -100,7 +105,7 @@ impl MailtoUri {
             .unwrap_or_default()
             .replace("\r\n", "\n")
             .replace('\r', "\n");
-        if out.to.len() + out.cc.len() + out.bcc.len() > limits.max_recipients {
+        if out.to.len() + out.cc.len() + out.bcc.len() > limits.max_recipients() {
             return Err(Error::limit(Limit::Recipients));
         }
         Ok(out)
@@ -335,12 +340,12 @@ mod tests {
         let long = format!("mailto:a@example.org?body={}", "x".repeat(20_000));
         assert_eq!(
             long.parse::<MailtoUri>().unwrap_err().kind(),
-            &ErrorKind::LimitExceeded(Limit::Uri)
+            ErrorKind::LimitExceeded(Limit::Uri)
         );
         let many = format!("mailto:{}", vec!["a@example.org"; 101].join(","));
         assert_eq!(
             many.parse::<MailtoUri>().unwrap_err().kind(),
-            &ErrorKind::LimitExceeded(Limit::Recipients)
+            ErrorKind::LimitExceeded(Limit::Recipients)
         );
         let fits = format!("mailto:{}", vec!["a@example.org"; 100].join(","));
         assert_eq!(fits.parse::<MailtoUri>().unwrap().to.len(), 100);
@@ -356,7 +361,7 @@ mod tests {
         ] {
             assert_eq!(
                 uri.parse::<MailtoUri>().unwrap_err().kind(),
-                &ErrorKind::NotMailto,
+                ErrorKind::NotMailto,
                 "case {uri:?}"
             );
         }

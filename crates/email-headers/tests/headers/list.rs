@@ -76,10 +76,10 @@ fn each_header_offers_the_methods_it_names() {
             ],
         ),
         (
-            // Base64, so no bracket survives in the raw bytes: only a decoder finds this URI.
-            "encoded as an RFC 2047 word",
+            // RFC 2369 URI lists carry no encoded words: the word is not decoded into a URI.
+            "an RFC 2047 word is not a URI",
             "List-Unsubscribe: =?us-ascii?B?PG1haWx0bzpsZWF2ZUBleGFtcGxlLnRlc3Q+?=\r\n",
-            vec![mailto(&["leave@example.test"], "", "")],
+            vec![],
         ),
         (
             "several URIs keep their order; the second https is a page",
@@ -323,7 +323,7 @@ fn a_header_with_thousands_of_uris_is_read_for_the_first_few() {
         .collect::<Vec<_>>()
         .join(", ");
     let found = ListHeaders::from_message(&message(&format!("List-Unsubscribe: {many}\r\n")));
-    assert_eq!(found.unsubscribe.len(), Limits::default().max_uris);
+    assert_eq!(found.unsubscribe.len(), Limits::default().max_uris());
     assert_eq!(
         found.unsubscribe.first(),
         Some(&web("https://example.test/u/0"))
@@ -348,8 +348,7 @@ fn a_uri_past_the_length_limit_is_skipped_and_the_rest_are_kept() {
 
 #[test]
 fn the_header_block_is_read_only_up_to_its_limit() {
-    let mut limits = Limits::default();
-    limits.max_headers = 64;
+    let limits = Limits::default().with_max_headers(64);
     let raw = message(
         "X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nList-Unsubscribe: <https://example.test/u>\r\n",
     );
@@ -359,4 +358,32 @@ fn the_header_block_is_read_only_up_to_its_limit() {
             .is_empty()
     );
     assert_eq!(ListHeaders::from_message(&raw).unsubscribe.len(), 1);
+}
+
+/// An encoded word that decodes to `<` and `>` must not write a URI the sender never bracketed.
+#[test]
+fn an_encoded_word_cannot_inject_a_uri() {
+    // `=3C` and `=3E` are `<` and `>`.
+    let found = ListHeaders::from_message(&message(
+        "List-Unsubscribe: <https://example.test/u>, =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n\
+         List-Post: =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n",
+    ));
+    assert_eq!(found.unsubscribe, vec![web("https://example.test/u")]);
+    assert!(found.post_to.is_empty());
+    // Inside brackets it is text of the URI, which names no scheme anyone acts on.
+    let inside = ListHeaders::from_message(&message(
+        "List-Unsubscribe: <=?utf-8?Q?mailto:evil@example.test?=>\r\n",
+    ));
+    assert!(inside.unsubscribe.is_empty());
+}
+
+/// `List-Id`'s description is a phrase, where encoded words belong.
+#[test]
+fn a_list_id_description_is_decoded() {
+    let found = ListHeaders::from_message(&message(
+        "List-Id: =?utf-8?Q?Caf=C3=A9?= <cafe.example.test>\r\n",
+    ));
+    let id = found.list_id.expect("a list id");
+    assert_eq!(id.description.as_deref(), Some("Café"));
+    assert_eq!(id.id, "cafe.example.test");
 }
