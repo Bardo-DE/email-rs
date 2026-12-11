@@ -6,11 +6,13 @@
 //! of a quote both ask it, so a language is added in the file and is known to every path at once.
 //!
 //! The caller decides that a quote follows the line; the match itself is a phrase on a word
-//! boundary, then at most a short name and a colon. `rewrote` does not match `wrote`, a match
-//! inside a URL does not count, and a line of dashes is a rule, and rules are not people.
+//! boundary, then at most a short name, and the colon that ends the line (ASCII `:` or
+//! full-width `：`). `rewrote` does not match `wrote`, "See what Ada wrote below" is not an
+//! introduction for want of the colon, a match inside a URL does not count, and a line of dashes
+//! is a rule, and rules are not people.
 
 /// The longest line taken for an introduction rather than a paragraph, in characters.
-const LONGEST: usize = 400;
+pub(crate) const LONGEST: usize = 400;
 
 /// The most words that may follow the phrase: the name German puts after its verb
 /// ("schrieb Ada Lovelace:").
@@ -24,6 +26,9 @@ pub struct Language {
     pub name: &'static str,
     /// The lower-case phrases a client ends the line with before the sender's name and the colon.
     pub phrases: &'static [&'static str],
+    /// The lower-case titles Outlook writes between dashes over the message it quotes
+    /// (`-----Original Message-----`), when this language's differ from the others'. May be empty.
+    pub dividers: &'static [&'static str],
     /// A line a client of that language writes.
     pub example: &'static str,
 }
@@ -40,12 +45,15 @@ pub fn languages() -> &'static [Language] {
     LANGUAGES
 }
 
-/// Whether `line` is the "so-and-so wrote:" line in front of a quote.
+/// Whether `line` is the "so-and-so wrote:" line in front of a quote: one of the
+/// [`languages`]' phrases on a word boundary, outside a URL, then at most a short name and the
+/// colon (`:` or `：`) that ends the line. A line without the colon is not one.
 ///
 /// ```
 /// assert!(email_quote::is_attribution("On Mon, 3 Jun 2026, Ada <ada@example.test> wrote:"));
 /// assert!(email_quote::is_attribution("Am 3. Juni 2026 schrieb Ada:"));
 /// assert!(!email_quote::is_attribution("I rewrote the parser:"));
+/// assert!(!email_quote::is_attribution("See what Ada wrote below"));
 /// ```
 #[must_use]
 pub fn is_attribution(line: &str) -> bool {
@@ -73,16 +81,16 @@ fn ends_with_phrase(line: &str, phrase: &str) -> bool {
         let last = phrase.chars().next_back();
         // A script written without spaces has no word to be a part of.
         let bounded = !joins(before, first) && !joins(after, last);
-        if bounded && !inside_url(line, at) {
-            let trailing = line
+        if bounded
+            && !inside_url(line, at)
+            && let Some(name) = line
                 .get(end..)
                 .unwrap_or("")
                 .trim()
-                .trim_end_matches([':', '：'])
-                .trim();
-            if trailing.split_whitespace().count() <= NAME_WORDS {
-                return true;
-            }
+                .strip_suffix([':', '：'])
+            && name.split_whitespace().count() <= NAME_WORDS
+        {
+            return true;
         }
         from = end.max(from + 1);
     }
@@ -112,6 +120,20 @@ fn inside_url(line: &str, index: usize) -> bool {
         return false;
     };
     token.contains("://") || token.starts_with("www.") || token.starts_with("mailto:")
+}
+
+/// Whether `line` is Outlook's divider over the message it quotes: a title between dashes, in
+/// one of the [`languages`]' words.
+pub(crate) fn is_divider(line: &str) -> bool {
+    let line = line.trim();
+    if !(line.starts_with("--") && line.ends_with("--")) {
+        return false;
+    }
+    let title = line.trim_matches('-').trim().to_lowercase();
+    languages()
+        .iter()
+        .flat_map(|language| language.dividers)
+        .any(|divider| *divider == title)
 }
 
 fn is_dash_rule(line: &str) -> bool {
@@ -182,6 +204,77 @@ mod tests {
             "On Mon, 3 Jun 2026, Ada <ada@example.test> wrote:"
         ));
         assert!(is_attribution("Ada写道："));
+    }
+
+    /// The colon the docs promise is required, ASCII or full-width.
+    #[test]
+    fn an_introduction_ends_in_a_colon() {
+        for line in [
+            "See what Ada wrote below",
+            "Ada wrote",
+            "On Mon, Ada wrote.",
+            "On Mon, Ada wrote: that it is final",
+            "Ada 写道",
+            "Am Dienstag schrieb Cy",
+        ] {
+            assert!(!is_attribution(line), "{line:?}");
+        }
+        for line in [
+            "On Mon, Ada wrote:",
+            "On Mon, Ada wrote :",
+            "On Mon, Ada wrote:  ",
+            "Ada 写道：",
+            "Ada 写道:",
+            "Le 3 mars, Bea a écrit :",
+        ] {
+            assert!(is_attribution(line), "{line:?}");
+        }
+    }
+
+    /// The forms real clients write, in the languages the data names beyond the first dozen.
+    #[test]
+    fn the_wider_languages_are_recognised() {
+        for line in [
+            "Am 03.06.2026 um 10:00 hat Ada <ada@example.test> geschrieben:",
+            "Ada <ada@example.test> schrieb am 03.06.2026 um 10:00:",
+            "Op 3 jun. 2026 om 10:00 heeft Ada <ada@example.test> het volgende geschreven:",
+            "W dniu 3 cze 2026 Ada <ada@example.test> napisała:",
+            "po 3. 6. 2026 v 10:00 odesílatel Ada <ada@example.test> napsal:",
+            "пн, 3 июн. 2026 г. Ada <ada@example.test> написала:",
+            "2026. 6. 3. 오전 10:00, Ada <ada@example.test> 작성:",
+            "Ada <ada@example.test> さんは書きました:",
+            "3 Haz 2026 Pzt 10:00 tarihinde Ada <ada@example.test> şunu yazdı:",
+        ] {
+            assert!(is_attribution(line), "{line:?}");
+        }
+    }
+
+    /// Outlook's divider, in the languages it is written in.
+    #[test]
+    fn the_divider_is_recognised_in_each_language() {
+        for line in [
+            "-----Original Message-----",
+            "----- Original Message -----",
+            "-----Ursprüngliche Nachricht-----",
+            "-----Message d'origine-----",
+            "-----Message d’origine-----",
+            "-----Mensaje original-----",
+            "-----Messaggio originale-----",
+            "-----Oorspronkelijk bericht-----",
+            "-----Исходное сообщение-----",
+            "  -----原始邮件-----  ",
+        ] {
+            assert!(is_divider(line), "{line:?}");
+        }
+        for line in [
+            "Original Message",
+            "-----Something else-----",
+            "-----",
+            "",
+            "----- Original Message",
+        ] {
+            assert!(!is_divider(line), "{line:?}");
+        }
     }
 
     /// A line of any length is read in bounded time, and a very long one is a paragraph.

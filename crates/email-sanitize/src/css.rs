@@ -13,9 +13,10 @@
 //! - `@import` rules, which load another sheet;
 //! - declarations of `behavior` and `-moz-binding`, matched as a declaration's property name,
 //!   never inside a selector or a longer name;
-//! - declarations of `position: fixed` and `position: sticky`: a sender's element that stays
-//!   where the reader's own interface would be could pose as it. `absolute` and `relative` stay:
-//!   the frame is a box of its own, and they place nothing outside it;
+//! - declarations of `position` whose value is not exactly `static`, `relative`, `absolute` or a
+//!   CSS-wide keyword (and `!important`): a sender's element that stays where the reader's own
+//!   interface would be could pose as it, and a `var()` or `env()` could be `fixed`. `absolute`
+//!   and `relative` stay: the frame is a box of its own, and they place nothing outside it;
 //! - comments, bad tokens, `<!--`/`-->` and a bare `<`: CSS has no use for them, and a `<` is
 //!   the only way a sheet's text could read as markup. A `<` inside a string is written escaped;
 //! - what nests past [`Limits::max_css_depth`](crate::Limits::max_css_depth): the declaration or
@@ -64,8 +65,22 @@ const FETCHING: &[&str] = &[
 /// Properties that are code in some engine: the whole declaration goes.
 const RUNNING: &[&str] = &["behavior", "-moz-binding", "-ms-behavior"];
 
-/// `position` values that stay where they are put whatever the page scrolls or holds.
-const PINNED: &[&str] = &["fixed", "sticky", "-webkit-sticky"];
+/// The `position` values a declaration may have and be kept: the ones that place an element in
+/// the frame's own flow or inside its nearest positioned box. The CSS-wide keywords stay too, as
+/// they can only give `static` (or what the sender's own other declaration said). Everything
+/// else (`fixed`, `sticky`, a value built from `var()` or `env()`, any function, a name this
+/// list has not heard of) is dropped with its declaration: the rule is an allowlist, so a
+/// spelling nobody thought of is refused.
+const PLACED: &[&str] = &[
+    "static",
+    "relative",
+    "absolute",
+    "inherit",
+    "initial",
+    "unset",
+    "revert",
+    "revert-layer",
+];
 
 /// At-rules whose block holds rules rather than declarations.
 const GROUPING: &[&str] = &[
@@ -142,7 +157,7 @@ pub(crate) struct Settings<'a> {
 
 /// Whether `css` has nothing the walk would change: no escape, no `<`, no at-rule, no comment, no
 /// function or url token, and neither code-running property. Most inline styles are like this.
-/// `position:` is let through only when it is not followed by a pinned value.
+/// `position:` is let through only by the walk, which reads its value.
 fn plainly_safe(css: &str, cx: &Settings<'_>) -> bool {
     !css.bytes()
         .any(|b| matches!(b, b'\\' | b'<' | b'@' | b'(' | b'/'))
@@ -273,7 +288,7 @@ fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<
                     && (RUNNING
                         .iter()
                         .any(|running| name.eq_ignore_ascii_case(running))
-                        || (name.eq_ignore_ascii_case("position") && pinned(parser)))
+                        || (name.eq_ignore_ascii_case("position") && !position_kept(parser)))
                 {
                     skip_declaration(parser);
                     continue;
@@ -316,17 +331,33 @@ fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<
     }
 }
 
-/// Whether the declaration just started, whose name was `position`, gives it a pinned value.
-/// The parser is put back where it was.
-fn pinned(parser: &mut Parser<'_>) -> bool {
+/// Whether the declaration just started, whose name was `position`, is kept: it is
+/// `position : <placed> [! important]` and nothing else. The tokens are read as the engine reads
+/// them (escapes decoded, comments and whitespace between them skipped), so `f\69xed` is `fixed`
+/// and a `var(` is a function, however it is spelled. The parser is put back where it was.
+fn position_kept(parser: &mut Parser<'_>) -> bool {
     let state: ParserState = parser.state();
-    let hit = matches!(parser.next(), Ok(Token::Colon))
-        && matches!(
-            parser.next(),
-            Ok(Token::Ident(value)) if PINNED.iter().any(|pinned| value.eq_ignore_ascii_case(pinned))
-        );
+    let kept = placed(parser);
     parser.reset(&state);
-    hit
+    kept
+}
+
+fn placed(parser: &mut Parser<'_>) -> bool {
+    if !matches!(parser.next(), Ok(Token::Colon)) {
+        return false;
+    }
+    match parser.next() {
+        Ok(Token::Ident(value)) if PLACED.iter().any(|it| value.eq_ignore_ascii_case(it)) => {}
+        _ => return false,
+    }
+    match parser.next() {
+        Err(_) | Ok(Token::Semicolon) => true,
+        Ok(Token::Delim('!')) => {
+            matches!(parser.next(), Ok(Token::Ident(word)) if word.eq_ignore_ascii_case("important"))
+                && matches!(parser.next(), Err(_) | Ok(Token::Semicolon))
+        }
+        Ok(_) => false,
+    }
 }
 
 /// Whether the bracket block just opened names one of the program's own, by what its tokens say

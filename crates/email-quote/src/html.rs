@@ -33,6 +33,8 @@ struct Element {
 struct Tree<'a> {
     html: &'a str,
     nodes: Vec<Node>,
+    /// For each node, whether it says nothing (see [`blank`]); worked out once, in one pass.
+    blank: Vec<bool>,
 }
 
 impl<'a> Tree<'a> {
@@ -82,28 +84,18 @@ const CONTAINERS: [&str; 7] = [
 /// content is all blank.
 const SPACERS: [&str; 5] = ["div", "p", "span", "font", "center"];
 
-/// The classes mail clients put round the message a reply quotes.
-const QUOTE_CLASSES: [&str; 4] = [
-    "gmail_quote",
-    "yahoo_quoted",
-    "protonmail_quote",
-    "moz-forward-container",
-];
-
-/// The classes mail clients put on the line that introduces a quote.
-const ATTRIBUTION_CLASSES: [&str; 2] = ["gmail_attr", "moz-cite-prefix"];
-
-/// The ids Outlook puts on the header over the message a reply quotes, which the quoted message
-/// follows as siblings rather than inside.
-const OUTLOOK_HEADERS: [&str; 2] = ["divRplyFwdMsg", "appendonsend"];
+// `QUOTE_CLASSES` (round the message a reply quotes), `ATTRIBUTION_CLASSES` (on the line that
+// introduces a quote) and `OUTLOOK_IDS` (on the header over the quoted message, which it follows
+// as siblings rather than inside): the lists in `clients.toml`, written by `build.rs`.
+include!(concat!(env!("OUT_DIR"), "/clients.rs"));
 
 /// Where the quoted tail of `html` is, as the byte range to fold: from the quote, or the line
 /// introducing it, to the end of what holds it.
 pub(crate) fn tail(html: &str, limits: &Limits) -> Option<Range<usize>> {
-    if html.len() > limits.max_input {
+    if html.len() > limits.max_input() {
         return None;
     }
-    let (tree, top) = parse(html, limits.max_depth)?;
+    let (tree, top) = parse(html, limits.max_depth())?;
     let (start, end) = tail_in(&tree, &top, false)?;
     Some(start..end)
 }
@@ -113,6 +105,7 @@ fn parse(html: &str, max_depth: usize) -> Option<(Tree<'_>, Vec<usize>)> {
     let mut tree = Tree {
         html,
         nodes: Vec::new(),
+        blank: Vec::new(),
     };
     let mut top: Vec<usize> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
@@ -203,6 +196,7 @@ fn parse(html: &str, max_depth: usize) -> Option<(Tree<'_>, Vec<usize>)> {
             node.end = html.len();
         }
     }
+    tree.blank = blanks(&tree);
     Some((tree, top))
 }
 
@@ -264,45 +258,93 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     tag.get(start..)?.split('"').next()
 }
 
-/// The text a node holds, its entities for spaces and the markup's own characters read.
+/// A text node's text, its entities for spaces and the markup's own characters read.
+fn decoded(raw: &str) -> String {
+    raw.replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// `text` cut to at most `len` bytes, at a character boundary.
+fn prefix(text: &str, len: usize) -> &str {
+    let mut len = len.min(text.len());
+    while len > 0 && !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    text.get(..len).unwrap_or("")
+}
+
+/// The most text of a node worth reading as an introduction, in bytes: a line past
+/// [`attribution::LONGEST`] characters is a paragraph, whatever it says, and a character is at
+/// most four bytes.
+const INTRODUCTION: usize = 4 * attribution::LONGEST + 4;
+
+/// What an entity can shrink to: `&nbsp;` is six bytes of markup for one of text.
+const ENTITY: usize = 6;
+
+/// The text a node holds, up to the length an introduction can have and a little over: reading
+/// more would only say it is too long.
 fn text_of(tree: &Tree<'_>, index: usize) -> String {
+    let mut text = String::new();
+    text_into(tree, index, &mut text);
+    text
+}
+
+fn text_into(tree: &Tree<'_>, index: usize, out: &mut String) {
+    if out.len() > INTRODUCTION {
+        return;
+    }
     let Some(node) = tree.node(index) else {
-        return String::new();
+        return;
     };
     match &node.element {
-        None => tree
-            .html
-            .get(node.start..node.end)
-            .unwrap_or("")
-            .replace("&nbsp;", " ")
-            .replace("&#160;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'"),
-        Some(element) if element.name == "br" => "\n".to_owned(),
-        Some(_) => node
-            .children
-            .iter()
-            .map(|child| text_of(tree, *child))
-            .collect(),
+        None => {
+            let raw = tree.html.get(node.start..node.end).unwrap_or("");
+            out.push_str(&decoded(prefix(raw, ENTITY * (INTRODUCTION + 1))));
+        }
+        Some(element) if element.name == "br" => out.push('\n'),
+        Some(_) => {
+            for child in &node.children {
+                text_into(tree, *child, out);
+                if out.len() > INTRODUCTION {
+                    break;
+                }
+            }
+        }
     }
 }
 
-/// Whether a node says nothing: blank text, a line break, or a spacer holding only such.
-fn blank(tree: &Tree<'_>, index: usize) -> bool {
-    let Some(node) = tree.node(index) else {
-        return true;
-    };
-    match &node.element {
-        None => text_of(tree, index).trim().is_empty(),
-        Some(element) if matches!(element.name.as_str(), "br" | "wbr") => true,
-        Some(element) if SPACERS.contains(&element.name.as_str()) => {
-            node.children.iter().all(|child| blank(tree, *child))
+/// Whether each node says nothing: blank text, a line break, or a spacer holding only such. A
+/// node's children come after it, so the last node is worked out first and each is read from its
+/// children's answers: once for the whole document, however deep it nests.
+fn blanks(tree: &Tree<'_>) -> Vec<bool> {
+    let mut blank = vec![false; tree.nodes.len()];
+    for (index, node) in tree.nodes.iter().enumerate().rev() {
+        let says_nothing = match &node.element {
+            None => decoded(tree.html.get(node.start..node.end).unwrap_or(""))
+                .trim()
+                .is_empty(),
+            Some(element) if matches!(element.name.as_str(), "br" | "wbr") => true,
+            Some(element) if SPACERS.contains(&element.name.as_str()) => node
+                .children
+                .iter()
+                .all(|child| blank.get(*child).copied().unwrap_or(false)),
+            Some(_) => false,
+        };
+        if let Some(slot) = blank.get_mut(index) {
+            *slot = says_nothing;
         }
-        Some(_) => false,
     }
+    blank
+}
+
+/// Whether a node says nothing.
+fn blank(tree: &Tree<'_>, index: usize) -> bool {
+    tree.blank.get(index).copied().unwrap_or(true)
 }
 
 /// Whether a node is a quote: a `<blockquote>`, or a block a mail client marks as one.
@@ -328,7 +370,7 @@ fn is_attribution(tree: &Tree<'_>, index: usize) -> bool {
 /// Whether a node is Outlook's header over the message it quotes.
 fn is_outlook_header(tree: &Tree<'_>, index: usize) -> bool {
     tree.element(index).is_some_and(|element| {
-        attribute(tree.tag(element), "id").is_some_and(|id| OUTLOOK_HEADERS.contains(&id))
+        attribute(tree.tag(element), "id").is_some_and(|id| OUTLOOK_IDS.contains(&id))
     })
 }
 
@@ -453,6 +495,63 @@ mod tests {
         }
     }
 
+    /// A line introduces a quote only when it ends in the colon, unless its client marked it so.
+    #[test]
+    fn an_introduction_in_markup_needs_its_colon_or_its_client_s_class() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            (
+                "a line that mentions what Ada wrote",
+                "<p>Yes.</p><p>See what Ada wrote below</p><blockquote>Ten?</blockquote>",
+                Some("<blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "an introduction",
+                "<p>Yes.</p><p>On Mon, Ada wrote:</p><blockquote>Ten?</blockquote>",
+                Some("<p>On Mon, Ada wrote:</p><blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "a full-width colon",
+                "<p>Yes.</p><p>Ada 写道：</p><blockquote>Ten?</blockquote>",
+                Some("<p>Ada 写道：</p><blockquote>Ten?</blockquote>"),
+            ),
+            (
+                "a client's own class needs no words",
+                "<p>Yes.</p><div class=\"gmail_attr\">Mon, 3 Jun, Ada</div><blockquote>Ten?</blockquote>",
+                Some(
+                    "<div class=\"gmail_attr\">Mon, 3 Jun, Ada</div><blockquote>Ten?</blockquote>",
+                ),
+            ),
+            (
+                "Outlook's header, by its id",
+                "<div>Fine.</div><div id=\"appendonsend\"><b>From:</b> Ada</div><div>Ten?</div>",
+                Some("<div id=\"appendonsend\"><b>From:</b> Ada</div><div>Ten?</div>"),
+            ),
+            (
+                "a client's quote class",
+                "<p>Yes.</p><div class=\"protonmail_quote\">Ten?</div>",
+                Some("<div class=\"protonmail_quote\">Ten?</div>"),
+            ),
+        ];
+        for (case, html, want) in cases {
+            let got = html_tail(html).map(|(start, end)| &html[start..end]);
+            assert_eq!(got, *want, "{case}");
+        }
+    }
+
+    /// Deep nesting of blocks that say nothing is read once, not once for each level: the work is
+    /// the size of the markup, and the tail is still found at the bottom.
+    #[test]
+    fn spacers_nested_deep_are_read_once() {
+        let levels = 200;
+        let html = format!(
+            "<p>Yes.</p>{}<blockquote>Ten?</blockquote>{}",
+            format!("<div>{}", "<br><div></div>".repeat(500)).repeat(levels),
+            "</div>".repeat(levels)
+        );
+        let got = html_tail(&html).map(|(start, end)| &html[start..end]);
+        assert_eq!(got, Some("<blockquote>Ten?</blockquote>"));
+    }
+
     /// A hundred thousand nested elements is no tail, not a stack overflow.
     #[test]
     fn markup_nested_past_the_limit_has_no_tail() {
@@ -462,10 +561,7 @@ mod tests {
             "</div>".repeat(100_000)
         );
         assert_eq!(html_tail(&deep), None);
-        let limits = Limits {
-            max_depth: 2,
-            ..Limits::default()
-        };
+        let limits = Limits::default().with_max_depth(2);
         let html = "<div><div><p>Yes.</p><blockquote>Ten?</blockquote></div></div>";
         assert!(tail(html, &Limits::default()).is_some());
         assert_eq!(tail(html, &limits), None);
@@ -473,10 +569,7 @@ mod tests {
 
     #[test]
     fn markup_past_the_input_limit_has_no_tail() {
-        let limits = Limits {
-            max_input: 10,
-            ..Limits::default()
-        };
+        let limits = Limits::default().with_max_input(10);
         assert_eq!(
             tail("<p>Yes.</p><blockquote>Ten?</blockquote>", &limits),
             None

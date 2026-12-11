@@ -218,6 +218,94 @@ fn a_pinned_position_is_dropped_and_the_others_are_kept() {
     );
 }
 
+/// `position` is an allowlist of values, not a list of bad ones: a value the scrub cannot read
+/// as one of the placed keywords (a function that could build `fixed`, an escape, anything
+/// unknown) takes its declaration with it, in every spelling and with comments between tokens.
+#[test]
+fn a_position_is_kept_only_when_its_value_is_a_placed_keyword() {
+    const DROPPED: &[&str] = &[
+        "position:var(--p)",
+        "position:VAR(--p,fixed)",
+        "position:env(x)",
+        "position:attr(x)",
+        "position:calc(1)",
+        "position:f\\69xed",
+        "position:\\66ixed",
+        "position:FIXED",
+        "position:fixed !important",
+        "position:fixed!important",
+        "position:/**/fixed",
+        "position/**/:/**/sticky",
+        "position:sticky",
+        "position:-webkit-sticky",
+        "position:page",
+        "position:center",
+        "position:absolute fixed",
+        "position:absolute var(--p)",
+        "position:absolute !important var(--p)",
+        "position:absolute !other",
+        "position:absolute !",
+        "position:",
+        "position",
+        "position;",
+        "position:\"fixed\"",
+        "p\\6fsition:var(--p)",
+        "POSITION : Var( --p )",
+    ];
+    for css in DROPPED {
+        let input = format!("color:red;{css};margin:0");
+        let out = scrub(&input, Context::Declarations);
+        assert!(
+            !out.contains("position") && !out.contains("POSITION"),
+            "{css}: {out}"
+        );
+        assert!(
+            out.starts_with("color:red;") && out.ends_with("margin:0"),
+            "{css}: {out}"
+        );
+        // A nested rule's block and a sheet read it the same way.
+        let input = format!("a{{{css}}} b{{color:red}}");
+        let sheet = scrub(&input, Context::Rules);
+        assert!(
+            !sheet.to_ascii_lowercase().contains("position"),
+            "{css}: {sheet}"
+        );
+        assert!(sheet.ends_with("b{color:red}"), "{css}: {sheet}");
+    }
+    const KEPT: &[&str] = &[
+        "position:static",
+        "position:relative",
+        "position:absolute",
+        "position:ABSOLUTE",
+        "position:a\\62solute",
+        "position:/**/absolute/**/",
+        "position:relative !important",
+        "position:relative!important",
+        "position:relative ! IMPORTANT",
+        "position:inherit",
+        "position:initial",
+        "position:unset",
+        "position:revert",
+        "position:revert-layer",
+        "Position : static",
+    ];
+    for css in KEPT {
+        let input = format!("color:red;{css};margin:0");
+        let out = scrub(&input, Context::Declarations);
+        assert!(
+            out.to_ascii_lowercase().contains("position"),
+            "{css}: {out}"
+        );
+        assert!(out.ends_with("margin:0"), "{css}: {out}");
+    }
+    // The last declaration of a block has no `;` after it.
+    assert_eq!(scrub("a{position:var(--p)}", Context::Rules), "a{}");
+    assert_eq!(
+        scrub("a{position:static}", Context::Rules),
+        "a{position:static}"
+    );
+}
+
 /// Nested past the limit, the declaration or the rule holding it goes; the rest stays. A
 /// hundred thousand brackets must not take the stack with them.
 #[test]

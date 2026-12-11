@@ -59,12 +59,19 @@ costs more than cleaning a short reply.
 `Css::Removed` (the default) drops every sheet, `class`, `id`, `style` and presentational
 attribute. A program that writes a few styles of its own keeps them with
 `Builder::style_attribute(tags, hook)`: the hook rewrites each `style` value, and must not call a
-sanitizer (such a call is refused with `ErrorKind::Reentrant`).
+sanitizer (such a call is refused with `ErrorKind::Reentrant`). Every message is cleaned in two
+passes, so the hook may be called more than once for one element and must be idempotent; what it
+returns is scrubbed like any sender's CSS before it is kept, and a result with nothing left
+removes the attribute. `Builder::build` refuses a hook on a tag whose content is removed with it
+(`svg`, `script`, `style`, `title`, `iframe`...) with `Config::StyleAttributeTag`, since the
+parser underneath cannot give such a tag an attribute.
 
 `Css::Scrubbed` keeps the sender's layout for a frame that draws the message as it was laid out:
 `<style>` sheets, `class`, `id`, `style`, and `bgcolor`, `width`, `align` and the other
 attributes a newsletter's tables are written in. `Sanitized::body_style` carries the `<body>`'s
-own colours and style, since the fragment has no body.
+own colours and style, since the fragment has no body. It is written for the inside of a quoted
+`style="..."` attribute (`&`, `<`, `>`, `"` and `'` are character references), so it can be put
+there as it is.
 
 ### What the CSS scrub removes
 
@@ -75,14 +82,18 @@ The CSS is tokenized with `cssparser`, the tokenizer a browser engine uses, so a
   `cross-fade()`, `element()`, `paint()`, `attr()`, `-moz-image-rect()`, `-webkit-canvas()`,
   and their vendor forms; each becomes `none`. `expression()` goes the same way;
 - `@import`, and the declarations `behavior` and `-moz-binding`;
-- `position: fixed` and `position: sticky`: an element that stays where the program's own
-  interface would be could pose as it. `absolute` and `relative` stay, since the frame is a box
-  of its own;
+- `position` declarations whose value is not exactly `static`, `relative`, `absolute` or a
+  CSS-wide keyword (`inherit`, `initial`, `unset`, `revert`, `revert-layer`), with or without
+  `!important`: an element that stays where the program's own interface would be could pose as
+  it, and a `var()` or `env()` could say `fixed`. It is an allowlist, read as the engine reads
+  it (escapes decoded, comments skipped). `absolute` and `relative` stay, since the frame is a
+  box of its own;
 - comments, bad tokens, `<!--`, `-->` and a bare `<`, which is the only way a sheet could read as
   markup;
 - anything nested past `Limits::max_css_depth`: the declaration or rule holding it.
 
-`scrub_declarations` and `scrub_stylesheet` run the scrub on their own.
+`scrub_declarations` and `scrub_stylesheet` run the scrub on their own, with the default
+`Limits`; `scrub_declarations_with` and `scrub_stylesheet_with` take the caller's.
 
 **Residual.** Animations and transitions are kept, so a hostile mail can spend a frame's time;
 and `position: absolute` can cover the rest of its frame. Neither reaches outside the frame. A
@@ -99,10 +110,32 @@ program's own elements their rules inline too.
 
 ## Limits
 
-`Limits` bounds what a stranger's markup can cost: `max_input` (16 MiB), `max_depth` (256
-elements of nesting, read with a tokenizer before any tree is built, so a hundred thousand
-`<div>`s is an error and not a stack overflow) and `max_css_depth` (64). Past the first two,
-`sanitize` returns `ErrorKind::LimitExceeded`, and the caller shows the message as text.
+`Limits` bounds what a stranger's markup can cost. Its fields are read with getters
+(`max_input()`) and set with `with_*` methods (`Limits::default().with_max_input(1 << 20)`):
+
+- `max_input`, 16 MiB: bytes of markup read.
+- `max_output`, 32 MiB: bytes returned, held on the result of each of the two cleaning passes.
+  A parser repairs misnested formatting elements by cloning them, so `<a><div></a>` repeated is
+  about nine times larger when written back. This bounds what is returned, and what the second
+  pass reads; what the first pass builds is bounded by `max_input` and the parser's repair, which
+  clones a few elements per end tag.
+- `max_depth`, 256: element nesting. Read twice. Before the parse, from the tags, with a
+  tokenizer and no tree (so a hundred thousand `<div>`s is an error and not a stack overflow):
+  an estimate that does not model the parser's repair of misnested formatting elements, which can
+  nest deeper than the tags say. And on the markup each pass wrote, which is the tree the parser
+  built, exactly. The markup returned is never deeper than the limit.
+- `max_css_depth`, 64: nesting of brackets and functions in CSS; the declaration or rule holding
+  it is dropped.
+
+Past the first three, `sanitize` returns `ErrorKind::LimitExceeded` naming the `Limit`, and the
+caller shows the message as text.
+
+## Errors
+
+`Error::kind` is an `ErrorKind`: `LimitExceeded(Limit)`, `Config(Config)` (a `Builder` setting
+that cannot be honoured, naming which: the reserved prefix, a style hook with kept CSS, or the
+tag a style hook cannot be on) and `Reentrant`. `Limit` and `Config` are labels with a `Display`,
+not errors, and `Error` has no source.
 
 ## html5ever
 

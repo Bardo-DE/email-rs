@@ -1,60 +1,147 @@
 # The words a mail client puts at the end of the line that introduces a quote, per language:
 # "On Monday, Ada wrote:", "Le 3 mars, Bea a écrit :", "Am Dienstag schrieb Cy:". Read through
-# `email_quote::is_attribution` (build.rs writes this file into the crate as a table). A phrase is
-# lower case and matched as a whole word, wherever it stands on the line; `example` is a line the
-# language's clients write, which tests run through every path that reads these.
+# `email_quote::is_attribution` (build.rs checks this file and writes it into the crate as a
+# table).
+#
+# - `phrases`: lower case, matched as a whole word wherever it stands on the line, followed by at
+#   most a short name and a colon (ASCII `:` or full-width `：`; the colon is required).
+# - `dividers` (optional): lower case; the title Outlook writes between dashes over the message it
+#   quotes (`-----Original Message-----`), in its language.
+# - `example`: a line the language's clients write, which tests run through every path that reads
+#   these; it holds one of the phrases.
+#
+# Only forms a client really writes belong here. A client that writes the date and the sender
+# with no verb (Gmail in Japanese, Russian and Hungarian can) has nothing to match, and is
+# recognised only by its HTML class (`clients.toml`).
 
 [[language]]
 name = "English"
 phrases = ["wrote"]
+dividers = ["original message"]
 example = "On Monday, Ada wrote:"
 
 [[language]]
 name = "French"
 phrases = ["écrit", "a ecrit"]
+dividers = ["message d'origine", "message d’origine", "message original"]
 example = "Le 3 mars, Bea a écrit :"
 
 [[language]]
 name = "German"
-phrases = ["schrieb"]
+phrases = ["schrieb", "geschrieben"]
+dividers = ["ursprüngliche nachricht"]
 example = "Am Dienstag schrieb Cy:"
 
 [[language]]
 name = "Spanish"
 phrases = ["escribió", "escribio"]
+dividers = ["mensaje original"]
 example = "El lunes, Dee escribió:"
 
 [[language]]
 name = "Italian"
 phrases = ["scritto"]
+dividers = ["messaggio originale"]
 example = "Il 3 marzo, Gia ha scritto:"
 
 [[language]]
 name = "Swedish, Danish and Norwegian"
 phrases = ["skrev"]
+dividers = ["ursprungligt meddelande", "oprindelig meddelelse", "opprinnelig melding"]
 example = "Den 3 mars skrev Ida:"
 
 [[language]]
 name = "Dutch"
-phrases = ["schreef"]
+phrases = ["schreef", "geschreven"]
+dividers = ["oorspronkelijk bericht"]
 example = "Op 3 maart schreef Jan:"
 
 [[language]]
 name = "Polish"
-phrases = ["napisał"]
+phrases = ["napisał", "napisała"]
+dividers = ["wiadomość oryginalna"]
 example = "W dniu 3 marca Ola napisał:"
 
 [[language]]
 name = "Portuguese"
 phrases = ["escreveu"]
+dividers = ["mensagem original"]
 example = "Na segunda, Eve escreveu:"
 
 [[language]]
 name = "Finnish"
 phrases = ["kirjoitti"]
+dividers = ["alkuperäinen viesti"]
 example = "Ma 3.3. Kaisa kirjoitti:"
 
 [[language]]
 name = "Chinese"
 phrases = ["写道", "寫道"]
+dividers = ["原始邮件", "原始郵件"]
 example = "Ada 写道："
+
+[[language]]
+name = "Russian"
+phrases = ["написал", "написала", "писал", "писала"]
+dividers = ["исходное сообщение"]
+example = "3 июня 2026 г., Ada написал(а):"
+
+[[language]]
+name = "Japanese"
+phrases = ["さんは書きました"]
+dividers = ["元のメッセージ"]
+example = "Ada さんは書きました:"
+
+[[language]]
+name = "Korean"
+phrases = ["작성"]
+dividers = ["원본 메시지"]
+example = "2026년 6월 3일, Ada님이 작성:"
+
+[[language]]
+name = "Turkish"
+phrases = ["yazdı"]
+example = "3 Haz 2026 tarihinde Ada şunu yazdı:"
+
+[[language]]
+name = "Czech"
+phrases = ["napsal", "napsala"]
+dividers = ["původní zpráva"]
+example = "Dne 3. 6. 2026 napsal Ada:"
+
+[[language]]
+name = "Slovak"
+phrases = ["napísal", "napísala"]
+dividers = ["pôvodná správa"]
+example = "V pondelok Ada napísal(a):"
+
+[[language]]
+name = "Slovenian"
+phrases = ["napisal", "napisala"]
+example = "V pon., 3. jun. 2026 je Ada napisal(a):"
+
+[[language]]
+name = "Catalan"
+phrases = ["ha escrit", "va escriure"]
+dividers = ["missatge original"]
+example = "El dl., 3 de juny 2026, Ada ha escrit:"
+
+[[language]]
+name = "Romanian"
+phrases = ["a scris"]
+example = "Pe 3 iun. 2026, Ada a scris:"
+
+[[language]]
+name = "Greek"
+phrases = ["έγραψε"]
+example = "Στις 3 Ιουν 2026, ο Ada έγραψε:"
+
+[[language]]
+name = "Indonesian and Malay"
+phrases = ["menulis"]
+example = "Pada 3 Jun 2026, Ada menulis:"
+
+[[language]]
+name = "Vietnamese"
+phrases = ["đã viết"]
+example = "Vào 3 thg 6, 2026 Ada đã viết:"

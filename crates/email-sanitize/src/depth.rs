@@ -1,16 +1,33 @@
-//! How deep markup nests, before anything builds a tree of it.
+//! How deep markup nests, read without building a tree of it.
 //!
 //! The HTML parser and serializer under ammonia recurse with the nesting of the markup, so a
 //! message of a hundred thousand `<div>`s would take the stack with it. The depth is read here
-//! first, with html5ever's tokenizer (the parser ammonia's own tree builder sits on), which
-//! builds no tree: it keeps a stack of open element names, the way the tree builder's stack of
-//! open elements goes, and stops at the first start tag that passes the limit.
+//! with html5ever's tokenizer (the parser ammonia's own tree builder sits on), which builds no
+//! tree: it keeps a stack of open element names, the way the tree builder's stack of open
+//! elements goes, and stops at the first start tag that passes the limit. It is read twice.
 //!
-//! The count is an estimate in the safe direction. An end tag closes the nearest open element
-//! of its name and what is inside it, and an end tag with no match closes nothing, so a sender
-//! cannot keep the count down with end tags the parser would ignore. The tokenizer reads text
-//! the tree builder takes as raw (the inside of `<style>`, `<textarea>`) as markup, which only
-//! raises the count.
+//! **Before the parse** ([`Reading::Sender`]) the count is an estimate. An end tag closes the
+//! nearest open element of its name and what is inside it, and an end tag with no match closes
+//! nothing, so a sender cannot keep the count down with end tags the parser would ignore. The
+//! tokenizer reads text the tree builder takes as raw (the inside of `<style>`, `<textarea>`) as
+//! markup, which only raises the count.
+//!
+//! The parser's repair of misnested formatting elements (the adoption agency algorithm) is
+//! modelled conservatively. In `<a><div></a>` the parser keeps the `div` open and re-opens a
+//! clone of the `a` inside it, so repeating it nests one level deeper each round, and each end
+//! tag costs the parser a walk of its stack: quadratic time in the number of rounds. Here an end
+//! tag for a formatting element (`a`, `b`, `i`, `font`...) with a non-formatting element still
+//! open inside it closes only that element and re-opens a clone on top, so the modelled depth
+//! does not fall. Such input reaches the limit within `max_depth` rounds and is refused in
+//! linear time (each end tag walks at most `max_depth` entries), before the parser sees it.
+//! Ordinary sloppy mail (`<b><p>x</b></p>`, `<p><b>x</p>`) closes in the end and stays within the
+//! limit. The model over-counts (any non-formatting element counts as a block, and a start tag
+//! does not close an open `a`); it never under-counts the nesting the parser can reach.
+//!
+//! **After each cleaning pass** ([`Reading::Serialized`]) the same count is exact: the markup
+//! ammonia wrote is the tree it built, every element closed by its own end tag, so the stack here
+//! is that tree's. This is the check that holds: the markup this crate returns is never deeper
+//! than the limit.
 
 use crate::{Error, Limit, Limits, Result};
 use html5ever::TokenizerResult;
@@ -27,11 +44,26 @@ const VOID: [&str; 16] = [
     "track", "wbr", "keygen", "frame",
 ];
 
-/// Refuse `html` that nests deeper than `limits.max_depth`.
-pub(crate) fn check(html: &str, limits: &Limits) -> Result<()> {
+/// Elements the parser's adoption agency algorithm repairs when they are closed out of order.
+const FORMATTING: [&str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
+/// Whose markup is being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// A sender's, before it is parsed: a table counts twice for the body it implies.
+    Sender,
+    /// The sanitizer's own output, in which the parser's implied elements are written out.
+    Serialized,
+}
+
+/// Refuse `html` that nests deeper than `limits.max_depth()`.
+pub(crate) fn check(html: &str, limits: &Limits, reading: Reading) -> Result<()> {
+    let max = limits.max_depth();
     // Every level costs at least three bytes (`<a>`), and a table's implied body at most counts
     // twice: markup this short cannot be deeper than the limit.
-    if html.len() / 3 + 4 <= limits.max_depth {
+    if html.len() / 3 + 4 <= max {
         return Ok(());
     }
     let mut tendril = StrTendril::new();
@@ -42,7 +74,9 @@ pub(crate) fn check(html: &str, limits: &Limits) -> Result<()> {
         Sink {
             open: RefCell::new(Vec::new()),
             depth: Cell::new(0),
-            max: limits.max_depth,
+            max,
+            table: if reading == Reading::Sender { 2 } else { 1 },
+            adoption: reading == Reading::Sender,
             exceeded: Cell::new(false),
         },
         TokenizerOpts::default(),
@@ -61,6 +95,10 @@ struct Sink {
     open: RefCell<Vec<(String, usize)>>,
     depth: Cell<usize>,
     max: usize,
+    /// How much depth a `<table>` adds.
+    table: usize,
+    /// Whether an end tag out of order is modelled as the adoption agency repairs it.
+    adoption: bool,
     exceeded: Cell<bool>,
 }
 
@@ -78,8 +116,8 @@ impl TokenSink for Sink {
                 if VOID.contains(&name) {
                     return TokenSinkResult::Continue;
                 }
-                // A table implies a body for its rows.
-                let weight = if name == "table" { 2 } else { 1 };
+                // A table implies a body for its rows, in what a sender wrote.
+                let weight = if name == "table" { self.table } else { 1 };
                 let depth = self.depth.get() + weight;
                 if depth > self.max {
                     self.exceeded.set(true);
@@ -91,6 +129,20 @@ impl TokenSink for Sink {
             }
             TagKind::EndTag => {
                 if let Some(at) = open.iter().rposition(|(open, _)| open == name) {
+                    let blocked = self.adoption
+                        && FORMATTING.contains(&name)
+                        && open
+                            .iter()
+                            .skip(at + 1)
+                            .any(|(above, _)| !FORMATTING.contains(&above.as_str()));
+                    if blocked {
+                        // The element goes, and a clone of it is opened where the block's
+                        // contents are: nothing inside it closes, and the depth does not fall.
+                        let (_, weight) = open.remove(at);
+                        self.depth.set(self.depth.get().saturating_sub(weight) + 1);
+                        open.push((name.to_owned(), 1));
+                        return TokenSinkResult::Continue;
+                    }
                     let freed: usize = open.drain(at..).map(|(_, weight)| weight).sum();
                     self.depth.set(self.depth.get().saturating_sub(freed));
                 }

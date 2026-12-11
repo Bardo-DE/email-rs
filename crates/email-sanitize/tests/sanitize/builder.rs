@@ -1,7 +1,7 @@
 //! What a caller can choose, and what the sanitizer decides on its own.
 
 use crate::support::{self, Css, PREFIX, RemoteImages, SanitizePolicy};
-use email_sanitize::{ErrorKind, Sanitizer};
+use email_sanitize::{Config, ErrorKind, Sanitizer};
 
 #[test]
 fn a_reserved_prefix_is_ascii_words_ending_in_punctuation() {
@@ -16,7 +16,11 @@ fn a_reserved_prefix_is_ascii_words_ending_in_punctuation() {
             .reserved_prefix(bad)
             .build()
             .expect_err(bad);
-        assert!(matches!(error.kind(), ErrorKind::Config(_)), "{bad:?}");
+        assert_eq!(
+            error.kind(),
+            &ErrorKind::Config(Config::ReservedPrefix),
+            "{bad:?}"
+        );
     }
 }
 
@@ -27,7 +31,83 @@ fn a_style_hook_is_for_a_sanitizer_that_removes_css() {
         .style_attribute(&["p"], |style| Some(style.to_owned()))
         .build()
         .expect_err("a hook with CSS kept");
-    assert!(matches!(error.kind(), ErrorKind::Config(_)));
+    assert_eq!(
+        error.kind(),
+        &ErrorKind::Config(Config::StyleHookWithScrubbedCss)
+    );
+}
+
+/// A tag whose content the sanitizer removes with it cannot carry an attribute: ammonia asserts
+/// on it, so it is refused when the sanitizer is built and not when it is first used. A name the
+/// parser never gives an element (upper case, empty) would never match either.
+#[test]
+fn a_style_hook_on_a_tag_that_cannot_carry_one_is_a_config_error() {
+    let tags = [
+        "svg", "script", "style", "title", "iframe", "template", "xml", "noembed", "noframes",
+        "audio", "video", "canvas", "select", "datalist", "option", "P", "", "a b",
+    ];
+    for tag in tags {
+        let error = Sanitizer::builder()
+            .style_attribute(&["p", tag], |style| Some(style.to_owned()))
+            .build()
+            .expect_err(tag);
+        assert_eq!(
+            error.kind(),
+            &ErrorKind::Config(Config::StyleAttributeTag(tag)),
+            "{tag:?}"
+        );
+        assert!(error.to_string().contains("style attribute"), "{error}");
+    }
+    // Refused when built, so the first sanitize cannot panic; and the ones that are fine build.
+    assert!(
+        Sanitizer::builder()
+            .style_attribute(&["p", "span", "td", "my-tag"], |style| Some(
+                style.to_owned()
+            ))
+            .build()
+            .is_ok()
+    );
+}
+
+/// What the hook returns is held to what a sender's CSS is, and nothing left is no attribute.
+#[test]
+fn a_style_hook_s_result_is_scrubbed() {
+    let sanitizer = Sanitizer::builder()
+        .style_attribute(&["p"], |style| Some(style.to_owned()))
+        .build()
+        .expect("a sanitizer");
+    let safe = sanitizer
+        .sanitize(
+            "<p style=\"color:red;position:fixed;background:url(https://t.test/x);top:0\">a</p>\
+             <p style=\"position:var(--p)\">b</p>",
+        )
+        .expect("sanitized");
+    assert_eq!(
+        safe.as_str(),
+        "<p style=\"color:red;background:none;top:0\">a</p><p>b</p>"
+    );
+    // A hook that writes a fetch is scrubbed too.
+    let writer = Sanitizer::builder()
+        .style_attribute(&["p"], |_| {
+            Some("background:url(https://t.test/x);position:sticky".to_owned())
+        })
+        .build()
+        .expect("a sanitizer");
+    let safe = writer.sanitize("<p style=\"x\">a</p>").expect("sanitized");
+    assert_eq!(safe.as_str(), "<p style=\"background:none;\">a</p>");
+}
+
+/// The attribute's value is escaped by the serializer: a `<style>` written in one is text.
+#[test]
+fn an_attribute_value_that_looks_like_markup_comes_out_escaped() {
+    for policy in [SanitizePolicy::CURRENT, SanitizePolicy::FRAME] {
+        let safe = support::sanitize("<p title=\"<style>x</style>\">a</p>", policy);
+        assert_eq!(
+            safe.as_str(),
+            "<p title=\"&lt;style&gt;x&lt;/style&gt;\">a</p>",
+            "{policy:?}"
+        );
+    }
 }
 
 /// The hook keeps what it returns, on the tags it was given, and nothing on any other.
@@ -107,6 +187,28 @@ fn a_pinned_position_does_not_survive_kept_css() {
         out.contains("style=\"margin:0\"") && out.contains("position:absolute"),
         "{out}"
     );
+}
+
+/// `position` is kept for the values that place an element in the frame, and for no other
+/// spelling, whatever builds its value.
+#[test]
+fn a_position_built_from_a_function_does_not_survive_kept_css() {
+    let safe = support::sanitize(
+        "<p style=\"--p:fixed;position:var(--p);top:0\">a</p>\
+         <p style=\"position:env(x);margin:0\">b</p>\
+         <p style=\"p\\6fsition:f\\69xed;color:red\">c</p>\
+         <p style=\"position:FIXED!important;color:red\">d</p>\
+         <p style=\"position:/**/fixed;color:red\">e</p>\
+         <p style=\"position:relative !important;color:red\">f</p>",
+        SanitizePolicy::FRAME,
+    );
+    let out = safe.as_str();
+    for token in ["var(", "env(", "fixed", "FIXED", "f\\69xed"] {
+        let kept = out.replace("--p:fixed", "");
+        assert!(!kept.contains(token), "{token} in {out}");
+    }
+    assert!(!out.contains("position:var"), "{out}");
+    assert!(out.contains("position:relative"), "{out}");
 }
 
 /// Anything in CSS that builds an address to fetch is gone from a kept sheet.

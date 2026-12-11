@@ -18,7 +18,7 @@ mod error;
 mod limits;
 mod sanitizer;
 
-pub use error::{Error, ErrorKind, Limit, Result};
+pub use error::{Config, Error, ErrorKind, Limit, Result};
 pub use limits::Limits;
 pub use sanitizer::{Builder, Css, RemoteImages, Sanitized, Sanitizer};
 
@@ -37,7 +37,21 @@ use std::borrow::Cow;
 /// ```
 #[must_use]
 pub fn scrub_declarations(css: &str) -> Cow<'_, str> {
-    css::scrub(css, css::Context::Declarations, &default_settings())
+    scrub_declarations_with(css, &Limits::default())
+}
+
+/// [`scrub_declarations`] with `limits` in place of the defaults: only
+/// [`max_css_depth`](Limits::max_css_depth) applies.
+///
+/// ```
+/// use email_sanitize::{Limits, scrub_declarations_with};
+///
+/// let limits = Limits::default().with_max_css_depth(1);
+/// assert_eq!(scrub_declarations_with("color:red;width:calc((1px))", &limits), "color:red;");
+/// ```
+#[must_use]
+pub fn scrub_declarations_with<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
+    css::scrub(css, css::Context::Declarations, &settings(limits))
 }
 
 /// A stylesheet (the text of a `<style>` element) with everything in it that fetches or runs
@@ -49,12 +63,19 @@ pub fn scrub_declarations(css: &str) -> Cow<'_, str> {
 /// ```
 #[must_use]
 pub fn scrub_stylesheet(css: &str) -> Cow<'_, str> {
-    css::scrub(css, css::Context::Rules, &default_settings())
+    scrub_stylesheet_with(css, &Limits::default())
 }
 
-fn default_settings() -> css::Settings<'static> {
+/// [`scrub_stylesheet`] with `limits` in place of the defaults: only
+/// [`max_css_depth`](Limits::max_css_depth) applies.
+#[must_use]
+pub fn scrub_stylesheet_with<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
+    css::scrub(css, css::Context::Rules, &settings(limits))
+}
+
+fn settings(limits: &Limits) -> css::Settings<'static> {
     css::Settings {
         prefix: None,
-        max_depth: Limits::default().max_css_depth,
+        max_depth: limits.max_css_depth(),
     }
 }

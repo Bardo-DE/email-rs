@@ -110,7 +110,25 @@ pub(crate) fn body_style(html: &str, cx: &Settings<'_>) -> Option<String> {
             declarations.push(trimmed.to_owned());
         }
     }
-    (!declarations.is_empty()).then(|| declarations.join(";"))
+    (!declarations.is_empty()).then(|| attribute_text(&declarations.join(";")))
+}
+
+/// `text` written for the inside of a quoted HTML attribute value: `&`, `<`, `>`, `"` and `'` as
+/// character references. A scrubbed declaration list can hold all of them (in a string, or as
+/// the `&` and `>` of a nested selector), and `"` ends a double-quoted attribute.
+fn attribute_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -149,6 +167,11 @@ mod tests {
             (
                 "<!-- <body bgcolor=red> --><body bgcolor=blue>",
                 Some("background-color:blue"),
+            ),
+            // Safe to put between the quotes of an attribute as it is.
+            (
+                "<body style='font-family:\"A&amp;B\";content:\">\"'>",
+                Some("font-family:&quot;A&amp;B&quot;;content:&quot;&gt;&quot;"),
             ),
         ];
         for (html, want) in CASES {

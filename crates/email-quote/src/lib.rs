@@ -128,11 +128,54 @@ mod tests {
 
     #[test]
     fn text_past_the_input_limit_has_no_tail() {
-        let limits = Limits {
-            max_input: 8,
-            ..Limits::default()
-        };
+        let limits = Limits::default().with_max_input(8);
         assert_eq!(text_tail_with("Yes.\n> Ten?\n", &limits), None);
+    }
+
+    /// An introduction ends in a colon: a line that only mentions what someone wrote is text.
+    #[test]
+    fn a_line_without_the_colon_does_not_introduce_a_quote() {
+        let text = "Yes.\n\nSee what Ada wrote below\n> Ten?\n";
+        let tail = text_tail(text).map(|range| &text[range]);
+        assert_eq!(tail, Some("> Ten?\n"));
+        let text = "Yes.\n\nOn Mon, Ada wrote:\n> Ten?\n";
+        let tail = text_tail(text).map(|range| &text[range]);
+        assert_eq!(tail, Some("On Mon, Ada wrote:\n> Ten?\n"));
+        let text = "Yes.\n\nAda 写道：\n> Ten?\n";
+        let tail = text_tail(text).map(|range| &text[range]);
+        assert_eq!(tail, Some("Ada 写道：\n> Ten?\n"));
+    }
+
+    /// Outlook's divider is written in the language of the client, and is data.
+    #[test]
+    fn the_divider_is_found_in_other_languages() {
+        for title in [
+            "Ursprüngliche Nachricht",
+            "Message d'origine",
+            "Mensaje original",
+            "Messaggio originale",
+            "Oorspronkelijk bericht",
+            "Исходное сообщение",
+        ] {
+            let text = format!("Fine by me.\n\n-----{title}-----\nVon: Ada\n\nTen?\n");
+            let tail = text_tail(&text).map(|range| &text[range]);
+            assert_eq!(
+                tail,
+                Some(format!("-----{title}-----\nVon: Ada\n\nTen?\n").as_str()),
+                "{title}"
+            );
+        }
+    }
+
+    /// Sixteen MiB of newlines is no memory beyond the text itself, and no tail.
+    #[test]
+    fn many_lines_are_read_without_collecting_them() {
+        let limits = Limits::default().with_max_input(usize::MAX);
+        let newlines = "\n".repeat(16 * 1024 * 1024);
+        assert_eq!(text_tail_with(&newlines, &limits), None);
+        let quoted = format!("Yes.\n{}", ">\n".repeat(2 * 1024 * 1024));
+        assert_eq!(text_tail_with(&quoted, &limits), Some(5..quoted.len()));
+        assert_eq!(text_tail(&quoted), None);
     }
 
     /// Everything a person might paste: none of it panics, and a range is always a slice.

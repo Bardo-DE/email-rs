@@ -26,6 +26,7 @@ fn markup_nested_past_the_limit_is_refused_not_built() {
         "<div></p></b>".repeat(100_000),
         "<table>".repeat(100_000),
         "<b><i>".repeat(60_000),
+        "<table><td>".repeat(100_000),
     ];
     for html in &shapes {
         assert_eq!(limit_of(sanitizer.sanitize(html)), Some(Limit::Depth));
@@ -45,8 +46,7 @@ fn markup_inside_the_limit_is_sanitized() {
 
 #[test]
 fn markup_past_the_input_limit_is_refused() {
-    let mut limits = Limits::default();
-    limits.max_input = 1000;
+    let limits = Limits::default().with_max_input(1000);
     let sanitizer = Sanitizer::builder()
         .limits(limits)
         .build()
@@ -60,8 +60,7 @@ fn markup_past_the_input_limit_is_refused() {
 
 #[test]
 fn the_depth_limit_is_the_callers_to_set() {
-    let mut limits = Limits::default();
-    limits.max_depth = 4;
+    let limits = Limits::default().with_max_depth(4);
     let sanitizer = Sanitizer::builder()
         .limits(limits)
         .build()
@@ -105,4 +104,113 @@ fn css_nested_past_the_limit_is_dropped_and_the_stack_survives() {
     let unclosed = format!("<style>a{{width:{open}</style><p>hi</p>");
     let safe = sanitizer.sanitize(&unclosed).expect("sanitized");
     assert!(!safe.as_str().contains("(("));
+}
+
+/// A parser repairs misnested formatting elements by cloning them, nesting each round one level
+/// deeper (`<a><div></a>`), at a cost quadratic in the rounds. The depth is bounded before the
+/// parse, so these are refused as nesting, fast.
+#[test]
+fn misnested_formatting_elements_are_refused_before_they_are_parsed() {
+    let sanitizer = sanitizer(Css::Removed);
+    for html in [
+        "<a><div></a>".repeat(20_000),
+        "<b><div></b>".repeat(20_000),
+        "<font><p></font>".repeat(20_000),
+        "<i><p></i>".repeat(20_000),
+        "<a><div></a>".repeat(200_000),
+    ] {
+        assert_eq!(
+            limit_of(sanitizer.sanitize(&html)),
+            Some(Limit::Depth),
+            "{}",
+            &html[..12]
+        );
+    }
+}
+
+/// Ordinary sloppy mail closes its formatting out of order and is still read.
+#[test]
+fn common_misnesting_is_still_sanitized() {
+    let sanitizer = sanitizer(Css::Removed);
+    for html in [
+        "<b><p>x</b></p>".repeat(1000),
+        "<p><b>x</p>".repeat(1000),
+        "<b><i>x</b></i>".repeat(1000),
+        "<a href=\"https://a.test\"><div>x</a></div>".repeat(100),
+    ] {
+        assert!(sanitizer.sanitize(&html).is_ok(), "{}", &html[..12]);
+    }
+}
+
+#[test]
+fn a_result_past_the_output_limit_is_refused() {
+    let html = "<p>x</p>".repeat(100);
+    let tight = Sanitizer::builder()
+        .limits(Limits::default().with_max_output(100))
+        .build()
+        .expect("a sanitizer");
+    assert_eq!(limit_of(tight.sanitize(&html)), Some(Limit::Output));
+    let roomy = Sanitizer::builder()
+        .limits(Limits::default().with_max_output(html.len()))
+        .build()
+        .expect("a sanitizer");
+    assert!(roomy.sanitize(&html).is_ok());
+}
+
+/// The depth of what was built is read from what was written, so a tree the tags do not say is
+/// deep is refused when the limit is the caller's own and small.
+#[test]
+fn the_depth_of_the_built_tree_is_held_to_the_limit() {
+    // Short enough to get past the length shortcut only when padded.
+    let pad = "<!-- ".to_owned() + &"-".repeat(400) + " -->";
+    let sanitizer = Sanitizer::builder()
+        .limits(Limits::default().with_max_depth(8))
+        .build()
+        .expect("a sanitizer");
+    // Misnested: the tags nest two deep at most, the tree built from 12 repeats goes deeper.
+    let html = format!("{pad}{}", "<a><div></a>".repeat(12));
+    assert_eq!(limit_of(sanitizer.sanitize(&html)), Some(Limit::Depth));
+    // Nested properly, 8 deep is allowed and 9 is not.
+    let eight = format!("{pad}{}x{}", "<div>".repeat(8), "</div>".repeat(8));
+    assert!(sanitizer.sanitize(&eight).is_ok());
+    let nine = format!("{pad}{}x{}", "<div>".repeat(9), "</div>".repeat(9));
+    assert_eq!(limit_of(sanitizer.sanitize(&nine)), Some(Limit::Depth));
+}
+
+#[test]
+fn limits_are_set_and_read_by_the_caller() {
+    let limits = Limits::default()
+        .with_max_input(1)
+        .with_max_output(2)
+        .with_max_depth(3)
+        .with_max_css_depth(4);
+    assert_eq!(
+        (
+            limits.max_input(),
+            limits.max_output(),
+            limits.max_depth(),
+            limits.max_css_depth()
+        ),
+        (1, 2, 3, 4)
+    );
+    assert_ne!(limits, Limits::default());
+    assert_eq!(Limits::default().max_input(), 16 * 1024 * 1024);
+    // A label has text, and is not an error of its own.
+    assert_eq!(Limit::Output.to_string(), "output size");
+}
+
+/// The scrub on its own takes its depth from the limits it is given.
+#[test]
+fn the_scrub_functions_take_limits() {
+    let deep = "color:red;width:calc(((1px)));margin:0";
+    let shallow = Limits::default().with_max_css_depth(2);
+    assert_eq!(
+        email_sanitize::scrub_declarations_with(deep, &shallow),
+        "color:red;margin:0"
+    );
+    assert_eq!(email_sanitize::scrub_declarations(deep), deep);
+    assert_eq!(
+        email_sanitize::scrub_stylesheet_with("a{b:(((c)))} i{j:k}", &shallow),
+        "a{} i{j:k}"
+    );
 }

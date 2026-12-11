@@ -1,87 +1,86 @@
 //! The quoted tail of plain text.
+//!
+//! Read from the end, line by line, without collecting the lines: the tail is what the last lines
+//! are, so the work is the length of the tail and the few lines above it, plus one forward pass
+//! for Outlook's divider. Nothing is allocated for a line.
 
 use crate::{Limits, attribution};
 use std::ops::Range;
 
-/// Whether `line` is Outlook's divider over the message it quotes.
-fn outlook_divider(line: &str) -> bool {
-    let line = line.trim();
-    let inner = line.trim_matches('-').trim();
-    line.starts_with("--") && line.ends_with("--") && inner.eq_ignore_ascii_case("original message")
+/// The lines of `text` with where each starts, last first.
+fn lines_rev(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = text.len();
+    text.split_inclusive('\n').rev().map(move |line| {
+        at = at.saturating_sub(line.len());
+        (at, line)
+    })
+}
+
+fn blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+fn quoted(line: &str) -> bool {
+    line.trim_start().starts_with('>')
+}
+
+/// Where the first of the lines that introduce a quote starting at `first` begins, when there is
+/// such a line above it ("On Mon, 3 Jun 2026, Ada Lovelace\n<ada@x> wrote:"): the line before
+/// the blank ones above `first`, and the one before that when a client wrapped the sentence.
+fn introduction(text: &str, first: usize) -> Option<usize> {
+    let mut above = lines_rev(text.get(..first)?).skip_while(|(_, line)| blank(line));
+    let (one, line) = above.next()?;
+    if !attribution::is_attribution(line) {
+        return None;
+    }
+    // A client that wraps the line leaves its first half above, unfinished (no full stop, no
+    // colon, as "On Mon, 3 Jun 2026 at 10:00, Ada Lovelace" is), and the second half starts
+    // mid-sentence: with the address's `<`, or a small letter.
+    let continues = line
+        .trim_start()
+        .starts_with(|c: char| c == '<' || c.is_lowercase());
+    if continues && let Some((half_at, half)) = above.next() {
+        let half = half.trim();
+        if !half.is_empty() && !half.ends_with(['.', '!', '?', ':', '：']) {
+            return Some(half_at);
+        }
+    }
+    Some(one)
 }
 
 pub(crate) fn tail(text: &str, limits: &Limits) -> Option<Range<usize>> {
-    if text.len() > limits.max_input {
+    if text.len() > limits.max_input() {
         return None;
     }
-    let lines: Vec<(usize, &str)> = text
-        .split_inclusive('\n')
-        .scan(0, |at, line| {
-            let start = *at;
-            *at += line.len();
-            Some((start, line))
-        })
-        .collect();
-    let blank = |line: &str| line.trim().is_empty();
-    let quoted = |line: &str| line.trim_start().starts_with('>');
-    let written_above = |index: usize| {
-        lines
-            .get(..index)
-            .is_some_and(|above| above.iter().any(|(_, line)| !blank(line)))
-    };
-
-    // A run of `>` lines at the end.
-    let mut first = lines.len();
-    let mut any = false;
-    for (index, (_, line)) in lines.iter().enumerate().rev() {
+    // A run of `>` lines at the end, blank lines among and after them.
+    let mut first = None;
+    for (at, line) in lines_rev(text) {
         if quoted(line) {
-            first = index;
-            any = true;
+            first = Some(at);
         } else if !blank(line) {
             break;
         }
     }
-    let marked = any.then(|| {
-        // The line or two that introduce it ("On Mon, 3 Jun 2026, Ada Lovelace\n<ada@x> wrote:").
-        let mut above = first;
-        while above > 0 && lines.get(above - 1).is_some_and(|(_, line)| blank(line)) {
-            above -= 1;
-        }
-        let Some(one) = above.checked_sub(1) else {
-            return first;
-        };
-        let Some((_, line)) = lines.get(one) else {
-            return first;
-        };
-        if !attribution::is_attribution(line) {
-            return first;
-        }
-        // A client that wraps the line leaves its first half above, unfinished (no full stop,
-        // no colon, as "On Mon, 3 Jun 2026 at 10:00, Ada Lovelace" is), and the second half
-        // starts mid-sentence: with the address's `<`, or a small letter.
-        let continues = line
-            .trim_start()
-            .starts_with(|c: char| c == '<' || c.is_lowercase());
-        let wrapped = continues
-            && one
-                .checked_sub(1)
-                .and_then(|before| lines.get(before))
-                .is_some_and(|(_, half)| {
-                    let half = half.trim();
-                    !half.is_empty() && !half.ends_with(['.', '!', '?', ':', '：'])
-                });
-        if wrapped { one - 1 } else { one }
-    });
-    let divider = lines.iter().position(|(_, line)| outlook_divider(line));
+    let marked = first.map(|first| introduction(text, first).unwrap_or(first));
+    // Outlook's divider, wherever the first one is.
+    let divider = text
+        .split_inclusive('\n')
+        .scan(0_usize, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line))
+        })
+        .find(|(_, line)| attribution::is_divider(line))
+        .map(|(at, _)| at);
     let start = match (marked, divider) {
         (Some(a), Some(b)) => a.min(b),
         (Some(a), None) => a,
         (None, Some(b)) => b,
         (None, None) => return None,
     };
-    if !written_above(start) {
+    // Something written above it, or there is nothing to read.
+    if text.get(..start)?.trim().is_empty() {
         return None;
     }
-    let (at, _) = lines.get(start)?;
-    Some(*at..text.len())
+    Some(start..text.len())
 }

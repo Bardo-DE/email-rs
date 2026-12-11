@@ -1,0 +1,14 @@
+# What mail clients write into the HTML of a reply, read by `html_tail` (build.rs writes this file
+# into the crate as tables). Class names and ids are matched exactly, as written.
+
+# Classes on the block round the message a reply quotes (Gmail, Yahoo, Proton Mail, Thunderbird's
+# forward).
+quote_classes = ["gmail_quote", "yahoo_quoted", "protonmail_quote", "moz-forward-container"]
+
+# Classes on the line that introduces a quote (Gmail, Thunderbird). Such a line is an
+# introduction whatever words it holds.
+attribution_classes = ["gmail_attr", "moz-cite-prefix"]
+
+# Ids Outlook puts on the header over the message a reply quotes, which the quoted message follows
+# as siblings rather than inside.
+outlook_ids = ["divRplyFwdMsg", "appendonsend"]

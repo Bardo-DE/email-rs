@@ -1,5 +1,6 @@
 use crate::css::{self, Context, Prefix, Settings};
-use crate::{Error, ErrorKind, Limits, Result, body, depth};
+use crate::depth::Reading;
+use crate::{Config, Error, ErrorKind, Limits, Result, body, depth};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -117,9 +118,17 @@ impl Builder {
     /// value goes in, what stays (or `None` for nothing) comes out. How a program keeps the few
     /// declarations its own editor writes without keeping a sender's CSS.
     ///
-    /// The hook runs on the thread that called [`Sanitizer::sanitize`] and must not call a
-    /// sanitizer: such a call is refused with [`ErrorKind::Reentrant`]. Under [`Css::Scrubbed`]
-    /// every `style` is scrubbed instead and [`build`](Builder::build) refuses this setting.
+    /// What the hook returns is scrubbed like any sender's CSS ([`scrub_declarations`](crate::scrub_declarations),
+    /// with this builder's limits and reserved prefix) before it is kept, and a result with
+    /// nothing left in it removes the attribute: a hook rewrites a value, it cannot let through
+    /// what a sender could not.
+    ///
+    /// The hook runs on the thread that called [`Sanitizer::sanitize`], and must not call a
+    /// sanitizer: such a call is refused with [`ErrorKind::Reentrant`]. It may be called more than
+    /// once for one element (every message is cleaned in two passes, and the second reads what
+    /// the first wrote), so it must be idempotent: its own output, given back, comes out
+    /// unchanged. Under [`Css::Scrubbed`] every `style` is scrubbed instead and
+    /// [`build`](Builder::build) refuses this setting.
     #[must_use]
     pub fn style_attribute(
         mut self,
@@ -136,19 +145,20 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Config`] for a reserved prefix that is not one, or a style hook under
-    /// [`Css::Scrubbed`].
+    /// [`ErrorKind::Config`] for a reserved prefix that is not one ([`Config::ReservedPrefix`]),
+    /// a style hook under [`Css::Scrubbed`] ([`Config::StyleHookWithScrubbedCss`]), or a style
+    /// hook on a tag that cannot carry a `style` attribute ([`Config::StyleAttributeTag`]).
     pub fn build(self) -> Result<Sanitizer> {
         let prefix = match &self.prefix {
-            Some(raw) => Some(Prefix::new(raw).ok_or(Error::new(ErrorKind::Config(
-                "a reserved prefix is ASCII letters, digits, '-' and '_', ending in '-' or '_'",
-            )))?),
+            Some(raw) => Some(Prefix::new(raw).ok_or(Error::config(Config::ReservedPrefix))?),
             None => None,
         };
         if self.css == Css::Scrubbed && !self.styles.is_empty() {
-            return Err(Error::new(ErrorKind::Config(
-                "a style hook only applies where CSS is removed",
-            )));
+            return Err(Error::config(Config::StyleHookWithScrubbedCss));
+        }
+        // Ammonia asserts (panics) when a tag whose content it removes is given an attribute.
+        if let Some((tag, _)) = self.styles.iter().find(|(tag, _)| !can_carry_style(tag)) {
+            return Err(Error::config(Config::StyleAttributeTag(tag)));
         }
         Ok(compile(
             self.remote_images,
@@ -210,7 +220,8 @@ impl Sanitizer {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::LimitExceeded`] for markup larger or deeper than [`Limits`] allows;
+    /// [`ErrorKind::LimitExceeded`] for markup larger or deeper than [`Limits`] allows, or whose
+    /// cleaned result is larger or deeper;
     /// [`ErrorKind::Reentrant`] when called from inside a [`Builder::style_attribute`] hook.
     ///
     /// ```
@@ -232,7 +243,7 @@ impl Sanitizer {
         // Before anything is counted: a call from inside a hook must not reset the outer one's.
         let _running = Running::enter()?;
         self.limits.check_input(html.len())?;
-        depth::check(html, &self.limits)?;
+        depth::check(html, &self.limits, Reading::Sender)?;
         // What the filter saw is this call's alone: cleared before and taken after, on this
         // thread, which is the one ammonia calls the filter on.
         SEEN.with_borrow_mut(|seen| *seen = Seen::default());
@@ -241,11 +252,21 @@ impl Sanitizer {
         // parser reads back as another tree (a `<table>` a dropped `<object>` left inside a
         // `<p>`). The second pass cleans the tree that markup is, so what is returned reads back
         // as itself.
-        let cleaned = cleaner.clean(&cleaner.clean(html).to_string()).to_string();
+        //
+        // Each pass is held to the output and depth limits where it is written: the parser can
+        // make a tree larger and deeper than the markup says (see `Limits::max_output`), and the
+        // second pass reads only what passed.
+        let first = cleaner.clean(html).to_string();
+        self.limits.check_output(first.len())?;
+        depth::check(&first, &self.limits, Reading::Serialized)?;
+        let cleaned = cleaner.clean(&first).to_string();
+        drop(first);
+        self.limits.check_output(cleaned.len())?;
+        depth::check(&cleaned, &self.limits, Reading::Serialized)?;
         let seen = SEEN.with_borrow_mut(std::mem::take);
         let cx = Settings {
             prefix: self.prefix.as_ref(),
-            max_depth: self.limits.max_css_depth,
+            max_depth: self.limits.max_css_depth(),
         };
         let (html, body_style) = match self.css {
             Css::Scrubbed => (
@@ -342,6 +363,11 @@ impl Sanitized {
     /// document the markup is shown in: the fragment itself has no `<body>`. Only under
     /// [`Css::Scrubbed`].
     ///
+    /// The text is written for the inside of a quoted `style="..."` attribute: `&`, `<`, `>`,
+    /// `"` and `'` are character references (`&quot;`), so it can be put between the quotes as
+    /// it is and cannot end the attribute or open a tag. To use it as CSS text where no HTML
+    /// parser reads it, decode those five.
+    ///
     /// Read with a tokenizer that does not know the text of a `<textarea>` or `<style>` is not
     /// markup, so a `<body>` written there is read as the body's; what it gives is scrubbed like
     /// any other style.
@@ -434,7 +460,7 @@ fn compile(
         }
     }
     let reserved = prefix.clone();
-    let max_depth = limits.max_css_depth;
+    let max_depth = limits.max_css_depth();
     builder
         .url_schemes(HashSet::from(["http", "https", "mailto", "cid"]))
         .url_relative(ammonia::UrlRelative::Deny)
@@ -448,19 +474,19 @@ fn compile(
         .rm_tag_attributes("q", &["cite"])
         .attribute_filter(move |element, attribute, value| {
             if attribute == "style" {
+                let cx = Settings {
+                    prefix: reserved.as_ref(),
+                    max_depth,
+                };
                 return match css {
-                    Css::Scrubbed => {
-                        let cx = Settings {
-                            prefix: reserved.as_ref(),
-                            max_depth,
-                        };
-                        Some(css::scrub(value, Context::Declarations, &cx))
+                    Css::Scrubbed => Some(css::scrub(value, Context::Declarations, &cx)),
+                    Css::Removed => {
+                        let (_, hook) = styles.iter().find(|(tag, _)| *tag == element)?;
+                        let text = hook(value)?;
+                        // What the hook wrote is held to what a sender's CSS is.
+                        let scrubbed = css::scrub(&text, Context::Declarations, &cx);
+                        (!scrubbed.trim().is_empty()).then(|| Cow::Owned(scrubbed.into_owned()))
                     }
-                    Css::Removed => styles
-                        .iter()
-                        .find(|(tag, _)| *tag == element)
-                        .and_then(|(_, hook)| hook(value))
-                        .map(Cow::Owned),
                 };
             }
             if attribute == "class" || attribute == "id" {
@@ -568,4 +594,18 @@ const PRESENTATIONAL: [&str; 14] = [
 /// also scheme-checking it. Ammonia does not treat `srcset` as a URL.
 fn fetches_on_render(attribute: &str) -> bool {
     matches!(attribute, "src" | "srcset" | "poster" | "background")
+}
+
+/// Whether `tag` can be given a `style` attribute by [`Builder::style_attribute`]: a lower-case
+/// element name (ASCII letters, digits and `-`, which is how the parser names every element it
+/// builds, so any other spelling would never match) that is not one whose content is removed
+/// with it. Ammonia's own `script` and `style`, and [`UNRENDERED`], are those.
+fn can_carry_style(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && tag != "script"
+        && tag != "style"
+        && !UNRENDERED.contains(&tag)
 }

@@ -1,8 +1,8 @@
 # email-quote
 
 Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that
-introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in many languages. Pure
-functions of the text, with no I/O and no dependencies: what you do with the range (fold it
+introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in the languages of its word
+list. Pure functions of the text, with no I/O and no runtime dependencies: what you do with the range (fold it
 behind a toggle, strip it, count it) is yours.
 
 ```rust
@@ -25,7 +25,8 @@ under it or between its parts is not a tail, and a message that is nothing but a
 nothing above to read, so neither is found. `None` is always the safe answer.
 
 - **Plain text:** a run of `>` lines at the end, with the line or two before it that introduce
-  it, or Outlook's `-----Original Message-----` divider and everything under it.
+  it, or Outlook's `-----Original Message-----` divider (in the language of the client:
+  "Ursprüngliche Nachricht", "Message d'origine", "Mensaje original"...) and everything under it.
 - **HTML:** a `<blockquote>`, a block a mail client marks as a quote (`gmail_quote`,
   `yahoo_quoted`, `protonmail_quote`, `moz-forward-container`) or Outlook's reply header
   (`divRplyFwdMsg`, `appendonsend`) and what follows it, with the line that introduces it
@@ -43,15 +44,29 @@ never panics. The reader decodes only the entities that matter to spaces and mar
 `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&#160;`), so an introduction written with another
 entity is not recognised.
 
-`Limits` bounds what a stranger's message can cost: `max_input` (16 MiB) and `max_depth` (256
-elements of nesting). Past either there is no tail.
+`Limits` bounds what a stranger's message can cost: `max_input` (4 MiB) and `max_depth` (256
+elements of nesting). Past either there is no tail. Set them with
+`Limits::default().with_max_input(..)` and read them with `max_input()`. A reply is some tens of
+kilobytes, so 4 MiB is generous; the markup reader keeps about 100 bytes for each tag or text run,
+so the limit also bounds its memory (about 140 MB at the worst), while the text reader keeps
+nothing per line.
 
 ## The words
 
-The phrases that end an introduction are in `attribution.toml`, one entry per language, written
-into the crate when it is built: `languages()` lists them and `is_attribution` is the one matcher.
-A phrase is matched as a whole word, outside a URL, followed by at most a short name and a colon.
-`rewrote` does not match `wrote`.
+The phrases that end an introduction are in `attribution.toml`, one entry per language (English,
+French, German, Spanish, Italian, Swedish/Danish/Norwegian, Dutch, Polish, Portuguese, Finnish,
+Chinese, Russian, Japanese, Korean, Turkish, Czech, Slovak, Slovenian, Catalan, Romanian, Greek,
+Indonesian/Malay and Vietnamese), written into the crate when it is built: `languages()` lists
+them and `is_attribution` is the one matcher. A phrase is matched as a whole word, outside a URL,
+followed by at most a short name and the colon that ends the line (`:` or full-width `：`; the
+colon is required). `rewrote` does not match `wrote`, and "See what Ada wrote below" is not an
+introduction. The titles Outlook writes over the quoted message are in the same file, and the
+classes and ids clients mark quotes with in `clients.toml`; the build fails on a phrase that is
+not lower case or is listed twice.
+
+A client that writes the date and the sender with no verb at all (Gmail in some languages) has
+nothing to match and is recognised by its HTML class only; the list holds forms real clients
+write, not every language.
 
 ## Features
 
