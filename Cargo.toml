@@ -22,6 +22,7 @@ ammonia = "4.2.6"
 # generation (a parser differential is where mutation XSS lives). Move with ammonia.
 html5ever = "0.40.1"
 base64 = "0.22.1"
+chardetng = "1.0"
 encoding_rs = "0.8.44"
 flate2 = "1.1.11"
 hex = "0.4.3"

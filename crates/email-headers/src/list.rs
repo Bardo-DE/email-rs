@@ -15,7 +15,7 @@
 //! the same.
 
 use crate::header::value_text;
-use crate::mailto::MailtoUri;
+use crate::mailto::ListMailto;
 use crate::wire::{HTTP, HTTPS, MAILTO};
 use crate::{HttpsUrl, Limits};
 use http::Uri;
@@ -44,14 +44,16 @@ pub struct ListHeaders {
     /// The ways out this message offers, in the order its `List-Unsubscribe` gave them.
     /// Empty when it offers none that can be used.
     pub unsubscribe: Vec<Unsubscribe>,
-    /// Where a message to the whole list goes: the addr-specs of `List-Post`'s first usable
-    /// `mailto:`. Empty when the message has none, or says `NO` (RFC 2369 §3.4, a list nobody
-    /// posts to).
-    pub post_to: Vec<String>,
+    /// Where a message to the whole list goes: the one addr-spec of `List-Post`'s first usable
+    /// `mailto:`, a link that names exactly one address (one that names several is not usable).
+    /// `None` when the message has none, or says `NO` (RFC 2369 §3.4, a list nobody posts to).
+    pub post_to: Option<String>,
 }
 
 /// `List-Id: Description <list.example.test>`
-/// ([RFC 2919 §2](https://www.rfc-editor.org/rfc/rfc2919#section-2)).
+/// ([RFC 2919 §2](https://www.rfc-editor.org/rfc/rfc2919#section-2)). With several `List-Id`
+/// fields the first is read. The id is a dot-atom (RFC 5322 `atext` and dots, no white space
+/// inside) or there is no `ListId`; the description has its control characters removed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ListId {
@@ -78,17 +80,36 @@ impl ListId {
 #[non_exhaustive]
 pub enum Unsubscribe {
     /// RFC 8058: an HTTPS `POST` of `List-Unsubscribe=One-Click` to `url` does it, with no page
-    /// to visit and nothing to confirm. Only offered when the message carries
-    /// `List-Unsubscribe-Post: List-Unsubscribe=One-Click` as well as an `https:` URI.
+    /// to visit and nothing to confirm.
+    ///
+    /// Only offered when the message has exactly one `List-Unsubscribe` field, holding exactly
+    /// one `https:` URI, and exactly one `List-Unsubscribe-Post` field whose value is exactly
+    /// `List-Unsubscribe=One-Click` ([`ONE_CLICK`]). With a second field of either name, a second
+    /// `https:` URI, or any other value, the `https:` URIs are [`Unsubscribe::Web`] pages:
+    /// which field a sender, a relay or the list meant cannot be known.
+    ///
+    /// **The `POST` is safe only after the caller has checked that a valid DKIM signature
+    /// covers both fields** (RFC 8058 §3.1 requires the sender to sign `List-Unsubscribe` and
+    /// `List-Unsubscribe-Post`; §3.2 has the receiver verify it before acting). Without that,
+    /// anyone who can put a header in front of the message chooses where your `POST` goes.
+    /// DKIM verification is not in this crate: [`AuthenticationResults`]' `dkim_results` says
+    /// which signature the receiving server verified and whose domain it was, but whether the
+    /// signature's `h=` list covers these two fields is the caller's to check against the
+    /// signature itself. The request (RFC 8058 §3.2) carries no cookies, follows no redirects
+    /// and sends no credentials; `url` has none in it, and the caller's client must add none.
+    ///
+    /// [`AuthenticationResults`]: crate::AuthenticationResults
     OneClick {
         /// Where the `POST` goes.
         url: HttpsUrl,
     },
-    /// A message to send. The list's software reads it and takes the sender off. Its `cc` and
-    /// `bcc` are always empty: leaving a list is a message to the list's software, and a URI
-    /// that asks for a copy to go to someone else is asking the program to write to a stranger.
-    Mailto(MailtoUri),
-    /// A page the person may open themselves. Shown, never fetched: see the module docs.
+    /// A message to send. The list's software reads it and takes the sender off. It names
+    /// exactly one address, and its `cc` and `bcc` are not kept: leaving a list is a message to
+    /// the list's software, and a URI that asks for a copy (or a second recipient) to go to
+    /// someone else is asking the program to write to a stranger, so such a link is not offered.
+    Mailto(ListMailto),
+    /// A page the person may open themselves. Shown, never fetched: see the module docs. Its
+    /// URL has no credentials in it.
     Web {
         /// The page, as the header gives it.
         url: String,
@@ -148,14 +169,22 @@ impl ListHeaders {
         // The URI lists are read as written. RFC 2369 gives them no encoded words (RFC 2047 §5
         // allows those only in text and phrases), and decoding them would let a word that
         // decodes to `<` or `>` write a URI the sender never put in angle brackets.
-        let one_click = values(HeaderName::ListUnsubscribePost)
+        let unsubscribe_fields = values(HeaderName::ListUnsubscribe);
+        // One more than the limit is read, to know whether a URI was cut off.
+        let all: Vec<String> = unsubscribe_fields
             .iter()
-            .any(|value| value.trim() == ONE_CLICK);
-        let uris: Vec<String> = values(HeaderName::ListUnsubscribe)
-            .iter()
-            .flat_map(|value| uris_of(value, limits))
-            .take(limits.max_uris())
+            .flat_map(|value| uris_of(value, limits, limits.max_uris().saturating_add(1)))
+            .take(limits.max_uris().saturating_add(1))
             .collect();
+        let cut_off = all.len() > limits.max_uris();
+        let uris: Vec<String> = all.into_iter().take(limits.max_uris()).collect();
+        let one_click = !cut_off
+            && matches!(unsubscribe_fields.as_slice(), [_])
+            && matches!(
+                values(HeaderName::ListUnsubscribePost).as_slice(),
+                [post] if post == ONE_CLICK
+            )
+            && uris.iter().filter(|uri| is_https(uri)).count() == 1;
         ListHeaders {
             list_id: headers
                 .all(HeaderName::ListId)
@@ -165,13 +194,11 @@ impl ListHeaders {
             post_to: values(HeaderName::ListPost)
                 .iter()
                 .scan(limits.max_uris(), |budget, value| {
-                    let uris: Vec<String> =
-                        uris_of(value, limits).into_iter().take(*budget).collect();
+                    let uris = uris_of(value, limits, *budget);
                     *budget -= uris.len();
                     Some(uris)
                 })
-                .flat_map(|uris| posts_to(&uris, limits))
-                .collect(),
+                .find_map(|uris| posts_to(&uris, limits)),
         }
     }
 }
@@ -186,21 +213,17 @@ fn phrase(value: &[u8]) -> String {
         .map_or_else(|| value_text(value), str::to_owned)
 }
 
-/// The addresses one `List-Post` value posts to: those of the first `mailto:` among its `uris` that
-/// names any, since the URIs are alternatives (RFC 2369 §3.4), its `cc` and `bcc` dropped for the
-/// reason [`Unsubscribe::Mailto`] drops them. `NO` has no URI and so none.
-fn posts_to(uris: &[String], limits: &Limits) -> Vec<String> {
-    uris.iter()
-        .find_map(|uri| {
-            let (scheme, rest) = uri.split_once(':')?;
-            if !scheme.eq_ignore_ascii_case(MAILTO) {
-                return None;
-            }
-            let mailto = MailtoUri::after_scheme(rest, limits).ok()?;
-            let to = distinct(mailto.to, |had, to| had.eq_ignore_ascii_case(to));
-            (!to.is_empty()).then_some(to)
-        })
-        .unwrap_or_default()
+/// The address one `List-Post` value posts to: that of the first `mailto:` among its `uris` that
+/// names exactly one, since the URIs are alternatives (RFC 2369 §3.4), its `cc` and `bcc`
+/// dropped for the reason [`Unsubscribe::Mailto`] drops them. `NO` has no URI and so none.
+fn posts_to(uris: &[String], limits: &Limits) -> Option<String> {
+    uris.iter().find_map(|uri| {
+        let (scheme, rest) = uri.split_once(':')?;
+        if !scheme.eq_ignore_ascii_case(MAILTO) {
+            return None;
+        }
+        ListMailto::after_scheme(rest, limits).map(|mail| mail.address)
+    })
 }
 
 /// `items` without any that repeats an earlier one, as `same` says.
@@ -215,72 +238,75 @@ fn distinct<T>(items: impl IntoIterator<Item = T>, same: impl Fn(&T, &T) -> bool
 
 /// The methods `uris` offer, in order, duplicates removed.
 ///
-/// With one-click on, the first `https:` URI is the one-click target (RFC 8058 §3.1 requires
-/// exactly one); any other web link is still offered as a page.
+/// With `one_click` (see [`Unsubscribe::OneClick`]) the one `https:` URI is the one-click
+/// target; otherwise every web link is a page.
 fn methods(uris: &[String], one_click: bool, limits: &Limits) -> Vec<Unsubscribe> {
-    let offered = uris
-        .iter()
-        .scan(!one_click, |claimed, uri| {
-            let (method, now_claimed) = method_of(uri, *claimed, limits);
-            *claimed = now_claimed;
-            Some(method)
-        })
-        .flatten();
-    distinct(offered, |had, method| had == method)
+    distinct(
+        uris.iter()
+            .filter_map(|uri| method_of(uri, one_click, limits)),
+        |had, method| had == method,
+    )
 }
 
-/// What one URI offers, and whether the one-click slot is taken after it. `claimed` is whether
-/// it was already.
-fn method_of(uri: &str, claimed: bool, limits: &Limits) -> (Option<Unsubscribe>, bool) {
-    let Some((scheme, rest)) = uri.split_once(':') else {
-        return (None, claimed);
-    };
+/// Whether `uri` has the `https:` scheme, usable or not.
+fn is_https(uri: &str) -> bool {
+    uri.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(HTTPS))
+}
+
+/// What one URI offers.
+fn method_of(uri: &str, one_click: bool, limits: &Limits) -> Option<Unsubscribe> {
+    let (scheme, rest) = uri.split_once(':')?;
     match scheme.to_ascii_lowercase().as_str() {
-        MAILTO => (mailto(rest, limits).map(Unsubscribe::Mailto), claimed),
-        HTTPS if !claimed => match HttpsUrl::parse(uri, limits) {
-            Ok(url) => (Some(Unsubscribe::OneClick { url }), true),
-            Err(_) => (web(uri), claimed),
-        },
-        HTTPS | HTTP => (web(uri), claimed),
+        MAILTO => ListMailto::after_scheme(rest, limits).map(Unsubscribe::Mailto),
+        HTTPS if one_click => HttpsUrl::parse(uri, limits)
+            .map(|url| Unsubscribe::OneClick { url })
+            .ok()
+            .or_else(|| web(uri)),
+        HTTPS | HTTP => web(uri),
         // `ftp:`, `javascript:`, `data:`, and anything else nobody should act on.
-        _ => (None, claimed),
+        _ => None,
     }
 }
 
+/// A page: an `http:` or `https:` URI with a host and no credentials.
 fn web(uri: &str) -> Option<Unsubscribe> {
     let parsed = Uri::from_str(uri).ok()?;
     let http = parsed
         .scheme_str()
         .is_some_and(|scheme| [HTTP, HTTPS].iter().any(|s| scheme.eq_ignore_ascii_case(s)));
     let host = parsed.host().is_some_and(|host| !host.is_empty());
-    (http && host).then(|| Unsubscribe::Web {
+    let credentials = parsed
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'));
+    (http && host && !credentials).then(|| Unsubscribe::Web {
         url: uri.to_owned(),
     })
 }
 
-/// The URIs in one `List-Unsubscribe` value, in order.
+/// The URIs in one `List-Unsubscribe` (or `List-Post`) value, in order.
 ///
 /// RFC 2369 puts each in angle brackets and says whitespace inside them is to be ignored, which
 /// is what lets a long URL be folded. Text outside the brackets is comment. A value with no
-/// brackets at all is read as a bare comma-separated list, which some senders write.
+/// brackets at all is one bare URI (some senders write it so), never a list: a comma is a
+/// character of a URI, and reading it as a separator would let text after it name another.
 ///
-/// At most [`Limits::max_uris`] are read, and one longer than [`Limits::max_uri`] is skipped, so
-/// the work and the memory do not grow with a hostile header.
-fn uris_of(value: &str, limits: &Limits) -> Vec<String> {
+/// At most `cap` are read, and one longer than [`Limits::max_uri`] is skipped, so the work and
+/// the memory do not grow with a hostile header.
+fn uris_of(value: &str, limits: &Limits, cap: usize) -> Vec<String> {
     let strip = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
     let keep = |uri: &String| !uri.is_empty() && uri.len() <= limits.max_uri();
     if !value.contains('<') {
-        return value
-            .split(',')
-            .take(limits.max_uris())
-            .map(strip)
+        return Some(strip(value))
             .filter(keep)
+            .into_iter()
+            .take(cap)
             .collect();
     }
     std::iter::successors(bracketed(value), |&(_, tail)| bracketed(tail))
         .map(|(inside, _)| strip(inside))
         .filter(keep)
-        .take(limits.max_uris())
+        .take(cap)
         .collect()
 }
 
@@ -291,30 +317,30 @@ fn bracketed(text: &str) -> Option<(&str, &str)> {
     after.split_once('>')
 }
 
-/// The part of a `mailto:` URI after the scheme, as a message (RFC 6068 §2), when it names
-/// somebody to send it to. Its `cc` and `bcc` are dropped (see [`Unsubscribe::Mailto`]).
-fn mailto(rest: &str, limits: &Limits) -> Option<MailtoUri> {
-    let read = MailtoUri::after_scheme(rest, limits)
-        .ok()
-        .filter(|read| !read.to.is_empty())?;
-    Some(MailtoUri {
-        cc: Vec::new(),
-        bcc: Vec::new(),
-        ..read
-    })
-}
-
-/// `Description <id>` (RFC 2919 §2). The id is required; the description is not.
+/// `Description <id>` (RFC 2919 §2). The id is required, and is a dot-atom; the description is
+/// not, and has its control characters taken out (an encoded word can decode to a line break).
 fn list_id(value: &str) -> Option<ListId> {
     let (before, after_open) = value.rsplit_once('<')?;
     let (inside, _) = after_open.split_once('>')?;
-    let id: String = inside.chars().filter(|c| !c.is_whitespace()).collect();
-    if id.is_empty() {
+    let id = inside.trim();
+    if !dot_atom(id) {
         return None;
     }
-    let description = before.trim().trim_matches('"').trim().to_owned();
+    let description: String = before.chars().filter(|c| !c.is_control()).collect();
+    let description = description.trim().trim_matches('"').trim().to_owned();
     Some(ListId {
         description: (!description.is_empty()).then_some(description),
-        id,
+        id: id.to_owned(),
     })
+}
+
+/// RFC 5322 §3.2.3's dot-atom-text: `atext` characters in runs separated by single dots.
+fn dot_atom(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|run| {
+            !run.is_empty()
+                && run
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c))
+        })
 }

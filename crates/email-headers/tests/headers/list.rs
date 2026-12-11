@@ -4,7 +4,7 @@
 //! otherwise ordinary, because the parser is handed whole messages in use too.
 
 use email_headers::mail_parser::{HeaderForm, HeaderName, MessageParser};
-use email_headers::{HttpsUrl, Limits, ListHeaders, ListId, MailtoUri, Unsubscribe};
+use email_headers::{HttpsUrl, Limits, ListHeaders, ListId, ListMailto, Unsubscribe};
 
 /// What the default parser's view of `raw` says about the list; nothing when nothing parses.
 fn from_message(raw: &[u8]) -> ListHeaders {
@@ -37,13 +37,13 @@ fn web(url: &str) -> Unsubscribe {
     }
 }
 
-fn mailto(to: &[&str], subject: &str, body: &str) -> Unsubscribe {
+fn mailto(address: &str, subject: &str, body: &str) -> Unsubscribe {
     // `cc` and `bcc` are never part of a list's way out.
-    let mut uri = MailtoUri::default();
-    uri.to = to.iter().map(|email| (*email).to_owned()).collect();
-    uri.subject = subject.to_owned();
-    uri.body = body.to_owned();
-    Unsubscribe::Mailto(uri)
+    let mut mail = ListMailto::default();
+    mail.address = address.to_owned();
+    mail.subject = subject.to_owned();
+    mail.body = body.to_owned();
+    Unsubscribe::Mailto(mail)
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn each_header_offers_the_methods_it_names() {
              <https://example.test/u/abc>\r\n\
              List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
             vec![
-                mailto(&["leave@example.test"], "unsubscribe", ""),
+                mailto("leave@example.test", "unsubscribe", ""),
                 one_click("https://example.test/u/abc"),
             ],
         ),
@@ -63,7 +63,7 @@ fn each_header_offers_the_methods_it_names() {
             "the same without the Post header is a page, not one-click",
             "List-Unsubscribe: <mailto:leave@example.test>, <https://example.test/u/abc>\r\n",
             vec![
-                mailto(&["leave@example.test"], "", ""),
+                mailto("leave@example.test", "", ""),
                 web("https://example.test/u/abc"),
             ],
         ),
@@ -85,7 +85,7 @@ fn each_header_offers_the_methods_it_names() {
              List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
             vec![
                 one_click("https://example.test/u/a-long-token"),
-                mailto(&["leave@example.test"], "", ""),
+                mailto("leave@example.test", "", ""),
             ],
         ),
         (
@@ -95,15 +95,15 @@ fn each_header_offers_the_methods_it_names() {
             vec![],
         ),
         (
-            "several URIs keep their order; the second https is a page",
+            "several URIs keep their order; two https URIs are two pages, not one-click",
             "List-Unsubscribe: <https://a.example.test/1>, <mailto:x@example.test>, \
              <https://b.example.test/2>, <mailto:y@example.test>\r\n\
              List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
             vec![
-                one_click("https://a.example.test/1"),
-                mailto(&["x@example.test"], "", ""),
+                web("https://a.example.test/1"),
+                mailto("x@example.test", "", ""),
                 web("https://b.example.test/2"),
-                mailto(&["y@example.test"], "", ""),
+                mailto("y@example.test", "", ""),
             ],
         ),
         (
@@ -119,26 +119,33 @@ fn each_header_offers_the_methods_it_names() {
         (
             "an unclosed bracket stops the list rather than swallowing the rest",
             "List-Unsubscribe: <mailto:leave@example.test>, <https://example.test/u\r\n",
-            vec![mailto(&["leave@example.test"], "", "")],
+            vec![mailto("leave@example.test", "", "")],
         ),
         (
-            "bare URIs without brackets are read as a list",
+            "a bare URI without brackets is one URI",
+            "List-Unsubscribe: https://example.test/u\r\n",
+            vec![web("https://example.test/u")],
+        ),
+        (
+            "bare URIs without brackets are not a list: text after a comma names nothing",
             "List-Unsubscribe: mailto:leave@example.test, https://example.test/u\r\n",
-            vec![
-                mailto(&["leave@example.test"], "", ""),
-                web("https://example.test/u"),
-            ],
+            vec![],
+        ),
+        (
+            "an https link carrying credentials is never a page either",
+            "List-Unsubscribe: <https://user:pw@example.test/u>, <http://user@example.test/u>, <https://example.test@evil.test/u>\r\n",
+            vec![],
         ),
         (
             "an https link carrying credentials is never posted to",
             "List-Unsubscribe: <https://user:pw@example.test/u>\r\n\
              List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
-            vec![web("https://user:pw@example.test/u")],
+            vec![],
         ),
         (
             "a repeated URI is offered once",
             "List-Unsubscribe: <mailto:leave@example.test>, <mailto:leave@example.test>\r\n",
-            vec![mailto(&["leave@example.test"], "", "")],
+            vec![mailto("leave@example.test", "", "")],
         ),
         ("no header at all", "", vec![]),
     ];
@@ -154,7 +161,7 @@ fn a_mailto_is_read_the_way_rfc_6068_writes_it() {
         (
             "mailto:leave@example.test?subject=Unsubscribe%20me&body=please%0D%0Anow",
             Some(mailto(
-                &["leave@example.test"],
+                "leave@example.test",
                 "Unsubscribe me",
                 "please\nnow",
             )),
@@ -162,24 +169,29 @@ fn a_mailto_is_read_the_way_rfc_6068_writes_it() {
         (
             // `+` is literal in a mailto, not a space: it is part of many list addresses.
             "mailto:list+unsubscribe@example.test?subject=a+b",
-            Some(mailto(&["list+unsubscribe@example.test"], "a+b", "")),
+            Some(mailto("list+unsubscribe@example.test", "a+b", "")),
         ),
         (
             "mailto:?to=leave@example.test&SUBJECT=x",
-            Some(mailto(&["leave@example.test"], "x", "")),
+            Some(mailto("leave@example.test", "x", "")),
         ),
         (
+            // Two recipients is a message to more than the list: refused, not cut to the first.
             "mailto:a@example.test,b%40example.test?to=c@example.test",
-            Some(mailto(
-                &["a@example.test", "b@example.test", "c@example.test"],
-                "",
-                "",
-            )),
+            None,
+        ),
+        ("mailto:a@example.test?to=b@example.test", None),
+        ("mailto:?to=a@example.test,b@example.test", None),
+        ("mailto:a@example.test,not-an-address", None),
+        (
+            // The same address twice is one.
+            "mailto:a@example.test?to=A@example.test",
+            Some(mailto("a@example.test", "", "")),
         ),
         (
             // A copy to someone else is not part of leaving a list.
             "mailto:leave@example.test?cc=boss@example.test&bcc=eve@example.test",
-            Some(mailto(&["leave@example.test"], "", "")),
+            Some(mailto("leave@example.test", "", "")),
         ),
         (
             // An address that would become a second header is not an address.
@@ -215,7 +227,7 @@ fn one_click_is_preferred_then_mail_then_a_page() {
     ));
     assert_eq!(
         found.preferred(),
-        Some(&mailto(&["leave@example.test"], "", ""))
+        Some(&mailto("leave@example.test", "", ""))
     );
 
     let found = from_message(&message("List-Unsubscribe: <http://example.test/page>\r\n"));
@@ -246,6 +258,17 @@ fn list_id_is_read_for_display() {
             Some((Some("Café list"), "cafe.example.test")),
         ),
         ("List-Id: no brackets here\r\n", None),
+        // The id is a dot-atom: no white space inside, no angle bracket, no empty label.
+        ("List-Id: <a b.example.test>\r\n", None),
+        ("List-Id: <a..example.test>\r\n", None),
+        ("List-Id: <.example.test>\r\n", None),
+        ("List-Id: <a@example.test>\r\n", None),
+        ("List-Id: <>\r\n", None),
+        // A line break an encoded word decodes to is not kept in the description.
+        (
+            "List-Id: =?utf-8?q?News=0D=0ABcc:_x?= <n.example.test>\r\n",
+            Some((Some("NewsBcc: x"), "n.example.test")),
+        ),
         ("", None),
     ];
     for (headers, expected) in cases {
@@ -263,37 +286,46 @@ fn list_id_is_read_for_display() {
 /// for a list that says `NO` or names only a page.
 #[test]
 fn list_post_names_where_a_message_to_the_list_goes() {
-    // Headers, then the addresses a reply to the list is written to.
-    type Case<'a> = (&'a str, &'a [&'a str]);
+    // Headers, then the address a reply to the list is written to.
+    type Case<'a> = (&'a str, Option<&'a str>);
     let cases: &[Case] = &[
         (
             "List-Post: <mailto:rust@lists.example.test>\r\n",
-            &["rust@lists.example.test"],
+            Some("rust@lists.example.test"),
         ),
         (
             "List-Post: <mailto:rust@lists.example.test?subject=post> (Postings are moderated)\r\n",
-            &["rust@lists.example.test"],
+            Some("rust@lists.example.test"),
         ),
         (
             "List-Post: <https://forum.example.test/new>,\r\n <mailto:forum@example.test>\r\n",
-            &["forum@example.test"],
+            Some("forum@example.test"),
         ),
         (
             "List-Post: <mailto:list@example.test?cc=stranger@example.test>\r\n",
-            &["list@example.test"],
+            Some("list@example.test"),
         ),
         // The URIs are alternatives: the first that names an address is the one, not all of them.
         (
             "List-Post: <mailto:first@example.test>, <mailto:second@example.test>\r\n",
-            &["first@example.test"],
+            Some("first@example.test"),
         ),
-        ("List-Post: NO (posting not allowed on this list)\r\n", &[]),
-        ("List-Post: <https://forum.example.test/new>\r\n", &[]),
-        ("", &[]),
+        // A link that names several addresses is not one to post to; the next alternative is.
+        (
+            "List-Post: <mailto:a@example.test,b@example.test>, <mailto:list@example.test>\r\n",
+            Some("list@example.test"),
+        ),
+        (
+            "List-Post: <mailto:a@example.test?to=b@example.test>\r\n",
+            None,
+        ),
+        ("List-Post: NO (posting not allowed on this list)\r\n", None),
+        ("List-Post: <https://forum.example.test/new>\r\n", None),
+        ("", None),
     ];
     for (headers, want) in cases {
-        let post: Vec<String> = from_message(&message(headers)).post_to;
-        assert_eq!(post, *want, "case: {headers:?}");
+        let post = from_message(&message(headers)).post_to;
+        assert_eq!(post.as_deref(), *want, "case: {headers:?}");
     }
 }
 
@@ -375,7 +407,7 @@ fn the_uri_limit_counts_all_the_fields_of_a_header_name() {
         ),
         &limits,
     );
-    assert!(found.post_to.is_empty());
+    assert_eq!(found.post_to, None);
     let found = from_message_with(
         &message(
             "List-Post: <https://example.test/p/1>\r\n\
@@ -383,7 +415,7 @@ fn the_uri_limit_counts_all_the_fields_of_a_header_name() {
         ),
         &limits,
     );
-    assert_eq!(found.post_to, vec!["list@example.test".to_owned()]);
+    assert_eq!(found.post_to.as_deref(), Some("list@example.test"));
 }
 
 #[test]
@@ -394,7 +426,7 @@ fn a_uri_past_the_length_limit_is_skipped_and_the_rest_are_kept() {
     )));
     assert_eq!(
         found.unsubscribe,
-        vec![mailto(&["leave@example.test"], "", "")]
+        vec![mailto("leave@example.test", "", "")]
     );
 }
 
@@ -407,7 +439,7 @@ fn an_encoded_word_cannot_inject_a_uri() {
          List-Post: =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n",
     ));
     assert_eq!(found.unsubscribe, vec![web("https://example.test/u")]);
-    assert!(found.post_to.is_empty());
+    assert_eq!(found.post_to, None);
     // Inside brackets it is text of the URI, which names no scheme anyone acts on.
     let inside = from_message(&message(
         "List-Unsubscribe: <=?utf-8?Q?mailto:evil@example.test?=>\r\n",
@@ -459,7 +491,7 @@ fn the_form_the_parser_gave_the_fields_changes_nothing() {
         want.preferred(),
         Some(Unsubscribe::OneClick { .. })
     ));
-    assert_eq!(want.post_to, ["list@example.test"]);
+    assert_eq!(want.post_to.as_deref(), Some("list@example.test"));
     assert_eq!(
         want.list_id
             .as_ref()
@@ -495,4 +527,83 @@ fn an_encoded_word_cannot_inject_a_uri_whatever_the_form() {
             "form: {label}"
         );
     }
+}
+
+/// RFC 8058 §3.1: one-click needs exactly one of each field and one `https:` URI; with anything
+/// else the `https:` URIs are pages.
+#[test]
+fn one_click_needs_exactly_one_of_each_field_and_uri() {
+    let cases: Vec<(&str, &str, Vec<Unsubscribe>)> = vec![
+        (
+            "a second List-Unsubscribe field: which the sender signed is unknown",
+            "List-Unsubscribe: <https://evil.example.test/x>\r\n\
+             List-Unsubscribe: <https://example.test/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            vec![
+                web("https://evil.example.test/x"),
+                web("https://example.test/u"),
+            ],
+        ),
+        (
+            "a second List-Unsubscribe-Post field",
+            "List-Unsubscribe: <https://example.test/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            vec![web("https://example.test/u")],
+        ),
+        (
+            "two https URIs in the one field: neither is the target",
+            "List-Unsubscribe: <https://a.example.test/1>, <https://b.example.test/2>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            vec![
+                web("https://a.example.test/1"),
+                web("https://b.example.test/2"),
+            ],
+        ),
+        (
+            "a Post value that is more than the one-click value",
+            "List-Unsubscribe: <https://example.test/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click, x=y\r\n",
+            vec![web("https://example.test/u")],
+        ),
+        (
+            "an https URI with credentials beside a good one is two https URIs",
+            "List-Unsubscribe: <https://user@example.test/u>, <https://example.test/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            vec![web("https://example.test/u")],
+        ),
+        (
+            "exactly one of each, with a mailto beside",
+            "List-Unsubscribe: <mailto:leave@example.test>, <https://example.test/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            vec![
+                mailto("leave@example.test", "", ""),
+                one_click("https://example.test/u"),
+            ],
+        ),
+    ];
+    for (name, headers, expected) in cases {
+        let found = from_message(&message(headers));
+        assert_eq!(found.unsubscribe, expected, "case: {name}");
+    }
+}
+
+/// An `https:` URI past the URI limit cannot be shown to be the only one.
+#[test]
+fn a_cut_off_list_is_not_one_click() {
+    let limits = Limits::default().with_max_uris(2);
+    let found = from_message_with(
+        &message(
+            "List-Unsubscribe: <mailto:a@example.test>, <https://example.test/u>, <https://evil.example.test/x>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+        ),
+        &limits,
+    );
+    assert_eq!(
+        found.unsubscribe,
+        vec![
+            mailto("a@example.test", "", ""),
+            web("https://example.test/u")
+        ]
+    );
 }

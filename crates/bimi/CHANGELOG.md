@@ -12,8 +12,9 @@ The first release.
 
 ### Added
 
-- BIMI assertion records (`v=BIMI1`, `l=`, `a=`) and DMARC policy records (RFC 7489 §6.3), with record selection that treats none or several as no record.
-- `enforced`: whether a domain's DMARC policy is strict enough for a logo, at the organizational and the author domain.
+- BIMI assertion records (`v=BIMI1`, `l=`, `a=`; an empty `l=` is a declination) with `BimiUrl` for their URLs, and DMARC policy records (RFC 7489 §6.3), with record selection that says absent, ambiguous, invalid or a record (`Selection`).
+- `enforced`: whether a domain's DMARC policy is strict enough for a logo, at the organizational and the author domain; a subdomain with several or a broken record of its own does not inherit, and a record with a malformed `sp` or `pct` earns none.
+- Errors that carry no text from the record: `ErrorKind` is `Copy`.
 - `Limits` on record and URL length and record count; no I/O, no panics on any input.
 
 [Unreleased]: https://github.com/Bardo-DE/email-rs/compare/bimi-v0.1.0...HEAD

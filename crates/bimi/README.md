@@ -31,22 +31,25 @@ fn main() {
     // (a record DNS split into 255-byte character-strings is concatenated first).
     let bimi_txts = ["v=BIMI1; l=https://brand.example/logo.svg; a=https://brand.example/vmc.pem"];
     let record = BimiRecord::select(bimi_txts, &limits)
-        .expect("one BIMI record")
-        .expect("a usable one");
-    assert_eq!(record.location.unwrap().to_string(), "https://brand.example/logo.svg");
+        .into_record()
+        .expect("one usable BIMI record");
+    assert_eq!(record.location.unwrap().as_str(), "https://brand.example/logo.svg");
 
     let dmarc_txts = ["v=spf1 -all", "v=DMARC1; p=reject; rua=mailto:d@brand.example"];
     let dmarc = DmarcRecord::select(dmarc_txts, &limits)
-        .expect("one DMARC record")
-        .expect("a policy");
+        .into_record()
+        .expect("one DMARC record with a policy");
     assert_eq!(dmarc.policy, DmarcPolicy::Reject);
     assert!(enforced(AuthorDomain::Organizational(Some(&dmarc))));
 }
 ```
 
 A logo needs `p=reject`, or `p=quarantine` with `pct=100`, for the author domain and for the
-organizational domain. That the message passed DMARC is for you to establish from its
-authentication results. Checking the Verified Mark Certificate at the `a=` URL is in the `vmc`
+organizational domain; a record with a malformed `sp` or `pct`, or a subdomain with several or a
+broken record of its own, earns none. `select` says absent, ambiguous, invalid or a record, and a
+`v=BIMI1; l=;` declination is a record that says no logo. The logo URL was written by the domain
+owner: refuse private and loopback addresses when you fetch it. That the message passed DMARC is
+for you to establish from its authentication results. Checking the Verified Mark Certificate at the `a=` URL is in the `vmc`
 feature of [`email-crypto`](https://docs.rs/email-crypto).
 
 ## Features

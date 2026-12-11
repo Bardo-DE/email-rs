@@ -42,8 +42,9 @@ impl Limits {
     }
 
     /// The most TXT strings [`BimiRecord::select`](crate::BimiRecord::select) and
-    /// [`DmarcRecord::select`](crate::DmarcRecord::select) look at. A name with more is read as
-    /// having no record: the draft has several records mean none. Default 64.
+    /// [`DmarcRecord::select`](crate::DmarcRecord::select) look at. A name with more is
+    /// [`Selection::Ambiguous`](crate::Selection::Ambiguous): the draft has several records mean
+    /// none. Default 64.
     #[must_use]
     pub fn max_records(&self) -> usize {
         self.max_records

@@ -14,8 +14,8 @@ keywords = ["email", "bimi", "dmarc", "brand", "dns"]
 categories = ["email", "parser-implementations"]
 
 [dependencies]
-# A public dependency: re-exported as `bimi::http`. The type of the `l=` and `a=` URLs
-# (`BimiRecord::location`, `BimiRecord::evidence`).
+# A public dependency: re-exported as `bimi::http`. `BimiUrl::as_uri` gives an `http::Uri`, the
+# type an HTTP client takes; the `l=` and `a=` URLs are checked with it.
 http.workspace = true
 thiserror.workspace = true
 

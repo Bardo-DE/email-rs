@@ -16,9 +16,11 @@
 //!   stranger. The crate denies `unwrap`, `expect`, `panic!` and slice indexing outside tests.
 //! - **Bounded work.** [`Limits`] bounds what is read (see "Untrusted input" below). Where a
 //!   bound is hit, a reader stops or refuses; none grows with a hostile header.
-//! - **Refuses rather than guesses.** A URI that is not `https:` is not a one-click target. A
-//!   `mailto:` address that could write a second header is dropped. An `Authentication-Results`
-//!   field nobody trusted is not read at all.
+//! - **Refuses rather than guesses.** A URI that is not `https:` is not a one-click target, and
+//!   neither is one when the message could mean two (a second `List-Unsubscribe` field, a second
+//!   `https:` URI). A `mailto:` address that could write a second header is dropped, and a list
+//!   `mailto:` that names more than one address is refused. An `Authentication-Results` field
+//!   nobody trusted is not read at all, and two results of one method that disagree are none.
 //! - **One parse, read as written.** The caller parses the message once with [`mail_parser`]
 //!   (re-exported here) and hands the readers its [`Headers`](mail_parser::Headers) or
 //!   [`MessageRef`](mail_parser::MessageRef). A reader does not use the parser's decoded value
@@ -120,12 +122,12 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! | --- | --- | --- |
-//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §2.2, §2.5, §2.7 | Reads one `Authentication-Results` field: authserv-id, `authres-version` (only 1), the SPF, DKIM and DMARC results and the domain each was about, result words (with SPF's older `hardfail`). Comments and folding are removed first. | partial: other methods and properties (`reason`, `policy.*`, ...) are skipped |
-//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §5, §7.1 | The trust rule: a field is read only when its authserv-id is one the caller names ([`Trusted`]); the topmost such field only. | implemented |
-//! | [RFC 7208](https://www.rfc-editor.org/rfc/rfc7208), [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376), [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489) | Only the results a server reports in `Authentication-Results`, and the DMARC alignment fact `header.from` against the `From` domain ([`AuthenticationResults::dmarc_passed_for`]). | partial: nothing is verified here |
-//! | [RFC 2369](https://www.rfc-editor.org/rfc/rfc2369) §3.2, §3.4 | `List-Unsubscribe` and `List-Post`: bracketed URI lists (and a bare comma-separated list), `mailto:`, `https:`, `http:`; `NO` for `List-Post`. | partial: `List-Help`, `-Subscribe`, `-Owner`, `-Archive` are not read |
-//! | [RFC 2919](https://www.rfc-editor.org/rfc/rfc2919) §2 | `List-Id`: description (RFC 2047 decoded) and id. | implemented |
-//! | [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058) §3 | One-click unsubscribe is offered when `List-Unsubscribe-Post: List-Unsubscribe=One-Click` is present and an `https:` URI is. Sending the `POST` is the caller's. | implemented (the reading side) |
+//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §2.2, §2.5, §2.7 | Reads one `Authentication-Results` field: authserv-id (a host name of LDH labels), `authres-version` (only 1), the SPF, DKIM and DMARC results and the domain each was about, result words (with SPF's older `hardfail`). Comments and folding are removed first; white space around `=` is accepted after the method only, not in `ptype.property=value`. Two SPF or two DMARC results that differ are none. | partial: other methods and properties (`reason`, `policy.*`, ...) are skipped |
+//! | [RFC 8601](https://www.rfc-editor.org/rfc/rfc8601) §5, §7.1 | The trust rule: a field is read only when its authserv-id is one the caller names ([`Trusted`]), as a domain or exactly; the topmost such field only. [`Trusted::Unverified`] reads the topmost field with nothing verified, and the result says so ([`AuthenticationResults::basis`]). | implemented |
+//! | [RFC 7208](https://www.rfc-editor.org/rfc/rfc7208), [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376), [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489) | Only the results a server reports in `Authentication-Results`, and the DMARC alignment fact `header.from` against the `From` domain ([`AuthenticationResults::dmarc_passed_for`], [`AuthenticationResults::dmarc_passes`]); no single `From` means no domain. | partial: nothing is verified here |
+//! | [RFC 2369](https://www.rfc-editor.org/rfc/rfc2369) §3.2, §3.4 | `List-Unsubscribe` and `List-Post`: bracketed URI lists (and one bare URI), `mailto:` with exactly one address ([`ListMailto`]), `https:`, `http:` (no credentials); `NO` for `List-Post`. | partial: `List-Help`, `-Subscribe`, `-Owner`, `-Archive` are not read |
+//! | [RFC 2919](https://www.rfc-editor.org/rfc/rfc2919) §2 | `List-Id`: description (RFC 2047 decoded, controls removed) and id (a dot-atom). | implemented |
+//! | [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058) §3.1, §3.2 | One-click unsubscribe is offered only when there is exactly one `List-Unsubscribe` field with exactly one `https:` URI and exactly one `List-Unsubscribe-Post` field whose value is exactly `List-Unsubscribe=One-Click`; otherwise the URIs are pages. Sending the `POST` (no cookies, no redirects, no credentials), and checking that a valid DKIM signature covers both fields first, are the caller's. | implemented (the reading side) |
 //! | [RFC 8098](https://www.rfc-editor.org/rfc/rfc8098) §2, §2.1, §3 | `Disposition-Notification-To` addresses, the comparison with `Return-Path`, no request for a disposition notification itself. | partial: the request only, no receipt is built or answered |
 //! | [RFC 6068](https://www.rfc-editor.org/rfc/rfc6068) §2, §3, §7 | `mailto:` URIs: path and `to`, `cc`, `bcc`, `subject`, `body`; percent-decoding. | partial: every other header field is dropped on purpose |
 //! | [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322) §2.2.3, §3.2.2, §3.6.1, §3.6.6 | Folding and comments; `Date` and `Resent-Date` rewriting in [`date::replace`]. | implemented, for those rules only |
@@ -138,13 +140,23 @@
 //!   does not look up DNS or check a signature, and an `Authentication-Results` field nobody
 //!   trusted is ignored.
 //! - **Making the HTTPS request of a one-click unsubscribe, or fetching a page.** Belongs to the
-//!   caller. A program that `POST`s to a sender's URL should refuse private and loopback
-//!   addresses itself, since the URL came from a stranger.
+//!   caller. A program that `POST`s to a sender's URL should refuse private, loopback and
+//!   link-local addresses itself, since the URL came from a stranger, and (RFC 8058 §3.2) send
+//!   no cookies or credentials and follow no redirects.
+//! - **Checking that a DKIM signature covers `List-Unsubscribe` and `List-Unsubscribe-Post`.**
+//!   RFC 8058 §3.1 and §3.2 make that the condition for the `POST`; it needs the signature, which
+//!   this crate does not read. [`AuthenticationResults`] only says what the server reported.
+//! - **The `BIMI-Selector` header.** Not read here; the `bimi` crate takes the TXT strings of
+//!   whichever selector name the caller looked up.
 //! - **Sending a message-disposition notification, or answering one.** RFC 8098 §3 says a
 //!   disposition notification is never answered; the crate reports no request for one, and sends
 //!   nothing.
-//! - **Setting `cc`/`bcc` from an unsubscribe or list-post `mailto:`.** They are dropped: leaving
-//!   a list is a message to the list's software.
+//! - **Setting `cc`/`bcc`, or a second recipient, from an unsubscribe or list-post `mailto:`.**
+//!   `cc` and `bcc` are dropped, and a link naming more than one address is refused: leaving a
+//!   list is a message to the list's software.
+//! - **Making a `mailto:` link's text safe to show.** A subject or body may hold bidirectional
+//!   control characters; they are kept as written, and a program that displays them isolates or
+//!   strips them. The fragment of a `mailto:` (RFC 6068 has none) is dropped.
 //! - **Header fields of a `mailto:` link other than `to`, `cc`, `bcc`, `subject` and `body`.** A
 //!   link written by a stranger must not set `From`, `In-Reply-To` or a file to attach.
 //! - **Decoding a MIME part's body.** This crate is about the header block only.
@@ -160,7 +172,7 @@
 //! | Limit | Default | Bounds | When hit |
 //! | --- | --- | --- | --- |
 //! | [`max_headers`](Limits::max_headers) | 1 MiB | header bytes [`decode_headers`] repairs | the block is cut at the last whole line within it; the rest is copied unrepaired. No error. |
-//! | [`max_uris`](Limits::max_uris) | 32 | URIs read from `List-Unsubscribe` and from `List-Post`, each counted over all its fields together | the rest are ignored. No error. |
+//! | [`max_uris`](Limits::max_uris) | 32 | URIs read from `List-Unsubscribe` and from `List-Post`, each counted over all its fields together | the rest are ignored, and a `List-Unsubscribe` cut off this way is never one-click (a hidden `https:` URI would make the target ambiguous). No error. |
 //! | [`max_uri`](Limits::max_uri) | 16 KiB | the length of a list URI, of a `mailto:` URI as written (scheme included), of an [`HttpsUrl`] | a list URI is skipped; [`MailtoUri::parse`] and [`HttpsUrl::parse`] return [`ErrorKind::LimitExceeded`] with [`Limit::Uri`]. |
 //! | [`max_recipients`](Limits::max_recipients) | 100 | `to`, `cc` and `bcc` of one `mailto:` together | [`ErrorKind::LimitExceeded`] with [`Limit::Recipients`]; in a list header the URI is dropped. |
 //! | [`max_auth_fields`](Limits::max_auth_fields) | 8 | `Authentication-Results` fields looked at, topmost first | later fields are not looked at, so a trusted field below them is not found: `None`. |
@@ -185,17 +197,31 @@
 //!
 //! # Defaults and why
 //!
-//! - **[`Trusted::Topmost`] reads the topmost field, whatever it names.** It is for a caller that
-//!   does not know its receiving provider. A receiving server prepends its field, so the topmost
-//!   is the nearest to the reader; a message that came straight from a sender who wrote the field
-//!   gets that sender's word. Use [`Trusted::authserv_ids`] when you can name the provider.
+//! - **[`Trusted::Unverified`] reads the topmost field, whatever it names, and verifies
+//!   nothing.** It is for a caller that does not know its receiving provider and only shows a
+//!   hint. A receiving server prepends its field, so the topmost is the nearest to the reader;
+//!   a message that came straight from a sender who wrote the field gets that sender's word.
+//!   [`AuthenticationResults::basis`] records it. Use [`Trusted::authserv_ids`] (the provider's
+//!   domains) or [`Trusted::exact_authserv_ids`] (its exact names) when you can name the
+//!   provider; an authserv-id that is no host name is never trusted.
+//! - **Two differing SPF results, or two differing DMARC results, in the trusted field are
+//!   none.** Which holds cannot be known, so the answer is never a pass. DKIM keeps every result
+//!   in `dkim_results`; its primary result is the first pass if there is one (several
+//!   signatures are normal), else the first.
 //! - **A read-receipt request to more than four addresses is no request.** The RFC sets no
 //!   bound; a request that names a crowd is a way to make one message mail many strangers.
 //!   [`Limits::with_max_notify_to`] changes it.
 //! - **One-click is `https:` only, with a host and no credentials.** RFC 8058 requires HTTPS and
 //!   forbids credentials in the request; a plain `http:` link is only ever a page.
-//! - **The first `https:` URI is the one-click target** when the message says one-click. A
-//!   second `https:` URI is a page (RFC 8058 §3.1 asks for exactly one target).
+//! - **One-click needs exactly one of everything.** One `List-Unsubscribe` field, one `https:`
+//!   URI in it (RFC 8058 §3.1 asks for exactly one target), one `List-Unsubscribe-Post` field
+//!   with exactly the one-click value. Anything else leaves the `https:` URIs as pages.
+//! - **A list `mailto:` names one address.** A link with several (in its path or in `to=`) is
+//!   refused, not cut to the first. A bare `List-Unsubscribe` without angle brackets is one URI,
+//!   not a comma-separated list.
+//! - **A message with two `From` fields, or a `From` of several mailboxes, has no `From`
+//!   domain**, so no DMARC pass is tied to it.
+//! - **`List-Id` with several fields reads the first**, and only a dot-atom id is an id.
 //! - **`mailto:` addresses are checked for injection, not deliverability.** A name with
 //!   whitespace, a control character or `< > , ;` is dropped, so it cannot become a second
 //!   header or recipient once written into a message.
@@ -209,6 +235,7 @@
 //! None. The crate has no cargo features. `mail_parser` (with `full_encoding`, without which
 //! multi-byte charsets in encoded words would decode as UTF-8 and be lost) and `http` are public
 //! dependencies, re-exported as [`mail_parser`] and [`http`].
+#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),
@@ -237,7 +264,7 @@ mod mailto;
 mod receipt;
 mod wire;
 
-pub use authres::{AuthResult, AuthenticationResults, Resinfo, Trusted};
+pub use authres::{AuthResult, AuthenticationResults, Resinfo, TrustBasis, Trusted};
 pub use charset::decode_headers;
 pub use error::{Error, ErrorKind, Limit, Result};
 /// The URL type of [`HttpsUrl`]: [`HttpsUrl::as_uri`] gives an [`http::Uri`], and `HttpsUrl`
@@ -250,5 +277,5 @@ pub use list::{ListHeaders, ListId, ONE_CLICK, Unsubscribe};
 /// version's [`MessageParser`](mail_parser::MessageParser), then hand its
 /// [`Headers`](mail_parser::Headers) or [`MessageRef`](mail_parser::MessageRef) to a reader.
 pub use mail_parser;
-pub use mailto::MailtoUri;
+pub use mailto::{ListMailto, MailtoUri};
 pub use receipt::{Mailbox, ReceiptRequest, ReturnPathCheck};

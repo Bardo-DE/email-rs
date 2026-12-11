@@ -7,10 +7,13 @@ use std::str::FromStr;
 
 /// An absolute `https:` URL with a host and no credentials in it.
 ///
-/// The only thing a one-click unsubscribe `POST` or a BIMI fetch should accept, so a plain
-/// `http:` target is a type error rather than a check someone can forget. Credentials are
+/// The only thing a one-click unsubscribe `POST` should accept, so a plain `http:` target is a
+/// type error rather than a check someone can forget. Credentials are
 /// refused because RFC 8058 forbids the request from carrying any, and a URL with `user:pass@`
 /// would make an HTTP client send them.
+///
+/// The sender wrote the URL: before a request, refuse hosts that resolve to private, loopback or
+/// link-local addresses, send no cookies or credentials and follow no redirects.
 ///
 /// Parsed as an [`http::Uri`], which is what an HTTP client takes: [`HttpsUrl::as_uri`] and
 /// `From<HttpsUrl> for Uri` give it. Two URLs are equal when their URIs are, which ignores the

@@ -6,6 +6,12 @@
 //! Only `to`, `cc`, `bcc`, `subject` and `body` are read. Every other header field a URI may
 //! carry is dropped, as RFC 6068 §3 and §7 advise: a link is written by a stranger, and headers
 //! such as `In-Reply-To`, `From` or anything naming a file are not the stranger's to set.
+//!
+//! What a link says is text a stranger wrote, shown to a person: a `subject` or `body` may hold
+//! bidirectional control characters (U+202A to U+202E, U+2066 to U+2069) that reorder what is
+//! displayed, and are kept as written. A program that puts them in front of a person should
+//! isolate or strip them. A `#` fragment is not part of a `mailto:` URI and is dropped, with
+//! everything after it.
 
 use crate::wire::{CR_BYTE, CRLF, LF, MAILTO};
 use crate::{Error, ErrorKind, Limit, Limits};
@@ -35,6 +41,59 @@ pub struct MailtoUri {
     pub subject: String,
     /// Line breaks as `\n`, whatever the URI encoded them as.
     pub body: String,
+}
+
+/// A `mailto:` that leaves a list, or writes to one: exactly one address, a subject and a body.
+///
+/// A list's software reads one message; a link that names several recipients (in its path or in
+/// `to=`) is asking the program to write to more than the list, and is refused for these uses,
+/// not cut down to its first address. `cc` and `bcc` are never part of it, as with any link that
+/// leaves a list.
+///
+/// ```
+/// use email_headers::mail_parser::MessageParser;
+/// use email_headers::{Limits, ListHeaders, Unsubscribe};
+///
+/// let raw = b"List-Unsubscribe: <mailto:leave@example.test?subject=bye>\r\n\r\nbody";
+/// let message = MessageParser::new().parse(raw).unwrap();
+/// let list = ListHeaders::from_headers(message.root().headers(), &Limits::default());
+/// let Some(Unsubscribe::Mailto(mail)) = list.preferred() else { panic!("a mailto") };
+/// assert_eq!(mail.address, "leave@example.test");
+/// assert_eq!(mail.subject, "bye");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct ListMailto {
+    /// The one addr-spec, with no name.
+    pub address: String,
+    /// One line: a line break in the URI becomes a space.
+    pub subject: String,
+    /// Line breaks as `\n`.
+    pub body: String,
+}
+
+impl ListMailto {
+    /// The part of a `mailto:` URI after the scheme, when it names exactly one address (the
+    /// same address written twice is one) and is otherwise readable under `limits`.
+    pub(crate) fn after_scheme(rest: &str, limits: &Limits) -> Option<ListMailto> {
+        let read = MailtoUri::after_scheme(rest, limits).ok()?;
+        Some(ListMailto {
+            address: sole_address(rest)?,
+            subject: read.subject,
+            body: read.body,
+        })
+    }
+}
+
+impl From<ListMailto> for MailtoUri {
+    fn from(mail: ListMailto) -> MailtoUri {
+        MailtoUri {
+            to: vec![mail.address],
+            subject: mail.subject,
+            body: mail.body,
+            ..MailtoUri::default()
+        }
+    }
 }
 
 impl FromStr for MailtoUri {
@@ -188,16 +247,37 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// A comma-separated, percent-encoded list of addr-specs, keeping only the plausible ones.
-fn recipients(encoded: &str) -> Vec<String> {
+/// A comma-separated, percent-encoded list of addr-specs, as written: decoded, trimmed, with
+/// the empty entries left out.
+fn entries(encoded: &str) -> impl Iterator<Item = String> {
     encoded
         .split(',')
-        .map(percent_decode)
-        .filter_map(|email| {
-            let email = email.trim();
-            plausible(email).then(|| email.to_owned())
-        })
-        .collect()
+        .map(|entry| percent_decode(entry).trim().to_owned())
+        .filter(|entry| !entry.is_empty())
+}
+
+/// A comma-separated, percent-encoded list of addr-specs, keeping only the plausible ones.
+fn recipients(encoded: &str) -> Vec<String> {
+    entries(encoded).filter(|email| plausible(email)).collect()
+}
+
+/// The one address every recipient entry of the URI after its scheme (the path, and each `to`
+/// field) says, when they all say the same plausible one, case aside. An entry that is not
+/// plausible counts: `a@x.test,b` names two things and is refused, not read as `a@x.test`.
+fn sole_address(rest: &str) -> Option<String> {
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut all = std::iter::once(path.to_owned())
+        .chain(
+            query
+                .split('&')
+                .filter_map(Field::read)
+                .filter(|field| field.kind == Kind::To)
+                .map(|field| field.value.to_owned()),
+        )
+        .flat_map(|encoded| entries(&encoded).collect::<Vec<_>>());
+    let first = all.next()?;
+    (plausible(&first) && all.all(|entry| entry.eq_ignore_ascii_case(&first))).then_some(first)
 }
 
 /// `local@domain`, both halves non-empty, nothing that would let it become a second header or
@@ -432,6 +512,28 @@ mod tests {
             MailtoUri::parse(&past, &limits).unwrap_err().kind(),
             ErrorKind::LimitExceeded(Limit::Uri)
         );
+    }
+
+    #[test]
+    fn a_list_mailto_names_exactly_one_address() {
+        let one = |rest: &str| sole_address(rest);
+        assert_eq!(one("a@example.test").as_deref(), Some("a@example.test"));
+        assert_eq!(
+            one("a@example.test?to=A@Example.test").as_deref(),
+            Some("a@example.test")
+        );
+        assert_eq!(one("?to=a@example.test").as_deref(), Some("a@example.test"));
+        for refused in [
+            "a@example.test,b@example.test",
+            "a@example.test?to=b@example.test",
+            "?to=a@example.test,b@example.test",
+            "a@example.test,not-an-address",
+            "a@example.test?cc=b@example.test&to=b@example.test",
+            "?subject=nobody",
+            "",
+        ] {
+            assert_eq!(one(refused), None, "case {refused}");
+        }
     }
 
     #[test]

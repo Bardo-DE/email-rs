@@ -20,13 +20,22 @@
 //! - with the receiving provider's domains known ([`Trusted::AuthservIds`]), the topmost field whose
 //!   authserv-id is one of them. A receiving server prepends its fields, so everything a sender
 //!   wrote lies below it, and one that claims the provider's name was removed on the way in (§5);
-//! - with nothing known ([`Trusted::Topmost`]), the topmost field, whatever it names.
+//! - with the provider's exact authserv-ids known ([`Trusted::ExactAuthservIds`]), the topmost
+//!   field whose authserv-id is one of them, with no name under them accepted;
+//! - with nothing known ([`Trusted::Unverified`]), the topmost field, whatever it names. That is
+//!   no verification at all: it believes whatever the topmost field claims, and
+//!   [`AuthenticationResults::basis`] says the result was read that way.
 //!
 //! Every other field is ignored whatever it says: a `dkim=pass` further down counts for nothing.
+//!
+//! An authserv-id is a host name: it must be dot-separated labels of letters, digits and hyphens
+//! (RFC 5890's LDH labels, at most 63 bytes each and 253 in all). A field whose authserv-id is
+//! anything else is not read, whatever the [`Trusted`] rule.
 
 use crate::wire::{CR_BYTE, LF_BYTE};
 use crate::{Error, ErrorKind, Limits};
 use mail_parser::{Header, HeaderForm, HeaderName, Headers};
+use std::fmt;
 use std::str::FromStr;
 
 /// The whole of a field that reports no result at all, after its authserv-id: nothing was
@@ -40,13 +49,35 @@ const NO_RESULTS: &str = "none";
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Trusted {
-    /// The provider that received the mail is not known, so only the topmost field is read.
-    Topmost,
+    /// The provider that received the mail is not known, so the topmost field is read and
+    /// believed: **nothing is verified**. The result is whatever the topmost field claims, which
+    /// came from the receiving server only if one wrote it and nobody wrote a field above it
+    /// (the message came from a sender who wrote the field, or through a relay that did not
+    /// strip one). Use it only to display a hint, never to decide anything that a forged
+    /// `dmarc=pass` could unlock; [`AuthenticationResults::basis`] records that it was used.
+    Unverified,
     /// The receiving provider's domains: an authserv-id is theirs when it is one of these or a
     /// name under one of them, compared by whole labels and without regard to case
     /// (`mx.example.com` is under `example.com`; `evil-example.com` is not). Build it with
     /// [`Trusted::authserv_ids`].
     AuthservIds(Vec<String>),
+    /// The receiving provider's authserv-ids exactly: an authserv-id is theirs only when it is
+    /// one of these, without regard to case. Nothing under them is accepted, which is what to
+    /// use when the provider's servers write one known name and others may be named under its
+    /// domain. Build it with [`Trusted::exact_authserv_ids`].
+    ExactAuthservIds(Vec<String>),
+}
+
+/// Why the results of a field were believed: what [`Trusted`] rule picked it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TrustBasis {
+    /// [`Trusted::Unverified`]: the topmost field, whatever it named. Not verified.
+    #[default]
+    Unverified,
+    /// [`Trusted::AuthservIds`] or [`Trusted::ExactAuthservIds`]: a field whose authserv-id is
+    /// the receiving provider's.
+    AuthservId,
 }
 
 impl Trusted {
@@ -67,19 +98,59 @@ impl Trusted {
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
-        Trusted::AuthservIds(
-            domains
-                .into_iter()
-                .map(|domain| {
-                    domain
-                        .as_ref()
-                        .trim()
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase()
-                })
-                .collect(),
-        )
+        Trusted::AuthservIds(names(domains))
     }
+
+    /// Trust the `Authentication-Results` fields whose authserv-id is exactly one of these (the
+    /// receiving provider's), each lower-cased and without a trailing dot. An empty list trusts
+    /// no field.
+    ///
+    /// ```
+    /// use email_headers::Trusted;
+    ///
+    /// assert_eq!(
+    ///     Trusted::exact_authserv_ids(["MX.Example.com."]),
+    ///     Trusted::ExactAuthservIds(vec!["mx.example.com".to_owned()])
+    /// );
+    /// ```
+    #[must_use]
+    pub fn exact_authserv_ids<I>(ids: I) -> Trusted
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        Trusted::ExactAuthservIds(names(ids))
+    }
+
+    /// Whether this rule believes a field whose authserv-id is `id` (lower case).
+    fn believes(&self, id: &str) -> bool {
+        match self {
+            Trusted::Unverified => true,
+            Trusted::AuthservIds(domains) => domains
+                .iter()
+                .any(|domain| under(id, &domain.to_ascii_lowercase())),
+            Trusted::ExactAuthservIds(ids) => ids
+                .iter()
+                .any(|known| known.trim_end_matches('.').eq_ignore_ascii_case(id)),
+        }
+    }
+}
+
+/// `names`, each trimmed, without a trailing dot and lower case.
+fn names<I>(names: I) -> Vec<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    names
+        .into_iter()
+        .map(|name| {
+            name.as_ref()
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .collect()
 }
 
 /// What one method came to, in [RFC 8601's result words](https://www.rfc-editor.org/rfc/rfc8601#section-2.7).
@@ -121,6 +192,25 @@ impl AuthResult {
         ("permerror", AuthResult::PermError),
         ("policy", AuthResult::Policy),
     ];
+}
+
+impl AuthResult {
+    /// The word RFC 8601 §2.7 writes it as, lower case (`fail` for [`AuthResult::Fail`], not
+    /// `hardfail`); `unknown` for [`AuthResult::Unknown`], which is no word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        AuthResult::WORDS
+            .iter()
+            .find_map(|&(text, result)| (result == self).then_some(text))
+            .unwrap_or("unknown")
+    }
+}
+
+impl fmt::Display for AuthResult {
+    /// The word it is written as: see [`AuthResult::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl FromStr for AuthResult {
@@ -183,22 +273,32 @@ impl Resinfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AuthenticationResults {
+    /// Which [`Trusted`] rule picked the field: [`TrustBasis::Unverified`] means nothing was
+    /// verified and the results are whatever the topmost field claimed.
+    pub basis: TrustBasis,
     /// Who wrote it: the field's authserv-id, lower case. `None` when the field starts with a
-    /// result rather than a name, which only [`Trusted::Topmost`] accepts.
+    /// result rather than a name, which only [`Trusted::Unverified`] accepts.
     pub authserv_id: Option<String>,
-    /// SPF (RFC 7208).
+    /// SPF (RFC 7208). `None` when the field has no SPF result, and also when it has two that
+    /// differ: which one holds cannot be known, so neither is reported.
     pub spf: Option<Resinfo>,
-    /// With several signatures, a passing one if there is one, else the first: the one to name.
+    /// With several signatures (which is normal: a mailing service signs beside the sender), a
+    /// passing one if there is one, else the first: the one to name. A DKIM pass says nothing
+    /// about whose domain signed; read [`Self::dkim_results`] for that.
     pub dkim: Option<Resinfo>,
     /// Every DKIM result the field gives, in its order. Whether a pass vouches for the sender
     /// depends on whose domain signed, which [`Self::dkim`] alone cannot say when a mailing
     /// service signed as itself beside the sender's own signature.
     pub dkim_results: Vec<Resinfo>,
-    /// DMARC (RFC 7489).
+    /// DMARC (RFC 7489). `None` when the field has no DMARC result, and also when it has two
+    /// that differ (a result and a different result, or the same result about two domains):
+    /// ambiguous is not a pass.
     pub dmarc: Option<Resinfo>,
     /// The domain of the message's `From`, lower case, from the same bytes the field was read
     /// in: what a result's domain must match (DMARC's alignment, RFC 7489 §3.1) to speak for the
-    /// sender shown. `None` when `From` is missing or names more than one address.
+    /// sender shown. `None` when `From` is missing, when the message has more than one `From`
+    /// field, or when the one names more than one address: which sender is shown cannot be
+    /// known.
     pub from_domain: Option<String>,
 }
 
@@ -238,19 +338,19 @@ impl AuthenticationResults {
         limits: &Limits,
     ) -> Option<AuthenticationResults> {
         // In the order they appear: the topmost is the first.
-        let field = headers
+        let mut fields = headers
             .all(HeaderName::AuthenticationResults)
             .take(limits.max_auth_fields())
-            .map(|header: Header<'_>| unfold(&String::from_utf8_lossy(header.raw_value())))
-            .find(|field| match trusted {
-                Trusted::Topmost => true,
-                Trusted::AuthservIds(domains) => authserv_id(field).is_some_and(|id| {
-                    domains
-                        .iter()
-                        .any(|domain| under(&id, &domain.to_ascii_lowercase()))
-                }),
-            })?;
+            .map(|header: Header<'_>| unfold(&String::from_utf8_lossy(header.raw_value())));
+        let (field, basis) = match trusted {
+            Trusted::Unverified => (fields.next()?, TrustBasis::Unverified),
+            Trusted::AuthservIds(_) | Trusted::ExactAuthservIds(_) => (
+                fields.find(|field| authserv_id(field).is_some_and(|id| trusted.believes(&id)))?,
+                TrustBasis::AuthservId,
+            ),
+        };
         results(&field).map(|out| AuthenticationResults {
+            basis,
             from_domain: from_domain(headers),
             ..out
         })
@@ -280,13 +380,41 @@ impl AuthenticationResults {
                     .is_some_and(|d| d.trim_end_matches('.').eq_ignore_ascii_case(from_domain))
         })
     }
+
+    /// Whether DMARC passed for the domain of the `From` this was read with
+    /// ([`Self::from_domain`]): [`Self::dmarc_passed_for`] on the stored domain. `false` when
+    /// the message had no single `From` to name a domain.
+    ///
+    /// Like every result here it is only as good as [`Self::basis`]: under
+    /// [`TrustBasis::Unverified`] it is a claim, not a verification.
+    ///
+    /// ```
+    /// use email_headers::mail_parser::MessageParser;
+    /// use email_headers::{AuthenticationResults, Limits, Trusted};
+    ///
+    /// let raw = b"Authentication-Results: mx.example.test; dmarc=pass header.from=a.test\r\n\
+    ///             From: x@a.test\r\n\r\n";
+    /// let message = MessageParser::new().parse(raw).unwrap();
+    /// let trusted = Trusted::authserv_ids(["example.test"]);
+    /// let results =
+    ///     AuthenticationResults::from_headers(message.root().headers(), &trusted, &Limits::default())
+    ///         .unwrap();
+    /// assert!(results.dmarc_passes());
+    /// ```
+    #[must_use]
+    pub fn dmarc_passes(&self) -> bool {
+        self.from_domain
+            .as_deref()
+            .is_some_and(|domain| self.dmarc_passed_for(domain))
+    }
 }
 
-/// The domain of the one address in the last `From`, read from its raw bytes.
+/// The domain of the one address in the one `From`, read from its raw bytes. `None` when there
+/// is no `From`, more than one, or the one names several addresses.
 fn from_domain(headers: Headers<'_>) -> Option<String> {
-    let parsed = headers
-        .get(HeaderName::From)?
-        .parse_as(HeaderForm::Addresses);
+    let mut froms = headers.all(HeaderName::From);
+    let only = froms.next().filter(|_| froms.next().is_none())?;
+    let parsed = only.parse_as(HeaderForm::Addresses);
     let list = parsed.value().as_address()?;
     if list.mailboxes().count() != 1 {
         return None;
@@ -310,33 +438,83 @@ fn unfold(value: &str) -> String {
     value.replace([char::from(CR_BYTE), char::from(LF_BYTE), '\t'], " ")
 }
 
-/// The field's authserv-id, lower case, or `None` when it has none: it opens with a result.
+/// What the first part of a field is.
+enum Head {
+    /// A result: the field has no authserv-id.
+    Result,
+    /// An authserv-id, lower case, with a version of 1 or none after it.
+    Id(String),
+    /// Not a part this reader understands: an authserv-id that is not a host name, or an
+    /// authres-version other than 1 (RFC 8601 §2.2 has a reader ignore a version it does not
+    /// know).
+    Unreadable,
+}
+
+/// What `head`, the first `;`-part of a field, is.
+fn read_head(head: &str) -> Head {
+    if equals_outside_quotes(head) {
+        return Head::Result;
+    }
+    let mut words = head.split_whitespace();
+    let Some(first) = words.next() else {
+        return Head::Unreadable;
+    };
+    let id = unquote(first).to_ascii_lowercase();
+    if words.next().is_some_and(|version| version != "1") || !ldh_name(&id) {
+        Head::Unreadable
+    } else {
+        Head::Id(id)
+    }
+}
+
+/// Whether `text` has a `=` outside quoted strings.
+fn equals_outside_quotes(text: &str) -> bool {
+    text.chars()
+        .scan(Quote::Out, |quote, c| {
+            let before = *quote;
+            *quote = before.after(c);
+            Some(before == Quote::Out && c == '=')
+        })
+        .any(|equals| equals)
+}
+
+/// Whether `name` is a host name of LDH labels: dot-separated, each 1 to 63 letters, digits or
+/// hyphens, not starting or ending with a hyphen, 253 bytes at most.
+fn ldh_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// The field's authserv-id, lower case, or `None` when it has none (it opens with a result) or
+/// it is not a host name.
 fn authserv_id(field: &str) -> Option<String> {
-    let bare = tighten(&strip_comments(field));
-    let word = split_outside_quotes(&bare, ';')
-        .first()
-        .copied()?
-        .split_whitespace()
-        .next()?;
-    (!word.contains('=')).then(|| unquote(word).to_ascii_lowercase())
+    let bare = strip_comments(field);
+    let parts = split_outside_quotes(&bare, ';');
+    match read_head(parts.first()?) {
+        Head::Id(id) => Some(id),
+        Head::Result | Head::Unreadable => None,
+    }
 }
 
 /// Read one field. `None` when it is not a field this reader understands: an authres-version
-/// other than 1 (§2.2 has a reader ignore a version it does not know), or nothing parseable.
+/// other than 1, an authserv-id that is no host name, or nothing parseable.
 fn results(field: &str) -> Option<AuthenticationResults> {
-    let bare = tighten(&strip_comments(field));
+    let bare = strip_comments(field);
     let parts = split_outside_quotes(&bare, ';');
     let (head, rest) = parts.split_first()?;
-    let mut words = head.split_whitespace();
-    let first = words.next()?;
-    // With no authserv-id the first part is already a result; with one, a version after it must
-    // be 1.
-    let (authserv_id, leading) = if first.contains('=') {
-        (None, Some(*head))
-    } else if words.next().is_some_and(|version| version.trim() != "1") {
-        return None;
-    } else {
-        (Some(unquote(first).to_ascii_lowercase()), None)
+    // With no authserv-id the first part is already a result.
+    let (authserv_id, leading) = match read_head(head) {
+        Head::Result => (None, Some(*head)),
+        Head::Id(id) => (Some(id), None),
+        Head::Unreadable => return None,
     };
     let infos: Vec<(Method, Resinfo)> = leading
         .into_iter()
@@ -354,13 +532,21 @@ fn results(field: &str) -> Option<AuthenticationResults> {
             .map(|(_, check)| check.clone())
     };
     Some(AuthenticationResults {
+        basis: TrustBasis::default(),
         authserv_id,
-        spf: of(Method::Spf).fold(None, better),
+        spf: unambiguous(of(Method::Spf)),
         dkim: of(Method::Dkim).fold(None, better),
         dkim_results: of(Method::Dkim).collect(),
-        dmarc: of(Method::Dmarc).fold(None, better),
+        dmarc: unambiguous(of(Method::Dmarc)),
         from_domain: None,
     })
+}
+
+/// The one result `results` all are, or `None` when there is none or two of them differ: a
+/// result that says one thing and another is not a result to believe, and never a pass.
+fn unambiguous(mut results: impl Iterator<Item = Resinfo>) -> Option<Resinfo> {
+    let first = results.next()?;
+    results.all(|result| result == first).then_some(first)
 }
 
 /// The methods this reader keeps (RFC 8601 §2.7.1 to §2.7.3 name them, the registry in §6 the
@@ -437,7 +623,10 @@ fn resinfo(part: &str) -> Option<(Method, Resinfo)> {
     ))
 }
 
-/// `method [/ version] = result`, lower case, and what follows it.
+/// `method [/ version] = result`, lower case, and what follows it. White space around the `=`
+/// and the `/` of this part is allowed (RFC 8601 §2.2's grammar allows it there); the properties
+/// after it are read as `ptype.property=value` with none, so a stray `=` further along cannot
+/// join words into a result.
 fn method_spec(part: &str) -> Option<(String, AuthResult, &str)> {
     let (left, right) = part.split_once('=')?;
     let method = left.split('/').next()?.trim().to_ascii_lowercase();
@@ -554,62 +743,6 @@ impl Quote {
             (quote, _) => quote,
         }
     }
-}
-
-/// [`tighten`]'s scan: where it is in quotes, whether the last character kept was a `=` or `/`
-/// (so the spaces after it go), and the text so far.
-struct Tight {
-    quote: Quote,
-    joined: bool,
-    out: String,
-}
-
-/// `tight` with `c` read: a `=` or `/` outside quotes takes the spaces before it back out, and
-/// spaces after it are not kept.
-fn tighten_step(tight: Tight, c: char) -> Tight {
-    let Tight {
-        quote,
-        joined,
-        mut out,
-    } = tight;
-    let outside = quote == Quote::Out;
-    let quote = quote.after(c);
-    match c {
-        '=' | '/' if outside => {
-            out.truncate(out.trim_end_matches(' ').len());
-            out.push(c);
-            Tight {
-                quote,
-                joined: true,
-                out,
-            }
-        }
-        ' ' if outside && joined => Tight { quote, joined, out },
-        _ => {
-            out.push(c);
-            Tight {
-                quote,
-                joined: false,
-                out,
-            }
-        }
-    }
-}
-
-/// `text` with the space around each `=` and `/` outside quoted strings taken out, so
-/// `dkim = pass header.d = example.com` reads as `dkim=pass header.d=example.com`: the grammar
-/// allows folding whitespace on both sides of either.
-fn tighten(text: &str) -> String {
-    text.chars()
-        .fold(
-            Tight {
-                quote: Quote::Out,
-                joined: false,
-                out: String::with_capacity(text.len()),
-            },
-            tighten_step,
-        )
-        .out
 }
 
 /// `text` split at `at` where it is not inside a quoted string, each piece trimmed and empty

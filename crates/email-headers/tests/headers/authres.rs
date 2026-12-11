@@ -6,7 +6,7 @@
 //! way a receiving server's prepended fields sit above the ones that arrived.
 
 use email_headers::mail_parser::{HeaderForm, HeaderName, MessageParser};
-use email_headers::{AuthResult, AuthenticationResults, Limits, Resinfo, Trusted};
+use email_headers::{AuthResult, AuthenticationResults, Limits, Resinfo, TrustBasis, Trusted};
 
 /// What the default parser's view of `raw` says; `None` when nothing parses or no field is
 /// believed.
@@ -144,7 +144,7 @@ fn cases() -> Vec<(&'static str, &'static str, Trusted, Option<Said>)> {
             "with the receiver unknown, only the topmost field is read",
             "Authentication-Results: mx.somewhere.example; dmarc=fail header.from=sender.example\r\n\
              Authentication-Results: mx.somewhere.example; dmarc=pass header.from=sender.example\r\n",
-            Trusted::Topmost,
+            Trusted::Unverified,
             Some((Option::None, Option::None, Some(Fail))),
         ),
         (
@@ -152,7 +152,7 @@ fn cases() -> Vec<(&'static str, &'static str, Trusted, Option<Said>)> {
             "Authentication-Results: spf=pass (sender IP is 192.0.2.1)\r\n \
              smtp.mailfrom=sender.example; dkim=pass (signature was verified)\r\n \
              header.d=sender.example;dmarc=pass action=none header.from=sender.example\r\n",
-            Trusted::Topmost,
+            Trusted::Unverified,
             Some((Some(Pass), Some(Pass), Some(Pass))),
         ),
         (
@@ -165,7 +165,7 @@ fn cases() -> Vec<(&'static str, &'static str, Trusted, Option<Said>)> {
         (
             "no field at all, receiver unknown",
             "",
-            Trusted::Topmost,
+            Trusted::Unverified,
             Option::None,
         ),
     ]
@@ -207,7 +207,7 @@ fn hostile_bytes_are_never_a_panic() {
         b"Authentication-Results: \xff\xfe; dkim=\xffpass\r\n\r\n",
     ];
     for raw in inputs {
-        let _ = read(raw, &Trusted::Topmost);
+        let _ = read(raw, &Trusted::Unverified);
         let _ = read(raw, &provider());
     }
 }
@@ -408,5 +408,168 @@ fn a_result_word_is_parsed_without_regard_to_case() {
             Err(email_headers::ErrorKind::NotAuthResult),
             "{word:?}"
         );
+    }
+}
+
+#[test]
+fn the_result_says_which_basis_it_was_read_under() {
+    let raw = message(
+        "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n",
+    );
+    assert_eq!(
+        read(&raw, &provider()).unwrap().basis,
+        TrustBasis::AuthservId
+    );
+    assert_eq!(
+        read(&raw, &Trusted::exact_authserv_ids(["mx.provider.example"]))
+            .unwrap()
+            .basis,
+        TrustBasis::AuthservId
+    );
+    assert_eq!(
+        read(&raw, &Trusted::Unverified).unwrap().basis,
+        TrustBasis::Unverified
+    );
+}
+
+#[test]
+fn an_exact_authserv_id_does_not_trust_the_names_under_it() {
+    let raw = message(
+        "Authentication-Results: other.provider.example; dmarc=pass header.from=sender.example\r\n",
+    );
+    assert!(read(&raw, &provider()).is_some());
+    assert_eq!(
+        read(&raw, &Trusted::exact_authserv_ids(["provider.example"])),
+        Option::None
+    );
+    assert!(
+        read(
+            &raw,
+            &Trusted::exact_authserv_ids(["Other.Provider.Example."])
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn an_authserv_id_that_is_no_host_name_is_not_read() {
+    for id in [
+        "\"mx.provider.example evil\"",
+        "\"mx.provider.example;x\"",
+        "mx_provider.example",
+        "-mx.provider.example",
+        "mx..provider.example",
+        "mx.provider.example-",
+        "\"\"",
+    ] {
+        let raw = message(&format!(
+            "Authentication-Results: {id}; dmarc=pass header.from=sender.example\r\n"
+        ));
+        assert_eq!(read(&raw, &Trusted::Unverified), Option::None, "id {id}");
+        assert_eq!(read(&raw, &provider()), Option::None, "id {id}");
+    }
+}
+
+#[test]
+fn two_results_of_one_method_that_differ_are_none_not_a_pass() {
+    // DMARC: a fail and a pass, in either order; the same result about two domains.
+    for headers in [
+        "Authentication-Results: mx.provider.example; dmarc=fail header.from=sender.example;\r\n \
+         dmarc=pass header.from=sender.example\r\n",
+        "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example;\r\n \
+         dmarc=fail header.from=sender.example\r\n",
+        "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example;\r\n \
+         dmarc=pass header.from=evil.example\r\n",
+    ] {
+        let got = read(&message(headers), &provider()).unwrap();
+        assert_eq!(got.dmarc, Option::None, "{headers}");
+        assert!(!got.dmarc_passed_for("sender.example"), "{headers}");
+        assert!(!got.dmarc_passes(), "{headers}");
+    }
+    let got = read(
+        &message(
+            "Authentication-Results: mx.provider.example; spf=fail smtp.mailfrom=sender.example;\r\n \
+             spf=pass smtp.mailfrom=sender.example\r\n",
+        ),
+        &provider(),
+    )
+    .unwrap();
+    assert_eq!(got.spf, Option::None);
+    // The same result twice is just that result.
+    let got = read(
+        &message(
+            "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example;\r\n \
+             dmarc=pass header.from=sender.example\r\n",
+        ),
+        &provider(),
+    )
+    .unwrap();
+    assert!(got.dmarc_passes());
+}
+
+#[test]
+fn two_from_fields_have_no_from_domain() {
+    let one =
+        b"Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n\
+                From: a@sender.example\r\n\r\nbody";
+    let got = read(one, &provider()).unwrap();
+    assert_eq!(got.from_domain.as_deref(), Some("sender.example"));
+    assert!(got.dmarc_passes());
+    let two =
+        b"Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n\
+                From: a@sender.example\r\nFrom: b@evil.example\r\n\r\nbody";
+    let got = read(two, &provider()).unwrap();
+    assert_eq!(got.from_domain, Option::None);
+    assert!(!got.dmarc_passes());
+    let several =
+        b"Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n\
+                    From: a@sender.example, b@evil.example\r\n\r\nbody";
+    assert!(!read(several, &provider()).unwrap().dmarc_passes());
+    let none = b"Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n\r\nbody";
+    assert!(!read(none, &provider()).unwrap().dmarc_passes());
+}
+
+#[test]
+fn white_space_around_an_equals_is_accepted_only_after_the_method() {
+    let got = read(
+        &message(
+            "Authentication-Results: mx.provider.example; dmarc = pass header.from = sender.example\r\n",
+        ),
+        &provider(),
+    )
+    .unwrap();
+    assert_eq!(got.dmarc.as_ref().map(|d| d.result), Some(Pass));
+    // The property is not `ptype.property=value`, so no domain is tied to the pass.
+    assert_eq!(
+        got.dmarc.as_ref().and_then(|d| d.domain.as_deref()),
+        Option::None
+    );
+    assert!(!got.dmarc_passed_for("sender.example"));
+    // A bare `x=` before a method word cannot join into one.
+    let got = read(
+        &message(
+            "Authentication-Results: mx.provider.example; dmarc=fail header.from=sender.example header.b= dkim=pass\r\n",
+        ),
+        &provider(),
+    )
+    .unwrap();
+    assert_eq!(got.dkim, Option::None);
+}
+
+#[test]
+fn a_result_is_written_as_rfc_8601_writes_it() {
+    for (result, word) in [
+        (Pass, "pass"),
+        (Fail, "fail"),
+        (SoftFail, "softfail"),
+        (Neutral, "neutral"),
+        (AuthResult::None, "none"),
+        (TempError, "temperror"),
+        (PermError, "permerror"),
+        (Policy, "policy"),
+        (Unknown, "unknown"),
+    ] {
+        assert_eq!(result.to_string(), word);
+        assert_eq!(result.as_str(), word);
     }
 }

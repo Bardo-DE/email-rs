@@ -28,7 +28,7 @@ http.workspace = true
 percent-encoding.workspace = true
 # Raw 8-bit headers (`charset.rs`): decoding by label, and guessing when there is none.
 encoding_rs.workspace = true
-chardetng = "1.0"
+chardetng.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
