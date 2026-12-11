@@ -1,5 +1,11 @@
 # email-headers
 
+[![Crates.io](https://img.shields.io/crates/v/email-headers)](https://crates.io/crates/email-headers)
+[![docs.rs](https://img.shields.io/docsrs/email-headers)](https://docs.rs/email-headers)
+[![CI](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange)](https://github.com/Bardo-DE/email-rs#minimum-supported-rust-version-msrv)
+
 What an email's header block says, read from a message you have already parsed with
 [`mail-parser`](https://crates.io/crates/mail-parser) (re-exported): `Authentication-Results`
 (RFC 8601), `List-Unsubscribe`, `List-Post` and `List-Id` (RFC 2369, 8058, 2919), read-receipt

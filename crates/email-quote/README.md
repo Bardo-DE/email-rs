@@ -1,5 +1,11 @@
 # email-quote
 
+[![Crates.io](https://img.shields.io/crates/v/email-quote)](https://crates.io/crates/email-quote)
+[![docs.rs](https://img.shields.io/docsrs/email-quote)](https://docs.rs/email-quote)
+[![CI](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange)](https://github.com/Bardo-DE/email-rs#minimum-supported-rust-version-msrv)
+
 Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that
 introduces it ("On Monday, Ada wrote:", "Am Dienstag schrieb Cy:") in the languages of its word
 list. Pure functions of the text, with no I/O and no runtime dependencies: what you do with the

@@ -1,5 +1,11 @@
 # email-crypto
 
+[![Crates.io](https://img.shields.io/crates/v/email-crypto)](https://crates.io/crates/email-crypto)
+[![docs.rs](https://img.shields.io/docsrs/email-crypto)](https://docs.rs/email-crypto)
+[![CI](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange)](https://github.com/Bardo-DE/email-rs#minimum-supported-rust-version-msrv)
+
 OpenPGP (RFC 9580) with PGP/MIME (RFC 3156), S/MIME 4.0 (RFC 8551), and the Verified Mark
 Certificate check behind BIMI logos, for email. Sans-I/O: bytes in, values out. Nothing here
 opens a socket, reads a file or asks the clock; the random number generator and every instant

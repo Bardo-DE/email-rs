@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to `bimi` are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0]
+
+The first release.
+
+### Added
+
+- BIMI assertion records (`v=BIMI1`, `l=`, `a=`) and DMARC policy records (RFC 7489 §6.3), with record selection that treats none or several as no record.
+- `enforced`: whether a domain's DMARC policy is strict enough for a logo, at the organizational and the author domain.
+- `Limits` on record and URL length and record count; no I/O, no panics on any input.
+
+[Unreleased]: https://github.com/Bardo-DE/email-rs/compare/bimi-v0.1.0...HEAD
+[0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/bimi-v0.1.0

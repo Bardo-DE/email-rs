@@ -9,7 +9,7 @@ repository.workspace = true
 description = "Brand Indicators for Message Identification: the BIMI DNS record, and the rule that says whether a message may show its sender's logo. No I/O."
 readme = "README.md"
 autotests = false
-include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
+include = ["src/**", "tests/**", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
 keywords = ["email", "bimi", "dmarc", "brand", "dns"]
 categories = ["email", "parser-implementations"]
 

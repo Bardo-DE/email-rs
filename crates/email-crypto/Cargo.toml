@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 description = "OpenPGP and S/MIME for email, and the Verified Mark Certificate check behind BIMI logos, as pure bytes-in, values-out code."
 readme = "README.md"
-include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
+include = ["src/**", "tests/**", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
 keywords = ["email", "openpgp", "smime", "pgp", "bimi"]
 categories = ["email", "cryptography"]
 # Each test binary is named below: a new `tests/*.rs` is not a binary of its own but a module of one.

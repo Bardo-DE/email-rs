@@ -1,5 +1,11 @@
 # email-sanitize
 
+[![Crates.io](https://img.shields.io/crates/v/email-sanitize)](https://crates.io/crates/email-sanitize)
+[![docs.rs](https://img.shields.io/docsrs/email-sanitize)](https://docs.rs/email-sanitize)
+[![CI](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange)](https://github.com/Bardo-DE/email-rs#minimum-supported-rust-version-msrv)
+
 Untrusted email HTML made safe to show, with no I/O: an allowlist sanitizer on
 [ammonia](https://crates.io/crates/ammonia), a CSS scrub that takes out everything that fetches
 or runs, and limits on what it will read. Built for showing mail from strangers in a sealed

@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 description = "What an email's header block says: raw 8-bit charsets, List-Unsubscribe, Authentication-Results, read-receipt requests, mailto: links and Date. No I/O, with limits on what it reads."
 readme = "README.md"
-include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
+include = ["src/**", "tests/**", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
 keywords = ["email", "headers", "rfc5322", "unsubscribe", "mailto"]
 categories = ["email", "parser-implementations"]
 # Each test binary is named below: a new `tests/*.rs` is not a binary of its own but a module of one.

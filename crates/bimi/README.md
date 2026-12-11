@@ -1,5 +1,11 @@
 # bimi
 
+[![Crates.io](https://img.shields.io/crates/v/bimi)](https://crates.io/crates/bimi)
+[![docs.rs](https://img.shields.io/docsrs/bimi)](https://docs.rs/bimi)
+[![CI](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Bardo-DE/email-rs/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange)](https://github.com/Bardo-DE/email-rs#minimum-supported-rust-version-msrv)
+
 Brand Indicators for Message Identification, with no I/O: the BIMI assertion record a domain
 publishes at `default._bimi.<domain>`, the DMARC policy record it rests on (RFC 7489 §6.3,
 §6.6.3), and the rule that says whether that policy is strict enough to show the sender's logo.

@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 description = "Where the quoted tail of an email reply starts, in plain text and in HTML, and the line that introduces it (\"On Monday, Ada wrote:\") in the languages of its word list. No I/O, no runtime dependencies."
 readme = "README.md"
-include = ["src/**", "tests/**", "build.rs", "attribution.toml", "clients.toml", "LICENSE-*", "README.md", "Cargo.toml"]
+include = ["src/**", "tests/**", "build.rs", "attribution.toml", "clients.toml", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
 keywords = ["email", "reply", "quote", "attribution", "thread"]
 categories = ["email", "text-processing"]
 
