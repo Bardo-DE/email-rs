@@ -839,11 +839,10 @@ version = "0.1.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
- "jiff",
+ "http",
  "mail-parser",
  "percent-encoding",
  "thiserror",
- "url",
 ]
 
 [[package]]

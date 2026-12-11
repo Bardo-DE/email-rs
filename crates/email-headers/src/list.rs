@@ -8,10 +8,12 @@
 //! what a mail scanner does by accident, and exactly what a sender can use to confirm that an
 //! address is read.
 
-use crate::header::split_head;
+use crate::header::{field_value, fields, is_named, split_head};
 use crate::mailto::MailtoUri;
 use crate::{HttpsUrl, Limits};
-use mail_parser::{HeaderName, MessageParser};
+use http::Uri;
+use mail_parser::HeaderForm;
+use std::str::FromStr;
 
 /// Everything a message's list headers say.
 ///
@@ -25,7 +27,7 @@ use mail_parser::{HeaderName, MessageParser};
 /// assert_eq!(list.list_id.as_ref().unwrap().id, "news.example.test");
 /// assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub struct ListHeaders {
     /// `List-Id`, when the message names the list it came through.
@@ -40,7 +42,7 @@ pub struct ListHeaders {
 }
 
 /// `List-Id: Description <list.example.test>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ListId {
     /// The phrase before the id, decoded. `None` when the sender gave only the id.
@@ -62,9 +64,8 @@ impl ListId {
 
 /// One way to leave a list.
 ///
-/// Not `#[non_exhaustive]`: the ways out RFC 2369 and RFC 8058 define are these three, and a
-/// caller that acts on one should be told by the compiler when there is a fourth.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Unsubscribe {
     /// RFC 8058: an HTTPS `POST` of `List-Unsubscribe=One-Click` to `url` does it, with no page
     /// to visit and nothing to confirm. Only offered when the message carries
@@ -89,6 +90,7 @@ impl ListHeaders {
     ///
     /// One-click first because it is the only one that is finished when it returns. A message
     /// is next because it is still done by the program, where a page needs the person.
+    #[must_use]
     pub fn preferred(&self) -> Option<&Unsubscribe> {
         let rank = |method: &Unsubscribe| match method {
             Unsubscribe::OneClick { .. } => 0,
@@ -123,42 +125,52 @@ impl ListHeaders {
 
 fn read(raw: &[u8], limits: &Limits) -> ListHeaders {
     let head = split_head(raw).0;
-    let raw = head.get(..limits.max_headers).unwrap_or(head);
-    // Only these three headers, as unstructured text: that unfolds them and decodes RFC 2047
-    // encoded words, which some senders apply to the whole field. The body is not read.
-    let parser = MessageParser::new()
-        .header_text(HeaderName::ListUnsubscribe)
-        .header_text(HeaderName::ListUnsubscribePost)
-        .header_text(HeaderName::ListId)
-        .header_text(HeaderName::ListPost)
-        .default_header_ignore();
-    let Some(message) = parser.parse_headers(raw) else {
-        return ListHeaders::default();
-    };
-    let values = |name: HeaderName<'static>| -> Vec<String> {
-        message
-            .header_values(name)
-            .filter_map(|value| value.as_text().map(str::to_owned))
+    let head = head.get(..limits.max_headers()).unwrap_or(head);
+    let fields = fields(head);
+    let values = |name: &str| -> Vec<String> {
+        fields
+            .iter()
+            .filter(|field| is_named(field, name))
+            .map(|field| field_value(field))
             .collect()
     };
-    let one_click = values(HeaderName::ListUnsubscribePost)
+    // The URI lists are read as written. RFC 2369 gives them no encoded words (RFC 2047 §5
+    // allows those only in text and phrases), and decoding them would let a word that decodes
+    // to `<` or `>` write a URI the sender never put in angle brackets.
+    let one_click = values("List-Unsubscribe-Post")
         .iter()
         .any(|value| value.trim() == ONE_CLICK);
-    let uris: Vec<String> = values(HeaderName::ListUnsubscribe)
+    let uris: Vec<String> = values("List-Unsubscribe")
         .iter()
         .flat_map(|value| uris_of(value, limits))
-        .take(limits.max_uris)
+        .take(limits.max_uris())
         .collect();
     ListHeaders {
-        list_id: values(HeaderName::ListId)
-            .first()
-            .and_then(|value| list_id(value)),
+        list_id: fields
+            .iter()
+            .find(|field| is_named(field, "List-Id"))
+            .and_then(|field| list_id(&phrase(field))),
         unsubscribe: methods(&uris, one_click, limits),
-        post_to: values(HeaderName::ListPost)
+        post_to: values("List-Post")
             .iter()
             .flat_map(|value| posts_to(value, limits))
             .collect(),
     }
+}
+
+/// A `List-Id` field's value with its RFC 2047 encoded words decoded: the description before
+/// the id is a phrase, which is where encoded words belong.
+fn phrase(field: &[u8]) -> String {
+    let value = field
+        .iter()
+        .position(|&b| b == b':')
+        .and_then(|colon| field.get(colon + 1..))
+        .unwrap_or_default();
+    let parsed = HeaderForm::Text.parse(value);
+    parsed
+        .value()
+        .as_text()
+        .map_or_else(|| field_value(field), str::to_owned)
 }
 
 /// The addresses one `List-Post` value posts to: those of the first `mailto:` among its URIs that
@@ -212,7 +224,7 @@ fn method_of(uri: &str, claimed: &mut bool, limits: &Limits) -> Option<Unsubscri
     match scheme.to_ascii_lowercase().as_str() {
         "mailto" => mailto(rest, limits).map(Unsubscribe::Mailto),
         "https" => {
-            if !*claimed && let Ok(url) = uri.parse::<HttpsUrl>() {
+            if !*claimed && let Ok(url) = HttpsUrl::parse(uri, limits) {
                 *claimed = true;
                 return Some(Unsubscribe::OneClick { url });
             }
@@ -225,11 +237,16 @@ fn method_of(uri: &str, claimed: &mut bool, limits: &Limits) -> Option<Unsubscri
 }
 
 fn web(uri: &str) -> Option<Unsubscribe> {
-    let url = url::Url::parse(uri).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
-        return None;
-    }
-    Some(Unsubscribe::Web { url: url.into() })
+    let parsed = Uri::from_str(uri).ok()?;
+    let http = parsed.scheme_str().is_some_and(|scheme| {
+        ["http", "https"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    let host = parsed.host().is_some_and(|host| !host.is_empty());
+    (http && host).then(|| Unsubscribe::Web {
+        url: uri.to_owned(),
+    })
 }
 
 /// The URIs in one `List-Unsubscribe` value, in order.
@@ -242,18 +259,18 @@ fn web(uri: &str) -> Option<Unsubscribe> {
 /// the work and the memory do not grow with a hostile header.
 fn uris_of(value: &str, limits: &Limits) -> Vec<String> {
     let strip = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let keep = |uri: &String| !uri.is_empty() && uri.len() <= limits.max_uri;
+    let keep = |uri: &String| !uri.is_empty() && uri.len() <= limits.max_uri();
     if !value.contains('<') {
         return value
             .split(',')
-            .take(limits.max_uris)
+            .take(limits.max_uris())
             .map(strip)
             .filter(keep)
             .collect();
     }
     let mut out = Vec::new();
     let mut rest = value;
-    while out.len() < limits.max_uris
+    while out.len() < limits.max_uris()
         && let Some((_, after)) = rest.split_once('<')
     {
         let Some((inside, tail)) = after.split_once('>') else {

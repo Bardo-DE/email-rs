@@ -109,7 +109,7 @@ fn a_disposition_notification_is_never_answered() {
 /// read as no request at all.
 #[test]
 fn a_request_to_a_crowd_is_no_request() {
-    let limit = Limits::default().max_notify_to;
+    let limit = Limits::default().max_notify_to();
     let names = |n: usize| {
         (0..n)
             .map(|i| format!("u{i}@example.test"))

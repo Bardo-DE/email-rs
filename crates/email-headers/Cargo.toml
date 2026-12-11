@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "What an email's header block says: its fields as bytes, raw 8-bit charsets, List-Unsubscribe, Authentication-Results, read-receipt requests and mailto: links. No I/O, with limits on what it reads."
+description = "What an email's header block says: its fields as bytes, raw 8-bit charsets, List-Unsubscribe, Authentication-Results, read-receipt requests, mailto: links and Date. No I/O, with limits on what it reads."
 readme = "README.md"
 include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
 keywords = ["email", "headers", "rfc5322", "unsubscribe", "mailto"]
@@ -15,13 +15,12 @@ categories = ["email", "parser-implementations"]
 autotests = false
 
 [dependencies]
-jiff.workspace = true
 thiserror.workspace = true
 # `full_encoding`: without it every multi-byte charset (Big5, GBK, Shift_JIS, EUC-KR) in an
 # encoded-word is decoded as if it were UTF-8, which is to say lost.
 mail-parser.workspace = true
-# Parses the URLs in `List-Unsubscribe`, which are untrusted.
-url.workspace = true
+# The URL type of `HttpsUrl`, which is what an HTTP client takes; the type only, no I/O.
+http.workspace = true
 # `%XX` in `mailto:` (`mailto.rs`).
 percent-encoding.workspace = true
 # Raw 8-bit headers (`charset.rs`): decoding by label, and guessing when there is none.

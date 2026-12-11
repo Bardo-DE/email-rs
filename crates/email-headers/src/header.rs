@@ -54,11 +54,13 @@ pub fn fields(head: &[u8]) -> Vec<&[u8]> {
 }
 
 /// A field's name, without the space some senders put before the colon; `None` for a line with
-/// no colon, which names nothing.
+/// no colon, or whose name is not an RFC 5322 field name (§3.6.8: printable US-ASCII, 33 to 126,
+/// except the colon), such as `Foo Bar`: that line names nothing.
 #[must_use]
 pub fn name(field: &[u8]) -> Option<&[u8]> {
     let colon = field.iter().position(|&b| b == b':')?;
-    Some(field.get(..colon)?.trim_ascii())
+    let name = field.get(..colon)?.trim_ascii();
+    (!name.is_empty() && name.iter().all(|b| b.is_ascii_graphic())).then_some(name)
 }
 
 /// [`name`], or the whole line when it has no colon, so that a caller comparing it to a known
@@ -112,6 +114,9 @@ mod tests {
     fn a_name_is_what_comes_before_the_colon() {
         assert_eq!(name(b"Date : x\r\n"), Some(&b"Date"[..]));
         assert_eq!(name(b"Date\r\n"), None);
+        assert_eq!(name(b"Foo Bar: x\r\n"), None);
+        assert_eq!(name(b": x\r\n"), None);
+        assert_eq!(name("Fr\u{f6}m: x".as_bytes()), None);
         assert_eq!(field_name(b"Date\r\n"), b"Date");
         assert!(is_named(b"subject: hi\r\n", "Subject"));
         assert!(!is_named(b"X-Subject: hi\r\n", "Subject"));

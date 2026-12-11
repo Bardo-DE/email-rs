@@ -18,11 +18,11 @@
 
 use crate::Limits;
 use crate::header::split_head;
-use mail_parser::{HeaderName, MessageParser};
+use mail_parser::{HeaderForm, HeaderName, MessageParser};
 
 /// Which server's `Authentication-Results` to believe, by the authserv-id (RFC 8601 §2.5) that
 /// opens each field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Trusted {
     /// The provider that received the mail is not known, so only the topmost field is read.
@@ -36,6 +36,7 @@ pub enum Trusted {
 
 impl Trusted {
     /// The fields of these domains, lower-cased and without a trailing dot.
+    #[must_use]
     pub fn authserv_ids<I>(domains: I) -> Trusted
     where
         I: IntoIterator,
@@ -57,7 +58,7 @@ impl Trusted {
 }
 
 /// What one method came to, in RFC 8601's result words (§2.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthResult {
     /// The check passed.
@@ -81,7 +82,7 @@ pub enum AuthResult {
 }
 
 /// One method's outcome (RFC 8601's resinfo), and the domain it was about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Resinfo {
     /// The method's result.
@@ -111,7 +112,7 @@ impl Resinfo {
 /// assert_eq!(results.dkim.as_ref().unwrap().result, AuthResult::Pass);
 /// assert!(results.dmarc_passed_for("sender.test"));
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AuthenticationResults {
     /// Who wrote it: the field's authserv-id, lower case. `None` when the field starts with a
@@ -173,19 +174,20 @@ impl AuthenticationResults {
 
 fn read(raw: &[u8], trusted: &Trusted, limits: &Limits) -> Option<AuthenticationResults> {
     let head = split_head(raw).0;
-    let raw = head.get(..limits.max_headers).unwrap_or(head);
+    let raw = head.get(..limits.max_headers()).unwrap_or(head);
     // Raw, not text: the field is structured and never carries encoded words. Decoding them
     // would let a value inside a comment or a quoted string turn into `; dkim=pass`.
     let parser = MessageParser::new()
-        .header_raw(HeaderName::AuthenticationResults)
-        .header_address(HeaderName::From)
-        .default_header_ignore();
+        .header(HeaderName::AuthenticationResults, HeaderForm::Raw)
+        .header(HeaderName::From, HeaderForm::Addresses)
+        .unknown_headers(HeaderForm::Ignore);
     let message = parser.parse_headers(raw)?;
     // In the order they appear: the topmost is the last one added.
     let mut fields = message
-        .header_values(HeaderName::AuthenticationResults)
-        .take(limits.max_auth_fields)
-        .filter_map(|value| value.as_text().map(unfold));
+        .headers()
+        .all(HeaderName::AuthenticationResults)
+        .take(limits.max_auth_fields())
+        .map(|header| unfold(&String::from_utf8_lossy(header.raw_value())));
     let field = match trusted {
         Trusted::Topmost => fields.next()?,
         Trusted::AuthservIds(domains) => fields.find(|field| {
@@ -196,7 +198,7 @@ fn read(raw: &[u8], trusted: &Trusted, limits: &Limits) -> Option<Authentication
     let mut out = results(&field)?;
     out.from_domain = message
         .from()
-        .filter(|from| from.iter().count() == 1)
+        .filter(|from| from.mailboxes().count() == 1)
         .and_then(|from| from.first()?.address())
         .map(domain_of)
         .filter(|domain| !domain.is_empty());

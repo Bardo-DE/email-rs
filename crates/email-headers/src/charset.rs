@@ -22,7 +22,7 @@ use crate::Limits;
 use crate::header::{fields, split_head};
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
 
 /// `raw` with every top-level header field that is not UTF-8 decoded into UTF-8, or `None` when
 /// every field already was — the common case, which costs one UTF-8 check of the header block.
@@ -50,6 +50,9 @@ pub fn decode_headers(raw: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn decode_headers_with(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
     let (head, body) = split_head(raw);
+    // Only the first `max_headers` bytes, to the end of a line, are looked at; the rest of the
+    // block is carried over as it was, so a hostile block costs no more than a bounded one.
+    let (head, unread) = head.split_at(read_len(head, limits.max_headers()));
     if std::str::from_utf8(head).is_ok() {
         return None;
     }
@@ -59,7 +62,7 @@ pub fn decode_headers_with(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
         .copied()
         .filter(|field| std::str::from_utf8(field).is_err())
         .collect();
-    let encoding = choose(raw, &foreign, limits.max_charset_probe);
+    let encoding = choose(raw, &foreign, limits.max_charset_probe());
     let mut out = Vec::with_capacity(raw.len() + raw.len() / 4);
     for field in fields {
         if std::str::from_utf8(field).is_ok() {
@@ -71,8 +74,20 @@ pub fn decode_headers_with(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
             out.extend_from_slice(text.as_bytes());
         }
     }
+    out.extend_from_slice(unread);
     out.extend_from_slice(body);
     Some(out)
+}
+
+/// How much of `head` to read: all of it when it fits in `max`, else up to the end of the last
+/// whole line within `max`, so that no multi-byte character is split at the bound.
+fn read_len(head: &[u8], max: usize) -> usize {
+    if head.len() <= max {
+        return head.len();
+    }
+    head.get(..max)
+        .and_then(|read| read.iter().rposition(|&b| b == b'\n'))
+        .map_or(0, |at| at + 1)
 }
 
 /// The charset to read `foreign` with: the declared one when it reads all of them cleanly, else
@@ -156,24 +171,24 @@ fn hints(raw: &[u8]) -> Hints {
             tld: None,
         };
     };
-    let charset = |part: &mail_parser::MessagePart<'_>| {
+    let charset = |part: mail_parser::MessagePart<'_>| {
         part.content_type()
             .and_then(|ct| ct.attribute("charset"))
             .map(str::to_owned)
     };
-    let is_text = |part: &&mail_parser::MessagePart<'_>| {
+    let is_text = |part: &mail_parser::MessagePart<'_>| {
         part.content_type()
             .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text"))
     };
     let declared = message
-        .parts
-        .first()
+        .parts()
+        .next()
         .and_then(charset)
-        .or_else(|| message.parts.iter().filter(is_text).find_map(charset));
+        .or_else(|| message.parts().filter(is_text).find_map(charset));
     let tld = message
         .from()
         .and_then(|from| from.first())
-        .and_then(|addr| addr.address())
+        .and_then(|mailbox| mailbox.address())
         .and_then(tld_of);
     Hints { declared, tld }
 }
@@ -201,10 +216,7 @@ mod tests {
         let mut raw = b"Subject: ".to_vec();
         raw.extend(std::iter::repeat_n(0xE9u8, 1000));
         raw.extend_from_slice(b"\r\n\r\nbody");
-        let limits = Limits {
-            max_charset_probe: 16,
-            ..Limits::default()
-        };
+        let limits = Limits::default().with_max_charset_probe(16);
         // Still decoded, whatever was guessed: the cap bounds the work, not the result.
         assert!(decode_headers_with(&raw, &limits).is_some());
         assert!(decode_headers(b"Subject: plain\r\n\r\n").is_none());
