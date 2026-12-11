@@ -46,13 +46,19 @@ pub enum ErrorKind {
     /// It does not open with `v=BIMI1`.
     #[error("not a BIMI record")]
     NotBimi,
-    /// It is not a DMARC record with a policy this crate reads.
+    /// It does not open with `v=DMARC1`.
     #[error("not a DMARC record")]
     NotDmarc,
+    /// A DMARC record whose `p` is missing or not `none`, `quarantine` or `reject`.
+    #[error("the DMARC record has no usable policy")]
+    NoPolicy,
+    /// A part of the tag list is not `name=value`.
+    #[error("the record is not a list of name=value tags")]
+    Malformed,
     /// A tag appears twice.
     #[error("the tag {0} appears twice")]
     Repeated(String),
-    /// `l=` or `a=` is not a single `https:` URL without credentials.
+    /// `l=` or `a=` is not a single `https:` URL with a host and without credentials.
     #[error("{0:?} is not a single https URL")]
     NotHttps(String),
     /// The record is longer than [`MAX_RECORD_LEN`](crate::MAX_RECORD_LEN).
