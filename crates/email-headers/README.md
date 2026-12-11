@@ -1,14 +1,18 @@
 # email-headers
 
-What an email's header block says, with no I/O: the fields as bytes (so a message can be given
-back byte for byte), header fields written in a legacy 8-bit charset, `List-Unsubscribe` and
-`List-Post` (RFC 2369, 8058, 2919), `Authentication-Results` (RFC 8601), read-receipt requests
-(RFC 8098), `mailto:` links (RFC 6068) and setting a message's `Date` (RFC 5322 §3.6.1,
-§3.6.6). It is about the header block only: decoding a MIME part's body is not here. Every reader takes bytes or text and returns plain
-values; nothing here opens a socket, reads a file or sends anything.
+What an email's header block says, with no I/O: header fields written in a legacy 8-bit charset,
+`List-Unsubscribe` and `List-Post` (RFC 2369, 8058, 2919), `Authentication-Results` (RFC 8601),
+read-receipt requests (RFC 8098), `mailto:` links (RFC 6068) and setting a message's `Date`
+(RFC 5322 §3.6.1, §3.6.6). It is about the header block only: decoding a MIME part's body is not
+here. Parse a message once with the [`mail_parser`] this crate re-exports, and hand the parsed
+headers to a reader; every reader returns plain values, and nothing here opens a socket, reads a
+file or sends anything.
 
 ```rust
-use email_headers::{AuthResult, AuthenticationResults, ListHeaders, Trusted, Unsubscribe};
+use email_headers::mail_parser::MessageParser;
+use email_headers::{
+    AuthResult, AuthenticationResults, Limits, ListHeaders, Trusted, Unsubscribe,
+};
 
 let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=news.test;\r\n \
             dmarc=pass header.from=news.test\r\n\
@@ -17,14 +21,18 @@ let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=news.tes
             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
             \r\n\
             body\r\n";
+let message = MessageParser::new().parse(raw).unwrap();
+let headers = message.root().headers();
+let limits = Limits::default();
 
 // Believe only the field the receiving provider wrote.
-let results = AuthenticationResults::read(raw, &Trusted::authserv_ids(["example.test"])).unwrap();
+let trusted = Trusted::authserv_ids(["example.test"]);
+let results = AuthenticationResults::from_headers(headers, &trusted, &limits).unwrap();
 assert_eq!(results.dkim.as_ref().unwrap().result, AuthResult::Pass);
 assert!(results.dmarc_passed_for("news.test"));
 
 // The ways out of a list: a page is shown, never fetched.
-let list = ListHeaders::from_message(raw);
+let list = ListHeaders::from_headers(headers, &limits);
 assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
 ```
 
@@ -49,13 +57,20 @@ assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
   `SystemTime`, written in UTC, to the second, with the message's own line ending; a time before
   1970 or after year 9999 is clamped. A message is a redirect when it has a `Resent-` field,
   wherever trace fields sit above it.
-- **Field names** (`header::name`) are RFC 5322 names only: printable ASCII except the colon.
-- **Limits.** [`Limits`] bounds what is read: header bytes (also in `decode_headers_with`), URIs
+- **One parse, read as written.** A reader takes the views of the caller's own parse
+  (`Headers`, `MessageRef`) and reads each field from its raw bytes, so the form the caller's
+  parser was configured to give a field cannot change what is read. For `Authentication-Results`
+  that is a security property: an RFC 2047 encoded word in a comment never decodes into
+  `; dkim=pass`. A field the parser was told to ignore is kept by it with an empty parsed value,
+  and is read all the same. Repairing a message's legacy 8-bit headers with `decode_headers` is
+  the caller's step, before it parses.
+- **Limits.** [`Limits`] bounds what is read: header bytes (`decode_headers`), URIs
   per field, the length of a link (also `HttpsUrl`), recipients, `Authentication-Results`
   fields, receipt addresses and the bytes the charset detector is shown. The defaults are
   generous for real mail; build one from `Limits::default()` with the `with_` setters, and read
   a bound with its getter. A [`Limit`] names each bound.
-- **`HttpsUrl`** is an `http::Uri` that is `https:`, has a host and no credentials.
+- **`HttpsUrl`** is an `http::Uri` that is `https:`, has a host and no credentials; it converts
+  to and from one (`TryFrom<http::Uri>`, `From<HttpsUrl>`).
 
 Never a panic: every byte reaching this crate came from a stranger. Errors are one [`Error`]
 with a [`kind`](Error::kind) to branch on.

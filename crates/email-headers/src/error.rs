@@ -57,6 +57,13 @@ pub enum ErrorKind {
     /// The text is not an absolute `https:` URL with a host and no credentials in it.
     #[error("not an https URL without credentials")]
     NotHttpsUrl,
+    /// The text is not an RFC 8601 result word (`pass`, `fail`, `softfail`, ...).
+    #[error("not an Authentication-Results result word")]
+    NotAuthResult,
+    /// The address is not a mailbox: it has no local part, no `@`, no domain, or has a control
+    /// character in it.
+    #[error("not a mailbox address")]
+    NotMailbox,
     /// The input is past a [`Limits`](crate::Limits) bound.
     #[error("the input is past a limit: {0}")]
     LimitExceeded(Limit),

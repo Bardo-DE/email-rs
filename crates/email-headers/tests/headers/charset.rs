@@ -1,6 +1,6 @@
 //! Raw 8-bit header fields, decoded by the charset the message declares or the detector guesses.
 
-use email_headers::{Limits, decode_headers, decode_headers_with};
+use email_headers::{Limits, decode_headers};
 use encoding_rs::Encoding;
 
 fn encode(label: &str, text: &str) -> Vec<u8> {
@@ -63,7 +63,7 @@ fn a_declared_charset_decodes_the_raw_subject() {
             &encode(label, text),
             &format!("Content-Type: text/plain; charset={label}\r\n"),
         );
-        let decoded = decode_headers(&raw).expect(label);
+        let decoded = decode_headers(&raw, &Limits::default()).expect(label);
         assert_eq!(subject_of(&decoded), *text, "declared {label}");
     }
 }
@@ -72,7 +72,7 @@ fn a_declared_charset_decodes_the_raw_subject() {
 fn a_charset_nobody_declared_is_guessed() {
     for (label, text) in CASES {
         let raw = message(label, &encode(label, text), "");
-        let decoded = decode_headers(&raw).expect(label);
+        let decoded = decode_headers(&raw, &Limits::default()).expect(label);
         assert_eq!(subject_of(&decoded), *text, "guessed {label}");
     }
 }
@@ -88,7 +88,7 @@ fn a_declaration_that_does_not_fit_gives_way_to_the_guess() {
             &encode(label, text),
             &format!("Content-Type: text/plain; charset={declared}\r\n"),
         );
-        let decoded = decode_headers(&raw).expect("foreign bytes");
+        let decoded = decode_headers(&raw, &Limits::default()).expect("foreign bytes");
         assert_eq!(subject_of(&decoded), *text, "declared {declared}");
     }
 }
@@ -98,7 +98,7 @@ fn the_body_and_the_ascii_fields_are_carried_over_as_they_were() {
     let (label, text) = CASES.first().expect("a case");
     let mut raw = message(label, &encode(label, text), "");
     raw.extend_from_slice(&[0xE9, 0xFF]);
-    let decoded = decode_headers(&raw).expect("foreign bytes");
+    let decoded = decode_headers(&raw, &Limits::default()).expect("foreign bytes");
     assert!(decoded.starts_with(b"From: a@example.cn\r\n"));
     assert!(decoded.ends_with(b"\r\nbody\r\n\xE9\xFF"));
 }
@@ -109,6 +109,6 @@ fn only_the_header_block_up_to_its_limit_is_read() {
     let raw = message(label, &encode(label, text), "");
     let limits = Limits::default().with_max_headers(10);
     // The foreign field lies past the bound: it is carried over unread, so nothing changes.
-    assert!(decode_headers_with(&raw, &limits).is_none());
-    assert!(decode_headers(&raw).is_some());
+    assert!(decode_headers(&raw, &limits).is_none());
+    assert!(decode_headers(&raw, &Limits::default()).is_some());
 }

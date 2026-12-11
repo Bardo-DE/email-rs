@@ -58,3 +58,28 @@ fn urls_equal_as_uris_are_equal() {
     let uri: http::Uri = a.into();
     assert_eq!(uri.path(), "/u");
 }
+
+#[test]
+fn a_url_and_an_http_uri_convert_both_ways() {
+    let uri: http::Uri = "https://example.test/u?x=1".parse().unwrap();
+    let url = HttpsUrl::try_from(uri.clone()).expect("an https uri");
+    assert_eq!(url.as_str(), "https://example.test/u?x=1");
+    assert_eq!(url.as_ref(), "https://example.test/u?x=1");
+    assert_eq!(http::Uri::from(url), uri);
+}
+
+#[test]
+fn an_http_uri_that_is_not_an_https_url_is_refused() {
+    for bad in [
+        "http://example.test/",
+        "https://user:pw@example.test/",
+        "/u/abc",
+    ] {
+        let uri: http::Uri = bad.parse().expect(bad);
+        assert_eq!(
+            HttpsUrl::try_from(uri).unwrap_err().kind(),
+            ErrorKind::NotHttpsUrl,
+            "{bad:?}"
+        );
+    }
+}

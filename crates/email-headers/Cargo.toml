@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "What an email's header block says: its fields as bytes, raw 8-bit charsets, List-Unsubscribe, Authentication-Results, read-receipt requests, mailto: links and Date. No I/O, with limits on what it reads."
+description = "What an email's header block says: raw 8-bit charsets, List-Unsubscribe, Authentication-Results, read-receipt requests, mailto: links and Date. No I/O, with limits on what it reads."
 readme = "README.md"
 include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
 keywords = ["email", "headers", "rfc5322", "unsubscribe", "mailto"]
@@ -16,6 +16,8 @@ autotests = false
 
 [dependencies]
 thiserror.workspace = true
+# A public dependency: re-exported as `email_headers::mail_parser`, and its `Headers` and
+# `MessageRef` are what the readers take, so a caller parses with this version.
 # `full_encoding`: without it every multi-byte charset (Big5, GBK, Shift_JIS, EUC-KR) in an
 # encoded-word is decoded as if it were UTF-8, which is to say lost.
 mail-parser.workspace = true

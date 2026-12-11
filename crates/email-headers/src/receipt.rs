@@ -1,11 +1,16 @@
 //! A message's request for a read receipt (RFC 8098 §2): whether it asks, and to where.
 //!
 //! Only the asking is read here. Answering is the caller's, and nothing here decides to answer.
+//!
+//! The request is read from a message the caller has parsed with [`mail_parser::MessageParser`].
+//! The addresses are read from [`Header::raw_value`] and parsed here as an address list, so the
+//! [`HeaderForm`] the caller's parser gave `Disposition-Notification-To` and `Return-Path`
+//! changes nothing, and one set to [`HeaderForm::Ignore`] keeps the header and is read all the
+//! same. `Content-Type` is always parsed as a content type by mail-parser, whatever the
+//! configuration, which is what tells a disposition notification from a message.
 
-use crate::Limits;
-use crate::charset::decode_headers_with;
-use crate::header::split_head;
-use mail_parser::{HeaderForm, HeaderName, Message, MessageParser};
+use crate::{Error, ErrorKind, Limits};
+use mail_parser::{Header, HeaderForm, HeaderName, MessageRef, ParsedValue};
 
 /// A mailbox: an address, and the display name that came with it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -20,11 +25,13 @@ pub struct Mailbox {
 /// A message's request for a read receipt.
 ///
 /// ```
-/// use email_headers::{ReceiptRequest, ReturnPathCheck};
+/// use email_headers::mail_parser::MessageParser;
+/// use email_headers::{Limits, ReceiptRequest, ReturnPathCheck};
 ///
 /// let raw = b"Return-Path: <bounce@example.test>\r\n\
 ///             Disposition-Notification-To: Ada <ada@example.test>\r\n\r\nbody";
-/// let ask = ReceiptRequest::from_message(raw).unwrap();
+/// let message = MessageParser::new().parse(raw).unwrap();
+/// let ask = ReceiptRequest::from_message(message.root(), &Limits::default()).unwrap();
 /// assert_eq!(ask.notify_to[0].address, "ada@example.test");
 /// assert_eq!(ask.return_path, ReturnPathCheck::Agrees);
 /// ```
@@ -69,6 +76,32 @@ impl Mailbox {
     }
 }
 
+impl TryFrom<&mail_parser::Mailbox<'_>> for Mailbox {
+    type Error = Error;
+
+    /// The address of a parsed mailbox, trimmed, and its display name, trimmed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NotMailbox`] when the mailbox has no address, or the address has no local
+    /// part, no `@` or no domain, or a control character in it.
+    fn try_from(mailbox: &mail_parser::Mailbox<'_>) -> Result<Mailbox, Error> {
+        let address = mailbox
+            .address()
+            .map(str::trim)
+            .filter(|address| is_mailbox(address))
+            .ok_or(Error::new(ErrorKind::NotMailbox))?;
+        Ok(Mailbox {
+            name: mailbox
+                .name()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+            address: address.to_owned(),
+        })
+    }
+}
+
 impl ReceiptRequest {
     /// A request to `notify_to`, with the answer of the return-path comparison.
     #[must_use]
@@ -79,31 +112,24 @@ impl ReceiptRequest {
         }
     }
 
-    /// Whether `raw` asks for a read receipt, and to where, with [`Limits::default`].
+    /// Whether `message` asks for a read receipt, and to where.
     ///
     /// `None` when it does not ask, when every address it names is unusable, when it names
     /// more than [`Limits::max_notify_to`] (a request to a crowd is read as no request at
-    /// all; that bound is this crate's hardening, not RFC 8098's), or when the message is itself a disposition notification: RFC 8098 §3 forbids
-    /// answering one, which is what stops two clients receipting each other's receipts for ever.
+    /// all; that bound is this crate's hardening, not RFC 8098's), or when the message is itself
+    /// a disposition notification: RFC 8098 §3 forbids answering one, which is what stops two
+    /// clients receipting each other's receipts for ever.
+    ///
+    /// Reads only the message's own header fields. A message with raw 8-bit headers in a legacy
+    /// charset should be repaired with [`decode_headers`](crate::decode_headers) before it is
+    /// parsed; that is the caller's, and nothing here re-reads the bytes.
     #[must_use]
-    pub fn from_message(raw: &[u8]) -> Option<ReceiptRequest> {
-        ReceiptRequest::from_message_with(raw, &Limits::default())
-    }
-
-    /// [`ReceiptRequest::from_message`] with the bounds in `limits`. Only the header block is
-    /// read, up to [`Limits::max_headers`].
-    #[must_use]
-    pub fn from_message_with(raw: &[u8], limits: &Limits) -> Option<ReceiptRequest> {
-        let head = split_head(raw).0;
-        let head = head.get(..limits.max_headers()).unwrap_or(head);
-        let decoded = decode_headers_with(head, limits);
-        let head = decoded.as_deref().unwrap_or(head);
-        let message = parser().parse_headers(head)?;
-        if is_disposition_report(&message) {
+    pub fn from_message(message: MessageRef<'_>, limits: &Limits) -> Option<ReceiptRequest> {
+        if is_disposition_report(message) {
             return None;
         }
-        let notify_to = mailboxes(&message, limits.max_notify_to())?;
-        let return_path = compare(&notify_to, return_path(&message));
+        let notify_to = mailboxes(message, limits.max_notify_to())?;
+        let return_path = compare(&notify_to, return_path(message));
         Some(ReceiptRequest {
             notify_to,
             return_path,
@@ -111,15 +137,8 @@ impl ReceiptRequest {
     }
 }
 
-fn parser() -> MessageParser {
-    MessageParser::new()
-        .header(HeaderName::DispositionNotificationTo, HeaderForm::Addresses)
-        .header(HeaderName::ReturnPath, HeaderForm::Addresses)
-        .unknown_headers(HeaderForm::Ignore)
-}
-
-fn is_disposition_report(message: &Message<'_>) -> bool {
-    message.content_type().is_some_and(|ct| {
+fn is_disposition_report(message: MessageRef<'_>) -> bool {
+    message.root_part().content_type().is_some_and(|ct| {
         ct.ctype().eq_ignore_ascii_case("multipart")
             && ct
                 .subtype()
@@ -133,42 +152,42 @@ fn is_disposition_report(message: &Message<'_>) -> bool {
 /// The distinct usable mailboxes of `Disposition-Notification-To`; `None` when there are none,
 /// or more than `max`. Reading stops one past `max`, so a header naming thousands costs no more
 /// than one naming a handful.
-fn mailboxes(message: &Message<'_>, max: usize) -> Option<Vec<Mailbox>> {
+fn mailboxes(message: MessageRef<'_>, max: usize) -> Option<Vec<Mailbox>> {
     let mut out: Vec<Mailbox> = Vec::new();
     for header in message.headers().all(HeaderName::DispositionNotificationTo) {
-        let Some(list) = header.value().as_address() else {
+        let parsed = addresses(header);
+        let Some(list) = parsed.value().as_address() else {
             continue;
         };
         for addr in list.mailboxes() {
-            let Some(email) = addr.address().map(str::trim).filter(|e| is_mailbox(e)) else {
+            let Ok(mailbox) = Mailbox::try_from(&addr) else {
                 continue;
             };
             if out
                 .iter()
-                .any(|kept| kept.address.eq_ignore_ascii_case(email))
+                .any(|kept| kept.address.eq_ignore_ascii_case(&mailbox.address))
             {
                 continue;
             }
             if out.len() >= max {
                 return None;
             }
-            out.push(Mailbox {
-                name: addr
-                    .name()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned),
-                address: email.to_owned(),
-            });
+            out.push(mailbox);
         }
     }
     (!out.is_empty()).then_some(out)
 }
 
+/// A field's raw value as an address list, whatever form the caller's parser gave it.
+fn addresses(header: Header<'_>) -> ParsedValue<'_> {
+    HeaderForm::Addresses.parse(header.raw_value())
+}
+
 /// The topmost `Return-Path`, the one the final delivery wrote, when it names a mailbox.
-fn return_path(message: &Message<'_>) -> Option<String> {
-    let value = message.headers().value(HeaderName::ReturnPath)?;
-    let addr = value.as_address()?.first()?.address()?.trim();
+fn return_path(message: MessageRef<'_>) -> Option<String> {
+    // `Headers::get` gives the last field of a name; the final delivery's is the first.
+    let parsed = addresses(message.headers().all(HeaderName::ReturnPath).next()?);
+    let addr = parsed.value().as_address()?.first()?.address()?.trim();
     is_mailbox(addr).then(|| addr.to_owned())
 }
 

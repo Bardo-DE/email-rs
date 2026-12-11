@@ -2,28 +2,36 @@
 //! `List-Unsubscribe-Post` (RFC 8058) and `List-Id` (RFC 2919); and about writing to it,
 //! `List-Post` (RFC 2369), which a reply to the list is addressed to.
 //!
-//! Pure: this reads headers and says what could be done. Doing it, an HTTPS `POST` or a message
+//! Pure: this reads the headers of a message the caller has parsed with
+//! [`mail_parser::MessageParser`], and says what could be done. Doing it, an HTTPS `POST` or a message
 //! queued for sending, belongs to the caller. A link that is only a web
 //! page is reported here and never fetched anywhere: a `GET` on an unsubscribe link is exactly
 //! what a mail scanner does by accident, and exactly what a sender can use to confirm that an
 //! address is read.
+//!
+//! Every field is read through [`Header::raw_value`], the bytes as written, so the
+//! [`HeaderForm`] the caller's parser was configured to give these fields changes nothing; one
+//! set to [`HeaderForm::Ignore`] keeps the header with an empty parsed value, and it is read all
+//! the same.
 
-use crate::header::{field_value, fields, is_named, split_head};
+use crate::header::value_text;
 use crate::mailto::MailtoUri;
 use crate::{HttpsUrl, Limits};
 use http::Uri;
-use mail_parser::HeaderForm;
+use mail_parser::{Header, HeaderForm, HeaderName, Headers};
 use std::str::FromStr;
 
 /// Everything a message's list headers say.
 ///
 /// ```
-/// use email_headers::{ListHeaders, Unsubscribe};
+/// use email_headers::mail_parser::MessageParser;
+/// use email_headers::{Limits, ListHeaders, Unsubscribe};
 ///
 /// let raw = b"List-Id: News <news.example.test>\r\n\
 ///             List-Unsubscribe: <https://example.test/u/1>, <mailto:leave@example.test>\r\n\
 ///             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nbody";
-/// let list = ListHeaders::from_message(raw);
+/// let message = MessageParser::new().parse(raw).unwrap();
+/// let list = ListHeaders::from_headers(message.root().headers(), &Limits::default());
 /// assert_eq!(list.list_id.as_ref().unwrap().id, "news.example.test");
 /// assert!(matches!(list.preferred(), Some(Unsubscribe::OneClick { .. })));
 /// ```
@@ -106,71 +114,52 @@ impl ListHeaders {
 pub const ONE_CLICK: &str = "List-Unsubscribe=One-Click";
 
 impl ListHeaders {
-    /// Read the list headers of a whole message, with [`Limits::default`].
+    /// Read the list headers of a parsed message's `headers`, with the bounds in `limits`: at
+    /// most [`Limits::max_uris`] URIs of each field, none longer than [`Limits::max_uri`].
     ///
     /// Never fails. A message with no list headers, or with ones that are malformed, has no way
     /// out to offer, which is an empty [`ListHeaders`] rather than an error.
     #[must_use]
-    pub fn from_message(raw: &[u8]) -> ListHeaders {
-        ListHeaders::from_message_with(raw, &Limits::default())
-    }
-
-    /// [`ListHeaders::from_message`] with the bounds in `limits`: the header block is read up
-    /// to [`Limits::max_headers`], and at most [`Limits::max_uris`] URIs of each field.
-    #[must_use]
-    pub fn from_message_with(raw: &[u8], limits: &Limits) -> ListHeaders {
-        read(raw, limits)
-    }
-}
-
-fn read(raw: &[u8], limits: &Limits) -> ListHeaders {
-    let head = split_head(raw).0;
-    let head = head.get(..limits.max_headers()).unwrap_or(head);
-    let fields = fields(head);
-    let values = |name: &str| -> Vec<String> {
-        fields
+    pub fn from_headers(headers: Headers<'_>, limits: &Limits) -> ListHeaders {
+        let values = |name: HeaderName<'static>| -> Vec<String> {
+            headers
+                .all(name)
+                .map(|header: Header<'_>| value_text(header.raw_value()))
+                .collect()
+        };
+        // The URI lists are read as written. RFC 2369 gives them no encoded words (RFC 2047 §5
+        // allows those only in text and phrases), and decoding them would let a word that
+        // decodes to `<` or `>` write a URI the sender never put in angle brackets.
+        let one_click = values(HeaderName::ListUnsubscribePost)
             .iter()
-            .filter(|field| is_named(field, name))
-            .map(|field| field_value(field))
-            .collect()
-    };
-    // The URI lists are read as written. RFC 2369 gives them no encoded words (RFC 2047 §5
-    // allows those only in text and phrases), and decoding them would let a word that decodes
-    // to `<` or `>` write a URI the sender never put in angle brackets.
-    let one_click = values("List-Unsubscribe-Post")
-        .iter()
-        .any(|value| value.trim() == ONE_CLICK);
-    let uris: Vec<String> = values("List-Unsubscribe")
-        .iter()
-        .flat_map(|value| uris_of(value, limits))
-        .take(limits.max_uris())
-        .collect();
-    ListHeaders {
-        list_id: fields
+            .any(|value| value.trim() == ONE_CLICK);
+        let uris: Vec<String> = values(HeaderName::ListUnsubscribe)
             .iter()
-            .find(|field| is_named(field, "List-Id"))
-            .and_then(|field| list_id(&phrase(field))),
-        unsubscribe: methods(&uris, one_click, limits),
-        post_to: values("List-Post")
-            .iter()
-            .flat_map(|value| posts_to(value, limits))
-            .collect(),
+            .flat_map(|value| uris_of(value, limits))
+            .take(limits.max_uris())
+            .collect();
+        ListHeaders {
+            list_id: headers
+                .all(HeaderName::ListId)
+                .next()
+                .and_then(|header| list_id(&phrase(header.raw_value()))),
+            unsubscribe: methods(&uris, one_click, limits),
+            post_to: values(HeaderName::ListPost)
+                .iter()
+                .flat_map(|value| posts_to(value, limits))
+                .collect(),
+        }
     }
 }
 
-/// A `List-Id` field's value with its RFC 2047 encoded words decoded: the description before
-/// the id is a phrase, which is where encoded words belong.
-fn phrase(field: &[u8]) -> String {
-    let value = field
-        .iter()
-        .position(|&b| b == b':')
-        .and_then(|colon| field.get(colon + 1..))
-        .unwrap_or_default();
+/// A `List-Id` field's value (the bytes after the colon) with its RFC 2047 encoded words
+/// decoded: the description before the id is a phrase, which is where encoded words belong.
+fn phrase(value: &[u8]) -> String {
     let parsed = HeaderForm::Text.parse(value);
     parsed
         .value()
         .as_text()
-        .map_or_else(|| field_value(field), str::to_owned)
+        .map_or_else(|| value_text(value), str::to_owned)
 }
 
 /// The addresses one `List-Post` value posts to: those of the first `mailto:` among its URIs that

@@ -35,11 +35,11 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The most bytes of a message's header block read by the readers of
+    /// The most bytes of a message's header block [`decode_headers`](crate::decode_headers)
+    /// repairs; the rest of the block is carried over as it was. The readers of
     /// [`ListHeaders`](crate::ListHeaders), [`AuthenticationResults`](crate::AuthenticationResults)
-    /// and [`ReceiptRequest`](crate::ReceiptRequest), and by
-    /// [`decode_headers_with`](crate::decode_headers_with); the rest of the block is not looked at.
-    /// Default 1 MiB.
+    /// and [`ReceiptRequest`](crate::ReceiptRequest) take a parsed view, so the caller's parser
+    /// bounds what they see. Default 1 MiB.
     #[must_use]
     pub fn max_headers(&self) -> usize {
         self.max_headers

@@ -31,24 +31,24 @@ use mail_parser::MessageParser;
 /// part's bytes are not this function's to reinterpret. Pass only the header block to rewrite
 /// only that.
 ///
+/// This is the step before a parse: a caller that reads a message with
+/// [`mail_parser::MessageParser`] repairs its bytes with this first, since a parser sees only
+/// bytes it must take as UTF-8. [`Limits::max_headers`] bounds how much of the header block is
+/// repaired; the rest of it is carried over as it was.
+///
 /// The detector is shown at most [`Limits::max_charset_probe`] bytes of the foreign fields, and
 /// the charset a message declares is read from its first [`Limits::max_charset_probe`] bytes,
 /// so a large message costs no more than a small one.
 ///
 /// ```
 /// let raw = b"Subject: caf\xe9\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nbody";
-/// let utf8 = email_headers::decode_headers(raw).expect("one field was Latin-1");
+/// let limits = email_headers::Limits::default();
+/// let utf8 = email_headers::decode_headers(raw, &limits).expect("one field was Latin-1");
 /// assert!(utf8.starts_with("Subject: café".as_bytes()));
-/// assert!(email_headers::decode_headers(b"Subject: plain\r\n\r\nbody").is_none());
+/// assert!(email_headers::decode_headers(b"Subject: plain\r\n\r\nbody", &limits).is_none());
 /// ```
 #[must_use]
-pub fn decode_headers(raw: &[u8]) -> Option<Vec<u8>> {
-    decode_headers_with(raw, &Limits::default())
-}
-
-/// [`decode_headers`] with the bounds in `limits`.
-#[must_use]
-pub fn decode_headers_with(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
+pub fn decode_headers(raw: &[u8], limits: &Limits) -> Option<Vec<u8>> {
     let (head, body) = split_head(raw);
     // Only the first `max_headers` bytes, to the end of a line, are looked at; the rest of the
     // block is carried over as it was, so a hostile block costs no more than a bounded one.
@@ -218,8 +218,8 @@ mod tests {
         raw.extend_from_slice(b"\r\n\r\nbody");
         let limits = Limits::default().with_max_charset_probe(16);
         // Still decoded, whatever was guessed: the cap bounds the work, not the result.
-        assert!(decode_headers_with(&raw, &limits).is_some());
-        assert!(decode_headers(b"Subject: plain\r\n\r\n").is_none());
+        assert!(decode_headers(&raw, &limits).is_some());
+        assert!(decode_headers(b"Subject: plain\r\n\r\n", &Limits::default()).is_none());
     }
 
     #[test]

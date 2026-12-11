@@ -55,8 +55,12 @@ impl HttpsUrl {
         if raw.len() > limits.max_uri() {
             return Err(Error::limit(Limit::Uri));
         }
-        let bad = || Error::new(ErrorKind::NotHttpsUrl);
-        let uri = Uri::from_str(raw).map_err(|_| bad())?;
+        let uri = Uri::from_str(raw).map_err(|_| Error::new(ErrorKind::NotHttpsUrl))?;
+        HttpsUrl::checked(uri, raw.to_owned())
+    }
+
+    /// `uri` with the `text` it is written as, if it is `https:` with a host and no credentials.
+    fn checked(uri: Uri, text: String) -> Result<HttpsUrl, Error> {
         let usable = uri
             .scheme_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("https"))
@@ -64,12 +68,11 @@ impl HttpsUrl {
             && uri
                 .authority()
                 .is_some_and(|authority| !authority.as_str().contains('@'));
-        usable
-            .then(|| HttpsUrl {
-                text: raw.to_owned(),
-                uri,
-            })
-            .ok_or_else(bad)
+        if usable {
+            Ok(HttpsUrl { text, uri })
+        } else {
+            Err(Error::new(ErrorKind::NotHttpsUrl))
+        }
     }
 }
 
@@ -96,6 +99,26 @@ impl TryFrom<&str> for HttpsUrl {
     /// As [`HttpsUrl::parse`].
     fn try_from(raw: &str) -> Result<HttpsUrl, Error> {
         raw.parse()
+    }
+}
+
+impl TryFrom<Uri> for HttpsUrl {
+    type Error = Error;
+
+    /// A parsed [`http::Uri`] as an [`HttpsUrl`], checked as [`HttpsUrl::parse`] checks text with
+    /// [`Limits::default`]: the URL is its [`Display`](fmt::Display) form.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NotHttpsUrl`] when `uri` is not `https:` with a host and no credentials;
+    /// [`ErrorKind::LimitExceeded`] with [`Limit::Uri`] when it is longer than
+    /// [`Limits::max_uri`].
+    fn try_from(uri: Uri) -> Result<HttpsUrl, Error> {
+        let text = uri.to_string();
+        if text.len() > Limits::default().max_uri() {
+            return Err(Error::limit(Limit::Uri));
+        }
+        HttpsUrl::checked(uri, text)
     }
 }
 

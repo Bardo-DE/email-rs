@@ -1,14 +1,15 @@
-//! A message's header block as bytes: where it ends, its fields, what one is named and says.
+//! A message's header block as bytes: where it ends, its fields, what one is named.
 //!
-//! Callers that must give a message back byte for byte (a redirect's stamp, a signature's
-//! covered entity, a header re-decoded from its charset) work on these slices rather than on a
-//! parsed tree that has already decoded, re-folded or normalized them away.
+//! Private, and only for the two places that rewrite a message byte for byte before or without
+//! any parse: [`crate::charset`] repairs the bytes a parser would turn into U+FFFD, and
+//! [`crate::date`] replaces one field of a message nobody has parsed. There is no parse to take
+//! offsets from there; the readers of the other modules take mail-parser's views instead.
 
 /// The header block, and everything from the blank line that ends it (CRLF or a bare LF).
 ///
 /// A message with no blank line is all header, which is what a reader would make of it too.
 #[must_use]
-pub fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
     let mut start = 0;
     while let Some(rest) = message.get(start..).filter(|rest| !rest.is_empty()) {
         let len = rest
@@ -27,7 +28,7 @@ pub fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
 /// Each header field, with its continuation lines and line endings, so that concatenating them
 /// gives back the block exactly.
 #[must_use]
-pub fn fields(head: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn fields(head: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut field_start = 0;
     let mut line_start = 0;
@@ -57,32 +58,17 @@ pub fn fields(head: &[u8]) -> Vec<&[u8]> {
 /// no colon, or whose name is not an RFC 5322 field name (§3.6.8: printable US-ASCII, 33 to 126,
 /// except the colon), such as `Foo Bar`: that line names nothing.
 #[must_use]
-pub fn name(field: &[u8]) -> Option<&[u8]> {
+pub(crate) fn name(field: &[u8]) -> Option<&[u8]> {
     let colon = field.iter().position(|&b| b == b':')?;
     let name = field.get(..colon)?.trim_ascii();
     (!name.is_empty() && name.iter().all(|b| b.is_ascii_graphic())).then_some(name)
 }
 
-/// [`name`], or the whole line when it has no colon, so that a caller comparing it to a known
-/// name never matches by accident and never panics.
+/// A field's value as text: the bytes after the colon with the line breaks of its folding taken
+/// out, trimmed; bytes that are not UTF-8 are replaced.
 #[must_use]
-pub fn field_name(field: &[u8]) -> &[u8] {
-    name(field).unwrap_or_else(|| field.trim_ascii())
-}
-
-/// Whether `field` is named `name`, compared whole and without regard to case.
-#[must_use]
-pub fn is_named(field: &[u8], name: &str) -> bool {
-    field_name(field).eq_ignore_ascii_case(name.as_bytes())
-}
-
-/// A field's value, continuation lines joined, trimmed; bytes that are not UTF-8 are replaced.
-#[must_use]
-pub fn field_value(field: &[u8]) -> String {
-    let colon = field.iter().position(|&b| b == b':').map_or(0, |at| at + 1);
-    let unfolded: Vec<u8> = field
-        .get(colon..)
-        .unwrap_or_default()
+pub(crate) fn value_text(value: &[u8]) -> String {
+    let unfolded: Vec<u8> = value
         .iter()
         .copied()
         .filter(|&b| b != b'\r' && b != b'\n')
@@ -117,13 +103,12 @@ mod tests {
         assert_eq!(name(b"Foo Bar: x\r\n"), None);
         assert_eq!(name(b": x\r\n"), None);
         assert_eq!(name("Fr\u{f6}m: x".as_bytes()), None);
-        assert_eq!(field_name(b"Date\r\n"), b"Date");
-        assert!(is_named(b"subject: hi\r\n", "Subject"));
-        assert!(!is_named(b"X-Subject: hi\r\n", "Subject"));
+        assert_eq!(name(b"Foo\tBar: v\r\n"), None);
+        assert_eq!(name(b"X-Odd.Name_1: v\r\n"), Some(&b"X-Odd.Name_1"[..]));
     }
 
     #[test]
     fn a_value_is_unfolded_and_trimmed() {
-        assert_eq!(field_value(b"Subject: one\r\n two\r\n"), "one two");
+        assert_eq!(value_text(b" one\r\n two\r\n"), "one two");
     }
 }

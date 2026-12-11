@@ -3,7 +3,20 @@
 //! Each case is the header block of a message and the methods it should offer. The message is
 //! otherwise ordinary, because the parser is handed whole messages in use too.
 
+use email_headers::mail_parser::{HeaderForm, HeaderName, MessageParser};
 use email_headers::{HttpsUrl, Limits, ListHeaders, ListId, MailtoUri, Unsubscribe};
+
+/// What the default parser's view of `raw` says about the list; nothing when nothing parses.
+fn from_message(raw: &[u8]) -> ListHeaders {
+    from_message_with(raw, &Limits::default())
+}
+
+fn from_message_with(raw: &[u8], limits: &Limits) -> ListHeaders {
+    MessageParser::new()
+        .parse(raw)
+        .map(|message| ListHeaders::from_headers(message.root().headers(), limits))
+        .unwrap_or_default()
+}
 
 fn message(headers: &str) -> Vec<u8> {
     format!(
@@ -130,7 +143,7 @@ fn each_header_offers_the_methods_it_names() {
         ("no header at all", "", vec![]),
     ];
     for (name, headers, expected) in cases {
-        let found = ListHeaders::from_message(&message(headers));
+        let found = from_message(&message(headers));
         assert_eq!(found.unsubscribe, expected, "case: {name}");
     }
 }
@@ -176,7 +189,7 @@ fn a_mailto_is_read_the_way_rfc_6068_writes_it() {
         ("mailto:?subject=nobody", None),
     ];
     for (uri, expected) in cases {
-        let found = ListHeaders::from_message(&message(&format!("List-Unsubscribe: <{uri}>\r\n")));
+        let found = from_message(&message(&format!("List-Unsubscribe: <{uri}>\r\n")));
         assert_eq!(
             found.unsubscribe.into_iter().next(),
             expected,
@@ -187,7 +200,7 @@ fn a_mailto_is_read_the_way_rfc_6068_writes_it() {
 
 #[test]
 fn one_click_is_preferred_then_mail_then_a_page() {
-    let found = ListHeaders::from_message(&message(
+    let found = from_message(&message(
         "List-Unsubscribe: <http://example.test/page>, <mailto:leave@example.test>, \
          <https://example.test/post>\r\n\
          List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
@@ -197,7 +210,7 @@ fn one_click_is_preferred_then_mail_then_a_page() {
         Some(&one_click("https://example.test/post"))
     );
 
-    let found = ListHeaders::from_message(&message(
+    let found = from_message(&message(
         "List-Unsubscribe: <http://example.test/page>, <mailto:leave@example.test>\r\n",
     ));
     assert_eq!(
@@ -205,11 +218,10 @@ fn one_click_is_preferred_then_mail_then_a_page() {
         Some(&mailto(&["leave@example.test"], "", ""))
     );
 
-    let found =
-        ListHeaders::from_message(&message("List-Unsubscribe: <http://example.test/page>\r\n"));
+    let found = from_message(&message("List-Unsubscribe: <http://example.test/page>\r\n"));
     assert_eq!(found.preferred(), Some(&web("http://example.test/page")));
 
-    assert_eq!(ListHeaders::from_message(&message("")).preferred(), None);
+    assert_eq!(from_message(&message("")).preferred(), None);
 }
 
 #[test]
@@ -240,7 +252,7 @@ fn list_id_is_read_for_display() {
         let expected =
             expected.map(|(description, id)| ListId::new(description.map(str::to_owned), id));
         assert_eq!(
-            ListHeaders::from_message(&message(headers)).list_id,
+            from_message(&message(headers)).list_id,
             expected,
             "case: {headers:?}"
         );
@@ -280,7 +292,7 @@ fn list_post_names_where_a_message_to_the_list_goes() {
         ("", &[]),
     ];
     for (headers, want) in cases {
-        let post: Vec<String> = ListHeaders::from_message(&message(headers)).post_to;
+        let post: Vec<String> = from_message(&message(headers)).post_to;
         assert_eq!(post, *want, "case: {headers:?}");
     }
 }
@@ -294,7 +306,7 @@ fn bytes_that_are_not_a_message_offer_nothing_and_do_not_panic() {
         b"\xff\xfe List-Unsubscribe: <mailto:\xff@example.test>\r\n\r\n",
     ] {
         assert_eq!(
-            ListHeaders::from_message(raw).unsubscribe,
+            from_message(raw).unsubscribe,
             ListHeaders::default().unsubscribe
         );
     }
@@ -322,7 +334,7 @@ fn a_header_with_thousands_of_uris_is_read_for_the_first_few() {
         .map(|n| format!("<https://example.test/u/{n}>"))
         .collect::<Vec<_>>()
         .join(", ");
-    let found = ListHeaders::from_message(&message(&format!("List-Unsubscribe: {many}\r\n")));
+    let found = from_message(&message(&format!("List-Unsubscribe: {many}\r\n")));
     assert_eq!(found.unsubscribe.len(), Limits::default().max_uris());
     assert_eq!(
         found.unsubscribe.first(),
@@ -330,14 +342,14 @@ fn a_header_with_thousands_of_uris_is_read_for_the_first_few() {
     );
     // Duplicates the dedupe saw are still one.
     let same = vec!["<https://example.test/u/1>"; 5000].join(", ");
-    let found = ListHeaders::from_message(&message(&format!("List-Unsubscribe: {same}\r\n")));
+    let found = from_message(&message(&format!("List-Unsubscribe: {same}\r\n")));
     assert_eq!(found.unsubscribe.len(), 1);
 }
 
 #[test]
 fn a_uri_past_the_length_limit_is_skipped_and_the_rest_are_kept() {
     let long = format!("<https://example.test/{}>", "a".repeat(20_000));
-    let found = ListHeaders::from_message(&message(&format!(
+    let found = from_message(&message(&format!(
         "List-Unsubscribe: {long}, <mailto:leave@example.test>\r\n"
     )));
     assert_eq!(
@@ -346,32 +358,18 @@ fn a_uri_past_the_length_limit_is_skipped_and_the_rest_are_kept() {
     );
 }
 
-#[test]
-fn the_header_block_is_read_only_up_to_its_limit() {
-    let limits = Limits::default().with_max_headers(64);
-    let raw = message(
-        "X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nList-Unsubscribe: <https://example.test/u>\r\n",
-    );
-    assert!(
-        ListHeaders::from_message_with(&raw, &limits)
-            .unsubscribe
-            .is_empty()
-    );
-    assert_eq!(ListHeaders::from_message(&raw).unsubscribe.len(), 1);
-}
-
 /// An encoded word that decodes to `<` and `>` must not write a URI the sender never bracketed.
 #[test]
 fn an_encoded_word_cannot_inject_a_uri() {
     // `=3C` and `=3E` are `<` and `>`.
-    let found = ListHeaders::from_message(&message(
+    let found = from_message(&message(
         "List-Unsubscribe: <https://example.test/u>, =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n\
          List-Post: =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n",
     ));
     assert_eq!(found.unsubscribe, vec![web("https://example.test/u")]);
     assert!(found.post_to.is_empty());
     // Inside brackets it is text of the URI, which names no scheme anyone acts on.
-    let inside = ListHeaders::from_message(&message(
+    let inside = from_message(&message(
         "List-Unsubscribe: <=?utf-8?Q?mailto:evil@example.test?=>\r\n",
     ));
     assert!(inside.unsubscribe.is_empty());
@@ -380,10 +378,81 @@ fn an_encoded_word_cannot_inject_a_uri() {
 /// `List-Id`'s description is a phrase, where encoded words belong.
 #[test]
 fn a_list_id_description_is_decoded() {
-    let found = ListHeaders::from_message(&message(
+    let found = from_message(&message(
         "List-Id: =?utf-8?Q?Caf=C3=A9?= <cafe.example.test>\r\n",
     ));
     let id = found.list_id.expect("a list id");
     assert_eq!(id.description.as_deref(), Some("Café"));
     assert_eq!(id.id, "cafe.example.test");
+}
+
+const FORMS: [(&str, Option<HeaderForm>); 5] = [
+    ("default", None),
+    ("raw", Some(HeaderForm::Raw)),
+    ("text", Some(HeaderForm::Text)),
+    ("addresses", Some(HeaderForm::Addresses)),
+    ("ignore", Some(HeaderForm::Ignore)),
+];
+
+/// A parser that gives each of `names` `form`, or the default parser for `None`.
+fn parser(names: &[HeaderName<'static>], form: Option<HeaderForm>) -> MessageParser {
+    let mut parser = MessageParser::new();
+    if let Some(form) = form {
+        for name in names {
+            parser = parser.header(name.clone(), form);
+        }
+    }
+    parser
+}
+
+#[test]
+fn the_form_the_parser_gave_the_fields_changes_nothing() {
+    let raw = message(
+        "List-Id: =?utf-8?Q?Caf=C3=A9?= <cafe.example.test>\r\n\
+         List-Unsubscribe: <mailto:leave@example.test?subject=bye>,\r\n <https://example.test/u/abc>\r\n\
+         List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+         List-Post: <mailto:list@example.test>\r\n",
+    );
+    let want = from_message(&raw);
+    assert_eq!(want.unsubscribe.len(), 2);
+    assert!(matches!(
+        want.preferred(),
+        Some(Unsubscribe::OneClick { .. })
+    ));
+    assert_eq!(want.post_to, ["list@example.test"]);
+    assert_eq!(
+        want.list_id
+            .as_ref()
+            .and_then(|id| id.description.as_deref()),
+        Some("Café")
+    );
+    let names = [
+        HeaderName::ListId,
+        HeaderName::ListUnsubscribe,
+        HeaderName::ListUnsubscribePost,
+        HeaderName::ListPost,
+    ];
+    for (label, form) in FORMS {
+        let parsed = parser(&names, form).parse(&raw).expect("a message");
+        let got = ListHeaders::from_headers(parsed.root().headers(), &Limits::default());
+        assert_eq!(got, want, "form: {label}");
+    }
+}
+
+#[test]
+fn an_encoded_word_cannot_inject_a_uri_whatever_the_form() {
+    let raw = message(
+        "List-Unsubscribe: <https://example.test/u>, =?utf-8?Q?=3Cmailto:evil@example.test=3E?=\r\n",
+    );
+    for (label, form) in FORMS {
+        let parsed = parser(&[HeaderName::ListUnsubscribe], form)
+            .parse(&raw)
+            .expect("a message");
+        let got = ListHeaders::from_headers(parsed.root().headers(), &Limits::default());
+        assert_eq!(
+            got.unsubscribe,
+            vec![web("https://example.test/u")],
+            "form: {label}"
+        );
+    }
 }

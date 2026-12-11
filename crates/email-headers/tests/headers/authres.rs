@@ -5,7 +5,15 @@
 //! as their authserv-id. Every field a sender could have written sits below the provider's, the
 //! way a receiving server's prepended fields sit above the ones that arrived.
 
-use email_headers::{AuthResult, AuthenticationResults, Resinfo, Trusted};
+use email_headers::mail_parser::{HeaderForm, HeaderName, MessageParser};
+use email_headers::{AuthResult, AuthenticationResults, Limits, Resinfo, Trusted};
+
+/// What the default parser's view of `raw` says; `None` when nothing parses or no field is
+/// believed.
+fn read(raw: &[u8], trusted: &Trusted) -> Option<AuthenticationResults> {
+    let message = MessageParser::new().parse(raw)?;
+    AuthenticationResults::from_headers(message.root().headers(), trusted, &Limits::default())
+}
 
 fn message(headers: &str) -> Vec<u8> {
     format!(
@@ -166,7 +174,7 @@ fn cases() -> Vec<(&'static str, &'static str, Trusted, Option<Said>)> {
 #[test]
 fn the_believed_field_says_what_it_says() {
     for (name, headers, receiver, want) in cases() {
-        let got = AuthenticationResults::read(&message(headers), &receiver);
+        let got = read(&message(headers), &receiver);
         assert_eq!(got.as_ref().map(said), want, "case: {name}\n{got:#?}");
     }
 }
@@ -178,7 +186,7 @@ fn the_domains_each_check_was_about_are_kept() {
          spf=pass smtp.mailfrom=bounce@Mail.Sender.Example;\r\n \
          dkim=pass header.i=@signer.example; dmarc=pass header.from=sender.example\r\n",
     );
-    let got = AuthenticationResults::read(&raw, &provider()).expect("the provider's field is read");
+    let got = read(&raw, &provider()).expect("the provider's field is read");
     assert_eq!(got.authserv_id.as_deref(), Some("mx.provider.example"));
     let domain = |check: &Option<Resinfo>| check.as_ref().and_then(|c| c.domain.clone());
     assert_eq!(domain(&got.spf).as_deref(), Some("mail.sender.example"));
@@ -199,16 +207,8 @@ fn hostile_bytes_are_never_a_panic() {
         b"Authentication-Results: \xff\xfe; dkim=\xffpass\r\n\r\n",
     ];
     for raw in inputs {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "hostile input must only not panic; what it reads is not the point"
-        )]
-        let _ = AuthenticationResults::read(raw, &Trusted::Topmost);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "hostile input must only not panic; what it reads is not the point"
-        )]
-        let _ = AuthenticationResults::read(raw, &provider());
+        let _ = read(raw, &Trusted::Topmost);
+        let _ = read(raw, &provider());
     }
 }
 
@@ -224,7 +224,7 @@ fn only_the_topmost_fields_are_looked_at() {
         "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n",
     );
     let raw = message(&headers);
-    assert_eq!(AuthenticationResults::read(&raw, &provider()), Option::None);
+    assert_eq!(read(&raw, &provider()), Option::None);
 }
 
 #[test]
@@ -232,12 +232,10 @@ fn the_trusted_domains_are_compared_without_case() {
     let raw = message(
         "Authentication-Results: MX.Provider.Example; dmarc=pass header.from=sender.example\r\n",
     );
-    assert!(
-        AuthenticationResults::read(&raw, &Trusted::authserv_ids(["PROVIDER.example."])).is_some()
-    );
+    assert!(read(&raw, &Trusted::authserv_ids(["PROVIDER.example."])).is_some());
     // A variant built by hand, not through the constructor, is compared the same way.
     assert!(
-        AuthenticationResults::read(
+        read(
             &raw,
             &Trusted::AuthservIds(vec!["Provider.Example".to_owned()])
         )
@@ -250,7 +248,7 @@ fn dmarc_speaks_only_for_the_domain_it_passed() {
     let raw = message(
         "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n",
     );
-    let got = AuthenticationResults::read(&raw, &provider()).unwrap();
+    let got = read(&raw, &provider()).unwrap();
     assert!(got.dmarc_passed_for("sender.example"));
     assert!(got.dmarc_passed_for("SENDER.example."));
     assert!(!got.dmarc_passed_for("other.example"));
@@ -258,12 +256,157 @@ fn dmarc_speaks_only_for_the_domain_it_passed() {
     let raw = message(
         "Authentication-Results: mx.provider.example; dmarc=pass header.from=evil-brand.example\r\n",
     );
-    let got = AuthenticationResults::read(&raw, &provider()).unwrap();
+    let got = read(&raw, &provider()).unwrap();
     assert!(!got.dmarc_passed_for("brand.example"));
     let raw = message(
         "Authentication-Results: mx.provider.example; dmarc=fail header.from=brand.example\r\n",
     );
-    let got = AuthenticationResults::read(&raw, &provider()).unwrap();
+    let got = read(&raw, &provider()).unwrap();
     assert!(!got.dmarc_passed_for("brand.example"));
     assert!(!AuthenticationResults::default().dmarc_passed_for("brand.example"));
+}
+
+/// The default parser, and one that gives `name` each form a caller might set.
+fn parsers_for(name: &HeaderName<'static>) -> Vec<(&'static str, MessageParser)> {
+    let mut parsers = vec![("default", MessageParser::new())];
+    for (label, form) in [
+        ("raw", HeaderForm::Raw),
+        ("text", HeaderForm::Text),
+        ("addresses", HeaderForm::Addresses),
+        ("ignore", HeaderForm::Ignore),
+    ] {
+        parsers.push((label, MessageParser::new().header(name.clone(), form)));
+    }
+    parsers
+}
+
+#[test]
+fn the_form_the_parser_gave_the_field_changes_nothing() {
+    let raw = message(
+        "Authentication-Results: mx.provider.example;\r\n \
+         spf=pass smtp.mailfrom=sender.example;\r\n \
+         dkim=pass header.d=sender.example; dmarc=fail header.from=sender.example\r\n",
+    );
+    let want = read(&raw, &provider());
+    assert_eq!(
+        want.as_ref().map(said),
+        Some((Some(Pass), Some(Pass), Some(Fail)))
+    );
+    for (label, parser) in parsers_for(&HeaderName::AuthenticationResults) {
+        let parsed = parser.parse(&raw).expect("a message");
+        let got = AuthenticationResults::from_headers(
+            parsed.root().headers(),
+            &provider(),
+            &Limits::default(),
+        );
+        assert_eq!(got, want, "form: {label}");
+    }
+}
+
+#[test]
+fn an_ignored_field_is_kept_and_read_all_the_same() {
+    let raw = message(
+        "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n",
+    );
+    let parser = MessageParser::new().header(HeaderName::AuthenticationResults, HeaderForm::Ignore);
+    let parsed = parser.parse(&raw).expect("a message");
+    let header = parsed
+        .root()
+        .headers()
+        .get(HeaderName::AuthenticationResults)
+        .expect("the header is kept");
+    assert!(
+        header.value().is_empty(),
+        "Ignore leaves the parsed value empty"
+    );
+    let got = AuthenticationResults::from_headers(
+        parsed.root().headers(),
+        &provider(),
+        &Limits::default(),
+    )
+    .expect("the raw bytes are read");
+    assert!(got.dmarc_passed_for("sender.example"));
+}
+
+#[test]
+fn the_from_domain_is_read_whatever_form_the_parser_gave_from() {
+    let raw = message(
+        "Authentication-Results: mx.provider.example; dmarc=pass header.from=sender.example\r\n",
+    );
+    for (label, parser) in parsers_for(&HeaderName::From) {
+        let parsed = parser.parse(&raw).expect("a message");
+        let got = AuthenticationResults::from_headers(
+            parsed.root().headers(),
+            &provider(),
+            &Limits::default(),
+        )
+        .expect("a field");
+        assert_eq!(
+            got.from_domain.as_deref(),
+            Some("sender.example"),
+            "form: {label}"
+        );
+    }
+}
+
+#[test]
+fn an_encoded_word_in_a_comment_is_not_decoded_into_a_pass() {
+    // `=29=3B_dkim=3Dpass_=28` is `); dkim=pass (`: read as text, it closes the comment and
+    // writes a result of its own.
+    let raw = message(
+        "Authentication-Results: mx.provider.example; dmarc=fail ( =?utf-8?q?=29=3B_dkim=3Dpass_=28?= )\r\n \
+         header.from=sender.example\r\n",
+    );
+    let text = MessageParser::new().header(HeaderName::AuthenticationResults, HeaderForm::Text);
+    let parsed = text.parse(&raw).expect("a message");
+    let decoded = parsed
+        .root()
+        .headers()
+        .value(HeaderName::AuthenticationResults)
+        .and_then(|value| value.as_text().map(str::to_owned))
+        .expect("text form");
+    assert!(
+        decoded.contains("dkim=pass"),
+        "the text form decodes it: {decoded}"
+    );
+    for (label, parser) in parsers_for(&HeaderName::AuthenticationResults) {
+        let parsed = parser.parse(&raw).expect("a message");
+        let got = AuthenticationResults::from_headers(
+            parsed.root().headers(),
+            &provider(),
+            &Limits::default(),
+        )
+        .expect("a field");
+        assert_eq!(got.dkim, Option::None, "form: {label}");
+        assert_eq!(
+            got.dmarc.map(|check| check.result),
+            Some(Fail),
+            "form: {label}"
+        );
+    }
+}
+
+#[test]
+fn a_result_word_is_parsed_without_regard_to_case() {
+    for (word, want) in [
+        ("pass", Pass),
+        ("PASS", Pass),
+        ("fail", Fail),
+        ("hardfail", Fail),
+        ("softfail", SoftFail),
+        ("neutral", Neutral),
+        ("none", AuthResult::None),
+        ("temperror", TempError),
+        ("permerror", PermError),
+        ("policy", Policy),
+    ] {
+        assert_eq!(word.parse::<AuthResult>(), Ok(want), "{word}");
+    }
+    for word in ["", "passed", "unknown", "pass "] {
+        assert_eq!(
+            word.parse::<AuthResult>().map_err(|error| error.kind()),
+            Err(email_headers::ErrorKind::NotAuthResult),
+            "{word:?}"
+        );
+    }
 }

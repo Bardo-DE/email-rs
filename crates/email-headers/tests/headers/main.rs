@@ -6,7 +6,6 @@
 mod authres;
 mod charset;
 mod date;
-mod header;
 mod https_url;
 mod list;
 mod receipt;

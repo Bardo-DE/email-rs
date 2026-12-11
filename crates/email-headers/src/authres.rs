@@ -1,7 +1,15 @@
 //! What the receiving server says it checked about a message's sender: `Authentication-Results`
 //! (RFC 8601), read for SPF (RFC 7208), DKIM (RFC 6376) and DMARC (RFC 7489).
 //!
-//! Pure, and read on demand from the raw message: the header is in the bytes the server sent.
+//! Pure, and read from the headers of a message the caller has parsed with
+//! [`mail_parser::MessageParser`]. The field is read through [`Header::raw_value`], the bytes as
+//! the server wrote them, so the form the caller's parser was configured to give the field cannot
+//! change what is read. That is a security property: an RFC 2047 encoded word inside a comment or
+//! a quoted string must never decode into `; dkim=pass`, as it would under
+//! [`HeaderForm::Text`].
+//!
+//! A parser set to [`HeaderForm::Ignore`] for the field keeps the header with an empty parsed
+//! value and its offsets, so it is read just the same.
 //!
 //! **Whose word it is decides everything.** The field is plain text, and anyone can write one
 //! into a message before sending it. What makes a result worth showing is the server that wrote
@@ -16,9 +24,9 @@
 //!
 //! Every other field is ignored whatever it says: a `dkim=pass` further down counts for nothing.
 
-use crate::Limits;
-use crate::header::split_head;
-use mail_parser::{HeaderForm, HeaderName, MessageParser};
+use crate::{Error, ErrorKind, Limits};
+use mail_parser::{Header, HeaderForm, HeaderName, Headers};
+use std::str::FromStr;
 
 /// Which server's `Authentication-Results` to believe, by the authserv-id (RFC 8601 §2.5) that
 /// opens each field.
@@ -81,6 +89,32 @@ pub enum AuthResult {
     Unknown,
 }
 
+impl FromStr for AuthResult {
+    type Err = Error;
+
+    /// An RFC 8601 result word (§2.7), without regard to case: `pass`, `fail` (and SPF's older
+    /// `hardfail`), `softfail`, `neutral`, `none`, `temperror`, `permerror` or `policy`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NotAuthResult`] for any other word; [`AuthResult::Unknown`] is what the
+    /// readers of a field make of one, and is not a word.
+    fn from_str(word: &str) -> Result<AuthResult, Error> {
+        match word.to_ascii_lowercase().as_str() {
+            "pass" => Ok(AuthResult::Pass),
+            // `hardfail` is an older spelling of SPF's `fail`.
+            "fail" | "hardfail" => Ok(AuthResult::Fail),
+            "softfail" => Ok(AuthResult::SoftFail),
+            "neutral" => Ok(AuthResult::Neutral),
+            "none" => Ok(AuthResult::None),
+            "temperror" => Ok(AuthResult::TempError),
+            "permerror" => Ok(AuthResult::PermError),
+            "policy" => Ok(AuthResult::Policy),
+            _ => Err(Error::new(ErrorKind::NotAuthResult)),
+        }
+    }
+}
+
 /// One method's outcome (RFC 8601's resinfo), and the domain it was about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -104,11 +138,19 @@ impl Resinfo {
 /// The trusted field's results. A method it does not mention is `None`.
 ///
 /// ```
-/// use email_headers::{AuthResult, AuthenticationResults, Trusted};
+/// use email_headers::mail_parser::MessageParser;
+/// use email_headers::{AuthResult, AuthenticationResults, Limits, Trusted};
 ///
 /// let raw = b"Authentication-Results: mx.example.test; dkim=pass header.d=sender.test;\r\n \
 ///             dmarc=pass header.from=sender.test\r\nFrom: a@sender.test\r\n\r\n";
-/// let results = AuthenticationResults::read(raw, &Trusted::authserv_ids(["example.test"])).unwrap();
+/// let message = MessageParser::new().parse(raw).unwrap();
+/// let trusted = Trusted::authserv_ids(["example.test"]);
+/// let results = AuthenticationResults::from_headers(
+///     message.root().headers(),
+///     &trusted,
+///     &Limits::default(),
+/// )
+/// .unwrap();
 /// assert_eq!(results.dkim.as_ref().unwrap().result, AuthResult::Pass);
 /// assert!(results.dmarc_passed_for("sender.test"));
 /// ```
@@ -135,24 +177,39 @@ pub struct AuthenticationResults {
 }
 
 impl AuthenticationResults {
-    /// The results of the one field in `raw`'s headers that `trusted` believes, or `None` when no
-    /// field is trusted or the trusted one cannot be read. The body is not read. Read with
-    /// [`Limits::default`].
+    /// The results of the one `Authentication-Results` field in `headers` that `trusted`
+    /// believes, or `None` when no field is trusted or the trusted one cannot be read. Only the
+    /// topmost [`Limits::max_auth_fields`] fields are looked at.
+    ///
+    /// Every field is read from [`Header::raw_value`], so the [`HeaderForm`] the caller's parser
+    /// gave `Authentication-Results` (or [`HeaderForm::Ignore`], which keeps the header with an
+    /// empty value) changes nothing. The `From` domain is read from the raw `From` the same
+    /// way, as an address list. Charset repair of a legacy 8-bit message
+    /// ([`decode_headers`](crate::decode_headers)) is the caller's, before it parses.
     #[must_use]
-    pub fn read(raw: &[u8], trusted: &Trusted) -> Option<AuthenticationResults> {
-        AuthenticationResults::read_with(raw, trusted, &Limits::default())
-    }
-
-    /// [`AuthenticationResults::read`] with the bounds in `limits`: the header block is read up
-    /// to [`Limits::max_headers`], and only the topmost [`Limits::max_auth_fields`] fields are
-    /// looked at.
-    #[must_use]
-    pub fn read_with(
-        raw: &[u8],
+    pub fn from_headers(
+        headers: Headers<'_>,
         trusted: &Trusted,
         limits: &Limits,
     ) -> Option<AuthenticationResults> {
-        read(raw, trusted, limits)
+        // In the order they appear: the topmost is the first.
+        let mut fields = headers
+            .all(HeaderName::AuthenticationResults)
+            .take(limits.max_auth_fields())
+            .map(|header: Header<'_>| unfold(&String::from_utf8_lossy(header.raw_value())));
+        let field = match trusted {
+            Trusted::Topmost => fields.next()?,
+            Trusted::AuthservIds(domains) => fields.find(|field| {
+                authserv_id(field).is_some_and(|id| {
+                    domains
+                        .iter()
+                        .any(|domain| under(&id, &domain.to_ascii_lowercase()))
+                })
+            })?,
+        };
+        let mut out = results(&field)?;
+        out.from_domain = from_domain(headers);
+        Some(out)
     }
 
     /// Whether the receiving server's word lets a message show `from_domain`'s logo, or
@@ -172,37 +229,17 @@ impl AuthenticationResults {
     }
 }
 
-fn read(raw: &[u8], trusted: &Trusted, limits: &Limits) -> Option<AuthenticationResults> {
-    let head = split_head(raw).0;
-    let raw = head.get(..limits.max_headers()).unwrap_or(head);
-    // Raw, not text: the field is structured and never carries encoded words. Decoding them
-    // would let a value inside a comment or a quoted string turn into `; dkim=pass`.
-    let parser = MessageParser::new()
-        .header(HeaderName::AuthenticationResults, HeaderForm::Raw)
-        .header(HeaderName::From, HeaderForm::Addresses)
-        .unknown_headers(HeaderForm::Ignore);
-    let message = parser.parse_headers(raw)?;
-    // In the order they appear: the topmost is the last one added.
-    let mut fields = message
-        .headers()
-        .all(HeaderName::AuthenticationResults)
-        .take(limits.max_auth_fields())
-        .map(|header| unfold(&String::from_utf8_lossy(header.raw_value())));
-    let field = match trusted {
-        Trusted::Topmost => fields.next()?,
-        Trusted::AuthservIds(domains) => fields.find(|field| {
-            authserv_id(field)
-                .is_some_and(|id| domains.iter().any(|d| under(&id, &d.to_ascii_lowercase())))
-        })?,
-    };
-    let mut out = results(&field)?;
-    out.from_domain = message
-        .from()
-        .filter(|from| from.mailboxes().count() == 1)
-        .and_then(|from| from.first()?.address())
-        .map(domain_of)
-        .filter(|domain| !domain.is_empty());
-    Some(out)
+/// The domain of the one address in the last `From`, read from its raw bytes.
+fn from_domain(headers: Headers<'_>) -> Option<String> {
+    let parsed = headers
+        .get(HeaderName::From)?
+        .parse_as(HeaderForm::Addresses);
+    let list = parsed.value().as_address()?;
+    if list.mailboxes().count() != 1 {
+        return None;
+    }
+    let domain = domain_of(list.first()?.address()?);
+    (!domain.is_empty()).then_some(domain)
 }
 
 /// Whether `host` is `domain` or a name under it, by whole labels.
@@ -317,19 +354,9 @@ fn keyword_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
+/// A result word as the readers take it: a word that is not one is [`AuthResult::Unknown`].
 fn verdict(word: &str) -> AuthResult {
-    match word.to_ascii_lowercase().as_str() {
-        "pass" => AuthResult::Pass,
-        // `hardfail` is an older spelling of SPF's `fail`.
-        "fail" | "hardfail" => AuthResult::Fail,
-        "softfail" => AuthResult::SoftFail,
-        "neutral" => AuthResult::Neutral,
-        "none" => AuthResult::None,
-        "temperror" => AuthResult::TempError,
-        "permerror" => AuthResult::PermError,
-        "policy" => AuthResult::Policy,
-        _ => AuthResult::Unknown,
-    }
+    word.parse().unwrap_or(AuthResult::Unknown)
 }
 
 /// `ptype.property=value` pairs, key lower case. `reason=` is a reasonspec, not a property, and
