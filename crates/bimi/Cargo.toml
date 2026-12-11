@@ -8,18 +8,23 @@ authors.workspace = true
 repository.workspace = true
 description = "Brand Indicators for Message Identification: the BIMI DNS record, and the rule that says whether a message may show its sender's logo. No I/O."
 readme = "README.md"
+autotests = false
 include = ["src/**", "tests/**", "LICENSE-*", "README.md", "Cargo.toml"]
 keywords = ["email", "bimi", "dmarc", "brand", "dns"]
 categories = ["email", "parser-implementations"]
 
 [dependencies]
-# The one `HttpsUrl` (credentials refused) and the `AuthenticationResults` the logo rule reads.
-email-headers.workspace = true
+# The type of the `l=` and `a=` URLs; http 1.x is part of this crate's public API.
+http.workspace = true
 thiserror.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[test]]
+name = "bimi"
+path = "tests/bimi/main.rs"
 
 [lints]
 workspace = true

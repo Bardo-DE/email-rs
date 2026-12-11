@@ -15,4 +15,7 @@ mod error;
 mod record;
 
 pub use error::{Error, ErrorKind, Result};
-pub use record::{BimiRecord, DmarcPolicy, DmarcRecord, MAX_RECORD_LEN, MAX_RECORDS, enforced};
+pub use record::{
+    AuthorDomain, BimiRecord, DmarcPolicy, DmarcRecord, MAX_RECORD_LEN, MAX_RECORDS, MAX_URL_LEN,
+    enforced,
+};
