@@ -27,7 +27,6 @@ flate2 = "1.1.11"
 hex = "0.4.3"
 http = "1.4"
 hmac = "0.12.1"
-http = "1.4"
 jiff = "0.2"
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 percent-encoding = "2.3.2"
@@ -40,7 +39,6 @@ sha2 = "0.10.9"
 tempfile = "3.27"
 thiserror = "2.0.21"
 toml = "1.2"
-url = "2.5.9"
 zeroize = "1.9.2"
 
 # S/MIME's tests generate RSA keys and derive PKCS#12 keys with 100 000 rounds of SHA-256;
