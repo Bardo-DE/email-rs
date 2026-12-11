@@ -305,12 +305,7 @@ pub fn assert_scrubbed(css: &str, max_depth: usize, declarations_only: bool) {
             "{name}( survived the CSS scrub: {css:?}"
         );
     }
-    // In a `style` attribute an at-rule is not CSS a browser reads (and its `url()` is gone
-    // with the rest); in a sheet `@import` must not be left.
-    assert!(
-        declarations_only || !has_at_rule(&rest, "import"),
-        "@import survived: {css:?}"
-    );
+    assert!(!has_at_rule(&rest, "import"), "@import survived: {css:?}");
     // The scrub writes an empty `/**/` where it took something out, so that the tokens on
     // either side cannot run together; any other comment is one it let through.
     assert!(

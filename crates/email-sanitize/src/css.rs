@@ -326,17 +326,32 @@ impl Walk {
             | Token::CDC
             | Token::BadString(_)
             | Token::Delim('<') => return Walk { mode, mark },
+            // `@import` fetches a sheet. It only works first in a sheet, but it is dropped
+            // wherever it turns up, so no reader of the output has to know that: with the rest
+            // of its statement where it could be one, on its own inside a value.
+            Token::AtKeyword(name) if name.eq_ignore_ascii_case(IMPORT_RULE) => {
+                return match mode {
+                    Mode::Value => Walk { mode, mark },
+                    Mode::Rules { at_rule } => {
+                        skip_declaration(parser);
+                        Walk {
+                            mode: Mode::Rules { at_rule },
+                            mark,
+                        }
+                    }
+                    Mode::Declarations { .. } => {
+                        skip_declaration(parser);
+                        Walk {
+                            mode: Mode::Declarations { at_start: true },
+                            mark,
+                        }
+                    }
+                };
+            }
             _ => {}
         }
         let mode = match mode {
             Mode::Rules { at_rule } => match &token {
-                Token::AtKeyword(name) if name.eq_ignore_ascii_case(IMPORT_RULE) => {
-                    skip_declaration(parser);
-                    return Walk {
-                        mode: Mode::Rules { at_rule },
-                        mark,
-                    };
-                }
                 Token::AtKeyword(name) => Mode::Rules {
                     at_rule: Some(name.to_ascii_lowercase()),
                 },

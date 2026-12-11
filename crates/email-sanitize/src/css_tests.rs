@@ -306,6 +306,35 @@ fn a_position_is_kept_only_when_its_value_is_a_placed_keyword() {
     );
 }
 
+/// `@import` is dropped wherever it turns up, not only first in a sheet where it works: in a
+/// rule's block, in a style attribute, in a value. (Found by fuzzing.)
+#[test]
+fn an_import_goes_wherever_it_is() {
+    for (context, css) in [
+        (
+            Context::Rules,
+            "a{color:red;@import url(https://t.test/s.css);margin:0}",
+        ),
+        (Context::Rules, "a{color:red;@IMPORT 'x';margin:0}"),
+        (Context::Rules, "@media print{@import 'x';p{margin:0}}"),
+        (Context::Declarations, "color:red;@import url(x);margin:0"),
+        (Context::Declarations, "color:red;@\\69mport 'x';margin:0"),
+        (Context::Rules, "a{width:calc(1px @import 'x')}"),
+    ] {
+        let kept = scrub_to(css, context, 64).to_ascii_lowercase();
+        assert!(!kept.contains("@import"), "{css} gave {kept}");
+        assert!(!kept.contains("@\\69mport"), "{css} gave {kept}");
+    }
+    assert_eq!(
+        scrub_to(
+            "color:red;@import url(x);margin:0",
+            Context::Declarations,
+            64
+        ),
+        "color:red;margin:0"
+    );
+}
+
 /// Nested past the limit, the declaration or the rule holding it goes; the rest stays. A
 /// hundred thousand brackets must not take the stack with them.
 #[test]
