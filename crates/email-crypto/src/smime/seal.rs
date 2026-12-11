@@ -230,7 +230,7 @@ fn signed(
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
     let digest = signer.key().digest();
-    let signature = signed_data(entity, signer, digest, now)?;
+    let signature = signed_data(entity, signer, digest, now, rng)?;
     let boundary = boundary(boundary_prefix, rng);
     let opening = wire::smime_signed_opening(digest.micalg(), &boundary);
     let signature_part = wire::smime_signature_head(&boundary);
@@ -278,6 +278,7 @@ fn signed_data(
     signer: &Identity,
     digest: DigestAlg,
     now: SystemTime,
+    rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
     let content_digest = digest.hash(entity);
     let since = std::time::Duration::from_secs(unix_secs(now));
@@ -303,7 +304,7 @@ fn signed_data(
     let to_sign = signed_attrs
         .to_der()
         .map_err(|e| smime_error("the signed attributes", e))?;
-    let (signature, signature_algorithm) = signer.key().sign(&digest.hash(&to_sign))?;
+    let (signature, signature_algorithm) = signer.key().sign(&digest.hash(&to_sign), rng)?;
     let tbs = &signer.cert().inner.tbs_certificate;
     let signer_info = SignerInfo {
         version: CmsVersion::V1,

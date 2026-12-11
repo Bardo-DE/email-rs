@@ -10,8 +10,8 @@
 //! [`Standing::problem_when_encrypting`].
 
 use pgp::composed::{SignedKeyDetails, SignedPublicKey, SignedPublicSubKey};
-use pgp::packet::{KeyFlags, RevocationCode, Signature, SignatureType};
-use pgp::types::KeyDetails as _;
+use pgp::packet::{Features, KeyFlags, RevocationCode, Signature, SignatureType};
+use pgp::types::{KeyDetails as _, KeyVersion, SignedUser};
 
 /// What is wrong with a key for a use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,11 @@ impl Standing {
             return Some(Problem::Expired);
         }
         None
+    }
+
+    /// Whether the key's expiration time had passed at `now`, whole seconds since the epoch.
+    pub fn expired_at(&self, now: u64) -> bool {
+        self.expires.is_some_and(|end| now >= end)
     }
 
     /// When the key stops being valid, if it does, in seconds since the epoch.
@@ -191,6 +196,78 @@ pub(super) fn subkey_signs(sub: &SignedPublicSubKey) -> bool {
         sub.key.algorithm().can_sign()
     } else {
         flags.sign()
+    }
+}
+
+/// Whether a subkey that signs has proved it agrees to be the primary key's: its newest binding
+/// carries a primary key binding signature (type 0x19, RFC 9580 section 5.2.1) made by the subkey
+/// over the primary key and itself, and that signature verifies.
+///
+/// rPGP checks this only for a binding that sets the sign flag, so a key bound with no flags
+/// at all, which this crate takes to be a signer by its algorithm, would otherwise let a primary
+/// key adopt any other key's material as its own subkey and have that key's signatures read as
+/// its own.
+pub(super) fn backsigned(primary: &SignedPublicKey, sub: &SignedPublicSubKey) -> bool {
+    newest(
+        sub.signatures
+            .iter()
+            .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding)),
+    )
+    .and_then(Signature::embedded_signature)
+    .is_some_and(|back| {
+        back.verify_primary_key_binding(&sub.key, &primary.primary_key)
+            .is_ok()
+    })
+}
+
+/// Whether a user id still stands by its own certifications: the newest certification
+/// (0x10 to 0x13) exists, no certification revocation (0x30) is as new, and, when `now` is given,
+/// the certification's own signature expiration time has not passed. Every signature here was
+/// made by the key itself: the others were dropped when the key was read.
+pub(super) fn user_stands(user: &SignedUser, now: Option<u64>) -> bool {
+    let made = |sig: &Signature| sig.created().map_or(0, |at| u64::from(at.as_secs()));
+    let Some(certification) = newest(user.signatures.iter().filter(|sig| {
+        matches!(
+            sig.typ(),
+            Some(
+                SignatureType::CertGeneric
+                    | SignatureType::CertPersona
+                    | SignatureType::CertCasual
+                    | SignatureType::CertPositive
+            )
+        )
+    })) else {
+        return false;
+    };
+    let revoked = user.signatures.iter().any(|sig| {
+        sig.typ() == Some(SignatureType::CertRevocation) && made(sig) >= made(certification)
+    });
+    let expired = now.is_some_and(|now| {
+        certification
+            .signature_expiration_time()
+            .and_then(|duration| duration.as_secs())
+            .is_some_and(|secs| now >= made(certification).saturating_add(u64::from(secs)))
+    });
+    !revoked && !expired
+}
+
+/// Which encrypted-data packets a key's owner reads, by the Features its newest self-signature
+/// states (RFC 9580 section 5.2.3.32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reads {
+    /// SEIPD version 1. Every version 4 key reads it; a version 6 key says so.
+    pub v1: bool,
+    /// SEIPD version 2. Every version 6 key reads it; a version 4 key says so.
+    pub v2: bool,
+}
+
+pub(super) fn reads(key: &SignedPublicKey) -> Reads {
+    let features = newest(self_signatures(&key.details).filter(|sig| sig.features().is_some()))
+        .and_then(Signature::features);
+    let v6 = key.primary_key.version() == KeyVersion::V6;
+    Reads {
+        v1: !v6 || features.is_some_and(Features::seipd_v1),
+        v2: v6 || features.is_some_and(Features::seipd_v2),
     }
 }
 

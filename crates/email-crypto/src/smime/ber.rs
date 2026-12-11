@@ -41,7 +41,7 @@ where
 {
     match T::from_der(bytes) {
         Ok(value) => Ok(Some(value)),
-        Err(_) => match to_der(bytes, implicit, limits.max_nodes) {
+        Err(_) => match to_der(bytes, implicit, limits.max_nodes()) {
             Ok(der) => Ok(T::from_der(&der).ok()),
             Err(Failure::TooManyNodes) => Err(Error::limit(Limit::Nodes)),
             Err(Failure::NotBer) => Ok(None),

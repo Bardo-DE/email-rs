@@ -121,8 +121,15 @@ pub fn authority(label: &str, seed: u64) -> Authority {
 pub struct Mark<'a> {
     /// Its subject alternative names.
     pub domains: &'a [&'a str],
-    /// The logo it carries, as the `data:` URL holds it.
+    /// The logo it carries, as the `data:` URL holds it (before it is gzipped, if
+    /// [`gzipped`](Mark::gzipped) says so).
     pub logo: &'a [u8],
+    /// Whether the certificate carries the logo gzipped, as `image/svg+xml+gzip`, the way the
+    /// BIMI guidelines have it; the stated hash is then over the gzip stream.
+    pub gzipped: bool,
+    /// Whether the certificate carries a critical name constraints extension, which is not
+    /// processed.
+    pub critical_name_constraints: bool,
     /// The SHA-256 it states for the logo; `None` for the true one.
     pub stated_hash: Option<Vec<u8>>,
     pub purposes: Vec<const_oid::ObjectIdentifier>,
@@ -135,6 +142,8 @@ impl<'a> Mark<'a> {
         Mark {
             domains,
             logo,
+            gzipped: false,
+            critical_name_constraints: false,
             stated_hash: None,
             purposes: vec![MARK_PURPOSE],
             valid: (at(2026, 1, 1), at(2027, 6, 1)),
@@ -168,13 +177,31 @@ pub fn pem(by: &Authority, mark: &Mark<'_>) -> Vec<u8> {
     builder
         .add_extension(&ExtendedKeyUsage(mark.purposes.clone()))
         .unwrap();
+    let carried = if mark.gzipped {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(mark.logo).unwrap();
+        gz.finish().unwrap()
+    } else {
+        mark.logo.to_vec()
+    };
     let hash = mark
         .stated_hash
         .clone()
-        .unwrap_or_else(|| sha2::Sha256::digest(mark.logo).to_vec());
+        .unwrap_or_else(|| sha2::Sha256::digest(&carried).to_vec());
+    let media = if mark.gzipped {
+        "image/svg+xml+gzip"
+    } else {
+        "image/svg+xml"
+    };
     builder
-        .add_extension(&Logotype(logotype(mark.logo, &hash)))
+        .add_extension(&Logotype(logotype(&carried, &hash, media)))
         .unwrap();
+    if mark.critical_name_constraints {
+        builder
+            .add_extension(&super::smime::CriticalNameConstraints)
+            .unwrap();
+    }
     let leaf = cert_of(&builder.build::<p256::ecdsa::DerSignature>().unwrap());
     format!(
         "{}{}",
@@ -219,12 +246,12 @@ fn element(tag: u8, content: &[u8]) -> Vec<u8> {
     [&[tag][..], &length[..], content].concat()
 }
 
-/// RFC 3709's LogotypeExtn with one subject logo: `logo` as a base64 `data:` URL, stated with
-/// `sha256`.
-fn logotype(logo: &[u8], sha256: &[u8]) -> Vec<u8> {
+/// RFC 3709's LogotypeExtn with one subject logo: `logo` as a base64 `data:` URL of media type
+/// `media`, stated with `sha256`.
+fn logotype(logo: &[u8], sha256: &[u8], media: &str) -> Vec<u8> {
     use base64::Engine as _;
     let uri = format!(
-        "data:image/svg+xml;base64,{}",
+        "data:{media};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(logo)
     );
     let sha256_oid = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
@@ -236,7 +263,7 @@ fn logotype(logo: &[u8], sha256: &[u8]) -> Vec<u8> {
     let details = element(
         0x30,
         &[
-            element(0x16, b"image/svg+xml"),
+            element(0x16, media.as_bytes()),
             element(0x30, &hash),
             element(0x30, &element(0x16, uri.as_bytes())),
         ]

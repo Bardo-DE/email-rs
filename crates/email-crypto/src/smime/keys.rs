@@ -112,14 +112,18 @@ impl PrivateKey {
     /// is not RSA, P-256 or P-384.
     pub fn from_pkcs8_der(der: &[u8], limits: &Limits) -> Result<PrivateKey> {
         use pkcs8::DecodePrivateKey;
-        use rsa::traits::PublicKeyParts as _;
         limits.check_input(der.len())?;
         let info = pkcs8::PrivateKeyInfo::from_der(der).map_err(|e| smime_error("a key", e))?;
         let oid = info.algorithm.oid;
         if oid == asn1::RSA_ENCRYPTION {
+            // The size is read from the key's own encoding first: the RSA implementation
+            // refuses a modulus over 4096 bits as malformed, which would hide that it was only
+            // too large.
+            let pkcs1 = rsa::pkcs1::RsaPrivateKey::from_der(info.private_key)
+                .map_err(|e| smime_error("an RSA key", e))?;
+            limits.check_rsa_bits(asn1::bit_length(pkcs1.modulus.as_bytes()))?;
             let key = rsa::RsaPrivateKey::from_pkcs8_der(der)
                 .map_err(|e| smime_error("an RSA key", e))?;
-            limits.check_rsa_bits(key.size() * 8)?;
             return PrivateKey::new(Repr::Rsa(Box::new(key)));
         }
         if oid == asn1::EC_PUBLIC_KEY {
@@ -212,13 +216,20 @@ impl PrivateKey {
 
     /// A signature over `hash` (made with [`PrivateKey::digest`]), and the algorithm identifier
     /// a SignerInfo names it by.
-    pub(crate) fn sign(&self, hash: &[u8]) -> Result<(Vec<u8>, AlgorithmIdentifierOwned)> {
+    ///
+    /// An RSA signature is blinded with `rng` (`sign_with_rng`), so its timing does not depend
+    /// on the key; ECDSA signatures are deterministic (RFC 6979) and need none.
+    pub(crate) fn sign(
+        &self,
+        hash: &[u8],
+        rng: &mut impl crate::Rng,
+    ) -> Result<(Vec<u8>, AlgorithmIdentifierOwned)> {
         use signature::hazmat::PrehashSigner;
         let failed = |e: &dyn std::fmt::Display| smime_error("signing", e);
         match &self.repr {
             Repr::Rsa(key) => {
                 let signature = key
-                    .sign(rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), hash)
+                    .sign_with_rng(rng, rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), hash)
                     .map_err(|e| failed(&e))?;
                 // RFC 3370 §3.2: rsaEncryption, with NULL parameters, is what every reader knows.
                 Ok((
@@ -294,7 +305,7 @@ impl PrivateKey {
         };
         clear
             .map(Zeroizing::new)
-            .map_err(|_| UnreadableReason::KeyUnwrap)
+            .map_err(|_| UnreadableReason::Damaged)
     }
 }
 

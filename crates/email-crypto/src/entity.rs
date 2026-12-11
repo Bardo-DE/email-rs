@@ -11,7 +11,9 @@
 
 use crate::wire::{AUTOCRYPT_GOSSIP, CRLF, MIME_VERSION_FIELD, PLAIN, PROTOCOL, TEXT};
 use crate::{Error, Format, Limit, Limits, Result};
-use mail_parser::{HeaderName, Headers, MessageParser, MessagePart, MessageRef, PartFlags};
+use mail_parser::{
+    Header, HeaderForm, HeaderName, Headers, MessageParser, MessagePart, MessageRef, PartFlags,
+};
 
 /// Deepest nesting walked when looking for a signed or encrypted part. Real mail nests a few
 /// levels; a message nested thousands deep is an attack on the stack, not a message.
@@ -31,7 +33,7 @@ const PARSE_DEPTH: usize = MAX_DEPTH + 4;
 pub(crate) fn parser(limits: &Limits) -> MessageParser {
     MessageParser::new()
         .max_depth(PARSE_DEPTH)
-        .max_parts(limits.max_parts.saturating_add(2))
+        .max_parts(limits.max_parts().saturating_add(2))
 }
 
 /// Refuse a message with more than [`Limits::max_parts`] parts in all, counting every multipart
@@ -55,7 +57,7 @@ pub(crate) fn check_parts(message: MessageRef<'_>, limits: &Limits) -> Result<()
             walk(child, depth + 1, left)
         })
     }
-    walk(message.root_part(), 0, limits.max_parts).map(|_| ())
+    walk(message.root_part(), 0, limits.max_parts()).map(|_| ())
 }
 
 /// Whether the part's media type is `kind/subtype`, compared whole and without regard to case. A
@@ -96,7 +98,10 @@ pub(crate) fn check_unambiguous(part: MessagePart<'_>, format: Format) -> Result
     }
 }
 
-/// The two parts of a `multipart/signed` — what is signed, and the signature — when it has them.
+/// The two parts of a `multipart/signed` — what is signed, and the signature — when it has them:
+/// exactly two (RFC 1847 section 2.1). One with a third part is not split, because readers that
+/// take the first two and readers that take the last two would verify different bytes; a caller
+/// that wants to refuse it says so with [`has_two_parts`].
 ///
 /// A multipart whose delimiter, or one of those two parts' ends, was only found in the middle of
 /// a line ([`PartFlags::FALLBACK_DELIMITER`]) is not split: a signature is checked over the
@@ -107,8 +112,77 @@ pub(crate) fn signed_pair(part: MessagePart<'_>) -> Option<(MessagePart<'_>, Mes
         return None;
     }
     let [signed, signature] =
-        <[MessagePart<'_>; 2]>::try_from(part.children().take(2).collect::<Vec<_>>()).ok()?;
+        <[MessagePart<'_>; 2]>::try_from(part.children().take(3).collect::<Vec<_>>()).ok()?;
     (strict(&signed) && strict(&signature)).then_some((signed, signature))
+}
+
+/// Whether the multipart `part` has exactly two parts, as a `multipart/signed` must (RFC 1847
+/// section 2.1).
+#[cfg_attr(
+    not(feature = "smime"),
+    allow(dead_code, reason = "the S/MIME reader uses it; the OpenPGP one may")
+)]
+pub(crate) fn has_two_parts(part: MessagePart<'_>) -> bool {
+    part.children().take(3).count() == 2
+}
+
+/// Refuse a message with more than one `From` field: `mail-parser` takes the last of them and
+/// other readers the first, so the address a signature is judged against and the one the reader
+/// shows could differ, and a forger chooses which is which.
+#[cfg_attr(
+    not(feature = "smime"),
+    allow(dead_code, reason = "the S/MIME reader uses it; the OpenPGP one may")
+)]
+pub(crate) fn check_single_from(message: MessageRef<'_>, format: Format) -> Result<()> {
+    if message.headers().all(HeaderName::From).take(2).count() > 1 {
+        return Err(Error::malformed(
+            format,
+            "a message with more than one From field",
+        ));
+    }
+    Ok(())
+}
+
+/// The addresses of a header field read as an address list, lower-cased and trimmed, every
+/// mailbox of it and groups flattened.
+fn header_addresses(header: &Header<'_>) -> Vec<String> {
+    header
+        .parse_as(HeaderForm::Addresses)
+        .value()
+        .as_address()
+        .into_iter()
+        .flat_map(|list| list.mailboxes().collect::<Vec<_>>())
+        .filter_map(|mailbox| mailbox.address().map(|a| a.trim().to_ascii_lowercase()))
+        .collect()
+}
+
+/// The addresses in the `From` field of `message`, every mailbox of it: empty when there is no
+/// usable one. Read as addresses whatever form the caller's parser gave the field.
+#[cfg_attr(
+    not(feature = "smime"),
+    allow(dead_code, reason = "the S/MIME reader uses it; the OpenPGP one may")
+)]
+pub(crate) fn from_addresses(message: MessageRef<'_>) -> Vec<String> {
+    message
+        .headers()
+        .get(HeaderName::From)
+        .map(|header| header_addresses(&header))
+        .unwrap_or_default()
+}
+
+/// The addresses in one header field as written (its name, colon, value and line ending).
+fn field_addresses(field: &Field<'_>, limits: &Limits) -> Vec<String> {
+    parser(limits)
+        .parse_headers(field.bytes)
+        .and_then(|parsed| {
+            parsed
+                .root()
+                .headers()
+                .iter()
+                .next()
+                .map(|header| header_addresses(&header))
+        })
+        .unwrap_or_default()
 }
 
 /// One header field as written: its name, and every byte of it with its continuation lines and
@@ -263,17 +337,22 @@ pub(crate) struct Shown {
 /// The message to show: the `outer` message's own header fields, then the `content` entity under
 /// them.
 ///
-/// A field the content entity carries (a protected header) replaces the outer one of the same
-/// name only when `authenticated` — a good signature covers `content` — or when it is `Subject`,
-/// which names nobody and is what the outer header hides on purpose. Without a signature the
-/// encryptor could be anyone holding the recipient's public key, so an inner `From`, `To` or
-/// `Reply-To` is only reported in [`Shown::protected`] and the outer ones stay. `Content-*` and
-/// `MIME-Version` always come from the entity: they describe it. `Autocrypt-Gossip` is for the
-/// program, not the reader, and is left out of both.
+/// `signer` is `Some` only under a good signature that covers `content`, and holds the addresses
+/// (lower-case) the signer's certificate or key names. A field the content entity carries (a
+/// protected header) replaces the outer one of the same name only then, and for the fields that
+/// name people (`From`, `Sender`, `Reply-To`, `To`, `Cc`) only when the content's `From` is one
+/// field of one mailbox that is among those addresses: a good signature proves who signed, not
+/// that the headers the signed content claims are theirs, so a signer who can name only
+/// themselves cannot make the reader see another sender or other recipients. `Subject` also
+/// replaces without a signature: it names nobody and is what the outer header hides on purpose.
+/// What does not replace stays as the outer message had it, and the content's fields are all
+/// reported in [`Shown::protected`]. `Content-*` and `MIME-Version` always come from the entity:
+/// they describe it. `Autocrypt-Gossip` is for the program, not the reader, and is left out of
+/// both.
 pub(crate) fn shown(
     outer: MessageRef<'_>,
     content: &[u8],
-    authenticated: bool,
+    signer: Option<&[String]>,
     limits: &Limits,
 ) -> Shown {
     let inner = entity(content, limits);
@@ -282,8 +361,36 @@ pub(crate) fn shown(
         .iter()
         .filter(|field| !field.is_called(AUTOCRYPT_GOSSIP))
         .collect();
+    let identity = |field: &Field<'_>| {
+        [
+            HeaderName::From,
+            HeaderName::Sender,
+            HeaderName::ReplyTo,
+            HeaderName::To,
+            HeaderName::Cc,
+        ]
+        .iter()
+        .any(|name| field.is_named(name))
+    };
+    // The content's own `From`: one field, one mailbox, one the signer is.
+    let from_named = signer.is_some_and(|addresses| {
+        match inner_fields
+            .iter()
+            .filter(|field| field.is_named(&HeaderName::From))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [only] => match field_addresses(only, limits).as_slice() {
+                [address] => addresses.iter().any(|a| a.eq_ignore_ascii_case(address)),
+                _ => false,
+            },
+            _ => false,
+        }
+    });
     let replaces = |field: &Field<'_>| {
-        field.is_content() || authenticated || field.is_named(&HeaderName::Subject)
+        field.is_content()
+            || field.is_named(&HeaderName::Subject)
+            || (signer.is_some() && (from_named || !identity(field)))
     };
     let carried: Vec<&str> = inner_fields
         .iter()
@@ -378,6 +485,43 @@ mod tests {
         let (signed, signature) = pair(&signed_around(body, "\r\n"));
         assert_eq!(signed, b"Content-Type: text/plain\r\n\r\none");
         assert_eq!(signature, b"\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn a_multipart_signed_is_split_only_into_exactly_two_parts() {
+        let two = "--b\r\nX: 1\r\n\r\nx\r\n--b\r\nX: 2\r\n\r\nz\r\n--b--\r\n";
+        let three =
+            "--b\r\nX: 1\r\n\r\nx\r\n--b\r\nX: 2\r\n\r\nz\r\n--b\r\nX: 3\r\n\r\nw\r\n--b--\r\n";
+        let one = "--b\r\nX: 1\r\n\r\nx\r\n--b--\r\n";
+        for (body, parts) in [(two, true), (three, false), (one, false)] {
+            let raw = signed_around(body, "\r\n");
+            let parsed = parser(&Limits::default()).parse(&raw).unwrap();
+            let root = parsed.root().root_part();
+            assert_eq!(signed_pair(root).is_some(), parts, "{body}");
+            assert_eq!(has_two_parts(root), parts, "{body}");
+        }
+    }
+
+    #[test]
+    fn two_from_fields_are_one_too_many() {
+        let one = b"From: a@example.test\r\nSubject: x\r\n\r\nhi\r\n";
+        let two = b"From: a@example.test\r\nFrom: b@example.test\r\n\r\nhi\r\n";
+        let check = |raw: &[u8]| {
+            let parsed = MessageParser::new().parse(raw).unwrap();
+            check_single_from(parsed.root(), Format::Smime)
+        };
+        assert!(check(one).is_ok());
+        assert!(check(two).is_err());
+    }
+
+    #[test]
+    fn the_from_addresses_are_every_mailbox_lower_cased() {
+        let raw = b"From: Ann <ANN@Example.test>, Bob <bob@example.test>\r\n\r\nhi\r\n";
+        let parsed = MessageParser::new().parse(raw).unwrap();
+        assert_eq!(
+            from_addresses(parsed.root()),
+            ["ann@example.test", "bob@example.test"]
+        );
     }
 
     #[test]

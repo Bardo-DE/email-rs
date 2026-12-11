@@ -53,16 +53,30 @@ pub struct Keys {
     /// been retired since still made a good signature before, and a key revoked as compromised
     /// made none.
     pub now: SystemTime,
+    /// Whether to accept what the algorithm cutoffs refuse: SHA-1 signatures once `now` is past
+    /// 2020. Off by default; a caller that opens an archive of old mail turns it on, knowing a
+    /// forger can then choose SHA-1. MD5 and RIPEMD-160 stay refused. The same name and meaning
+    /// as `smime::Keys::allow_deprecated`.
+    pub allow_deprecated: bool,
 }
 
 impl Keys {
     /// `public` keys to check signatures against, `secret` keys to decrypt with, and `now`.
+    /// Deprecated algorithms are refused; see [`Keys::with_allow_deprecated`].
     #[must_use]
     pub fn new(public: Vec<PublicKey>, secret: Vec<Unlocking>, now: SystemTime) -> Keys {
         Keys {
             public,
             secret,
             now,
+            allow_deprecated: false,
         }
+    }
+
+    /// With [`allow_deprecated`](Keys::allow_deprecated) set.
+    #[must_use]
+    pub fn with_allow_deprecated(mut self, allow: bool) -> Keys {
+        self.allow_deprecated = allow;
+        self
     }
 }

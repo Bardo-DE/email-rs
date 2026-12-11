@@ -23,12 +23,13 @@ use crate::wire::{self, CRLF};
 use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
 use mail_parser::HeaderName;
 use pgp::composed::{
-    ArmorOptions, DetachedSignature, MessageBuilder, SignedPublicKey, SignedPublicSubKey,
-    SignedSecretKey, SubpacketConfig,
+    ArmorOptions, DetachedSignature, DummyReader, Encryption, MessageBuilder, SignedPublicKey,
+    SignedPublicSubKey, SignedSecretKey, SubpacketConfig,
 };
+use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, SignatureType, Subpacket, SubpacketData};
+use pgp::packet::{KeyFlags, Subpacket, SubpacketData};
 use pgp::types::{KeyDetails, Password, SigningKey};
 use std::borrow::Cow;
 use std::time::SystemTime;
@@ -142,7 +143,8 @@ fn split(frozen: &[u8]) -> Result<Split<'_>> {
 /// line that is not a header field, or rPGP fails;
 /// [`ErrorKind::KeyLocked`] when the signing key needs a passphrase the
 /// [`Unlocking`] does not hold; [`ErrorKind::CannotSign`] when no part of the key is flagged
-/// for signing.
+/// for signing, or the key that would sign (the primary key, or the newest signing subkey whose
+/// binding carries a valid back-signature) is expired, revoked or not yet made at `now`.
 ///
 /// # Examples
 ///
@@ -191,7 +193,12 @@ pub fn sign(
 /// Fails with [`ErrorKind::NoRecipients`] for none, and [`ErrorKind::CannotEncryptTo`] naming a
 /// key none of whose parts can be encrypted to at `now`.
 ///
-/// Encrypted with SEIPD version 1 and AES-256. `Subject` and the other
+/// Encrypted with AES-256, in SEIPD version 2 (AEAD, OCB, RFC 9580 section 5.13.2) when every
+/// recipient's key is version 6 or says it reads it in its Features, and otherwise SEIPD version 1,
+/// which every version 4 key's owner can read. A recipient who reads only a version the others do
+/// not (a version 6 key that does not list version 1, among keys that read nothing newer) is a
+/// [`ErrorKind::CannotEncryptTo`] error naming it, rather than a message one of them cannot read.
+/// `Subject` and the other
 /// [`Options::protected_headers`] are carried inside, the outer `Subject` becomes `...`, and
 /// [`Options::gossip`] keys are added (see [`manual::defaults`](crate::manual::defaults)).
 ///
@@ -388,7 +395,7 @@ fn detached(
     rng: &mut impl Rng,
 ) -> Result<String> {
     unlocked(signer)?;
-    let key = signing_key(signer)?;
+    let key = signing_key(signer, now)?;
     let password = Password::from(signer.passphrase().expose());
     let signature = DetachedSignature::sign_binary_data_with_subpackets(
         &mut *rng,
@@ -404,11 +411,38 @@ fn detached(
         .map_err(pgp_error)
 }
 
+/// Which encrypted-data packet a message to some recipients is written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seipd {
+    /// Version 1: CFB with a modification detection code. Every version 4 key's owner reads it.
+    V1,
+    /// Version 2: AEAD. Only version 6 keys and keys that say so in their Features read it.
+    V2,
+}
+
+/// The newest packet version every one of `recipients` reads, or the recipient that reads
+/// neither of those this crate writes.
+fn seipd_for(recipients: &[PublicKey]) -> Result<Seipd> {
+    let reads: Vec<(&PublicKey, standing::Reads)> = recipients
+        .iter()
+        .map(|cert| (cert, standing::reads(&cert.inner)))
+        .collect();
+    if reads.iter().all(|(_, reads)| reads.v2) {
+        return Ok(Seipd::V2);
+    }
+    match reads.iter().find(|(_, reads)| !reads.v1) {
+        None => Ok(Seipd::V1),
+        Some((cert, _)) => Err(Error::new(ErrorKind::CannotEncryptTo {
+            recipient: Recipient::OpenPgp(cert.fingerprint()),
+        })),
+    }
+}
+
 /// `plaintext` as an armored OpenPGP message encrypted to every recipient, signed first when
 /// `signer` is given.
 ///
-/// SEIPD version 1 with AES-256: what every version 4 key's owner can read. The newer AEAD
-/// packet needs the recipient to have said it reads one, and version 4 keys mostly have not.
+/// SEIPD version 1 with AES-256, what every version 4 key's owner can read, unless every
+/// recipient reads version 2 (see [`seipd_for`]), when it is AES-256 with OCB.
 fn encrypt_armored(
     plaintext: &[u8],
     recipients: &[PublicKey],
@@ -416,28 +450,72 @@ fn encrypt_armored(
     now: SystemTime,
     rng: &mut impl Rng,
 ) -> Result<String> {
-    let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-        .seipd_v1(&mut *rng, SymmetricKeyAlgorithm::AES256);
-    // The message builder is rPGP's: each step is a `&mut self` call on it.
-    recipients.iter().try_for_each(|cert| -> Result<()> {
-        let targets = encryption_keys(cert, now);
-        if targets.is_empty() {
-            return Err(Error::new(ErrorKind::CannotEncryptTo {
-                recipient: Recipient::OpenPgp(cert.fingerprint()),
-            }));
-        }
-        targets.into_iter().try_for_each(|target| {
-            match target {
-                Target::Sub(sub) => builder.encrypt_to_key(&mut *rng, sub),
-                Target::Primary(primary) => builder.encrypt_to_key(&mut *rng, primary),
+    let version = seipd_for(recipients)?;
+    // Every part of every key to encrypt to, before anything is built: a key that cannot be
+    // encrypted to is the answer, whatever the packet version.
+    let targets = recipients
+        .iter()
+        .map(|cert| {
+            let targets = encryption_keys(cert, now);
+            if targets.is_empty() {
+                Err(Error::new(ErrorKind::CannotEncryptTo {
+                    recipient: Recipient::OpenPgp(cert.fingerprint()),
+                }))
+            } else {
+                Ok(targets)
             }
-            .map(|_| ())
-            .map_err(pgp_error)
         })
-    })?;
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<Target<'_>>>();
+    let plaintext = plaintext.to_vec();
+    // The message builder is rPGP's, and its two versions are two types: each step is a `&mut
+    // self` call on one of them.
+    match version {
+        Seipd::V1 => {
+            let mut builder = MessageBuilder::from_bytes("", plaintext)
+                .seipd_v1(&mut *rng, SymmetricKeyAlgorithm::AES256);
+            targets.iter().try_for_each(|target| {
+                match target {
+                    Target::Sub(sub) => builder.encrypt_to_key(&mut *rng, *sub),
+                    Target::Primary(primary) => builder.encrypt_to_key(&mut *rng, *primary),
+                }
+                .map(|_| ())
+                .map_err(pgp_error)
+            })?;
+            finish(builder, signer, now, rng)
+        }
+        Seipd::V2 => {
+            let mut builder = MessageBuilder::from_bytes("", plaintext).seipd_v2(
+                &mut *rng,
+                SymmetricKeyAlgorithm::AES256,
+                AeadAlgorithm::Ocb,
+                ChunkSize::default(),
+            );
+            targets.iter().try_for_each(|target| {
+                match target {
+                    Target::Sub(sub) => builder.encrypt_to_key(&mut *rng, *sub),
+                    Target::Primary(primary) => builder.encrypt_to_key(&mut *rng, *primary),
+                }
+                .map(|_| ())
+                .map_err(pgp_error)
+            })?;
+            finish(builder, signer, now, rng)
+        }
+    }
+}
+
+/// `builder`, signed by `signer` when there is one, written out armored.
+fn finish<'a, E: Encryption>(
+    mut builder: MessageBuilder<'a, DummyReader, E>,
+    signer: Option<&'a Unlocking>,
+    now: SystemTime,
+    rng: &mut impl Rng,
+) -> Result<String> {
     if let Some(signer) = signer {
         unlocked(signer)?;
-        let key = signing_key(signer)?;
+        let key = signing_key(signer, now)?;
         builder.sign_with_subpackets(
             key,
             Password::from(signer.passphrase().expose()),
@@ -461,31 +539,42 @@ fn unlocked(signer: &Unlocking) -> Result<()> {
     Ok(())
 }
 
-/// The part of a secret key that signs: the primary key when its flags let it (or it carries
-/// none and its algorithm can), otherwise the newest subkey flagged for signing.
-fn signing_key(signer: &Unlocking) -> Result<&dyn SigningKey> {
+/// The part of a secret key that signs at `now`: the primary key when its flags let it (or it
+/// carries none and its algorithm can), otherwise the newest subkey that is for signing, whose
+/// binding carries a valid back-signature, and that is neither expired nor revoked.
+///
+/// Refused as [`ErrorKind::CannotSign`] when the primary key itself is expired, revoked or not yet
+/// made at `now` (its subkeys are bound by it and go with it), and when no part qualifies.
+fn signing_key(signer: &Unlocking, now: SystemTime) -> Result<&dyn SigningKey> {
+    let cannot_sign = || {
+        Error::new(ErrorKind::CannotSign {
+            fingerprint: signer.key().fingerprint(),
+        })
+    };
     let secret: &SignedSecretKey = &signer.key().inner;
+    let public = signer.key().public();
+    let at = unix_secs(now);
+    if standing::primary(&public.inner)
+        .problem_when_signed(at)
+        .is_some()
+    {
+        return Err(cannot_sign());
+    }
     if standing::primary_signs(&secret.details, secret.primary_key.algorithm().can_sign()) {
         return Ok(&secret.primary_key);
     }
     secret
         .secret_subkeys
         .iter()
-        .rev()
-        .find(|sub| {
-            standing::newest(
-                sub.signatures
-                    .iter()
-                    .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding)),
-            )
-            .is_some_and(|sig| sig.key_flags().sign())
+        .filter(|sub| {
+            let bound = sub.signed_public_key();
+            standing::subkey_signs(&bound)
+                && standing::backsigned(&public.inner, &bound)
+                && standing::subkey(&bound).problem_when_signed(at).is_none()
         })
+        .max_by_key(|sub| sub.key.created_at().as_secs())
         .map(|sub| &sub.key as &dyn SigningKey)
-        .ok_or_else(|| {
-            Error::new(ErrorKind::CannotSign {
-                fingerprint: signer.key().fingerprint(),
-            })
-        })
+        .ok_or_else(cannot_sign)
 }
 
 /// Where to encrypt to in one certificate.

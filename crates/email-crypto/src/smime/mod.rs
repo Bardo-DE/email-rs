@@ -11,6 +11,11 @@
 //! come from [`Identity::from_pkcs12`]. Decrypted content only ever leaves this module as the
 //! return value of [`open`] — it is the caller's to show and not to keep.
 //!
+//! Several signers on one message: the best verdict is the message's, and the signer who earned
+//! it is [`Opened::signer`]. More than [`Limits::max_signatures`](crate::Limits::max_signatures)
+//! of them, or more than [`Limits::max_items`](crate::Limits::max_items) certificates carried
+//! beside them, is a limit error before anything is checked.
+//!
 //! What this does not do: fetch revocation information (no OCSP, no CRL download — nothing here
 //! touches the network, and a certificate's revocation is therefore never known), key agreement
 //! recipients (an elliptic-curve certificate can sign and be verified, but mail cannot be

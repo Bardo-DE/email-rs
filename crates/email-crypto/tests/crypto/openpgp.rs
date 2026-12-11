@@ -7,8 +7,8 @@
 use crate::read::{self, parse};
 use email_crypto::openpgp::autocrypt::{Header, PreferEncrypt};
 use email_crypto::openpgp::{
-    self, Encryption, Keys, Options, PublicKey, SecretKey, Transferable, Unlocking, Verification,
-    wkd,
+    self, Encryption, KeyStatus, Keys, Options, PublicKey, SecretKey, Transferable, Unlocking,
+    Verification, wkd,
 };
 use email_crypto::{Coverage, ErrorKind, Limits, Result, Rng};
 use rand::SeedableRng;
@@ -229,6 +229,7 @@ fn a_signed_message_is_pgp_mime_with_the_content_as_its_first_part() {
         Verification::Good {
             signer: me.fingerprint(),
             coverage: Coverage::Whole,
+            key_now: KeyStatus::default(),
         }
     );
     assert_eq!(text_of(&opened.message).trim_end(), "see you at noon");
@@ -583,8 +584,15 @@ fn gossip_travels_inside_the_encryption_and_is_taken_off_what_is_shown() {
             cara.public(),
         ),
     ];
+    // Gossip is about the people the message went to: both are named in it.
+    let group = String::from_utf8(built("Group", "to both of you"))
+        .unwrap()
+        .replace(
+            "To: bea@example.test",
+            "To: bea@example.test, cara@example.test",
+        );
     let sealed = seal(
-        &built("Group", "to both of you"),
+        group.as_bytes(),
         &Sealing {
             op: Op::SignAndEncrypt,
             signer: Some(&signer),
@@ -622,12 +630,14 @@ fn a_directory_answer_yields_only_the_key_for_the_address_asked() {
         joe.public().to_bytes().unwrap(),
     ]
     .concat();
-    let found = wkd::key_for_address(&answer, "Joe@Example.TEST", &Limits::default()).unwrap();
+    let found =
+        wkd::key_for_address(&answer, "Joe@Example.TEST", at(), &Limits::default()).unwrap();
     assert_eq!(found.fingerprint(), joe.fingerprint());
     assert_eq!(
         wkd::key_for_address(
             &other.public().to_bytes().unwrap(),
             "joe@example.test",
+            at(),
             &Limits::default()
         ),
         None
@@ -636,6 +646,7 @@ fn a_directory_answer_yields_only_the_key_for_the_address_asked() {
         wkd::key_for_address(
             b"<html>not found</html>",
             "joe@example.test",
+            at(),
             &Limits::default()
         ),
         None

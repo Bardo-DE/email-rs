@@ -4,10 +4,11 @@
 use super::asn1;
 use super::ber::Implicit;
 use super::cert::Certificate;
-use super::chain;
+use super::chain::{self, Issuance};
 use super::open::{Checked, Keys, Signer, inner};
 use super::sign::{DigestAlg, signature_digest, verifies};
 use super::{BadSignature, MalformedSignature, ObjectIdentifier, Verification};
+use crate::common::distinct;
 use crate::time::unix_secs;
 use crate::{Coverage, Limits, Result};
 use cms::cert::CertificateChoices;
@@ -15,16 +16,26 @@ use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier, SignerInfo};
 use der::asn1::OctetString;
 use der::{Decode, Encode};
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 /// SignedData checked. `detached` is the content for a detached signature; otherwise the content
-/// is the one the SignedData encapsulates.
+/// is the one the SignedData encapsulates. `from` is every address of the message's `From`: the
+/// signer's certificate must name all of them.
+///
+/// The work is bounded by what `limits` allows the message to carry: at most
+/// [`Limits::max_signatures`] signers (more is [`Limit::Signatures`](crate::Limit::Signatures))
+/// and [`Limits::max_items`] certificates (more is [`Limit::Items`](crate::Limit::Items)). The
+/// content is hashed once per digest algorithm the signers use, whatever their number, and which
+/// certificate issued which is checked once per pair.
+///
+/// With several signers the best verdict wins, as [`Verification`] says.
 pub(super) fn signed_data(
     info: &ContentInfo,
     detached: Option<&[u8]>,
     keys: &Keys<'_>,
     coverage: Coverage,
-    from: Option<&str>,
+    from: &[String],
     limits: &Limits,
 ) -> Result<Checked> {
     let bad = |why: BadSignature| Checked {
@@ -51,6 +62,8 @@ pub(super) fn signed_data(
             }));
         }
     };
+    limits.check_signatures(data.signer_infos.0.len())?;
+    limits.check_items(data.certificates.as_ref().map_or(0, |set| set.0.len()))?;
     let carried: Vec<Certificate> = data
         .certificates
         .iter()
@@ -59,7 +72,29 @@ pub(super) fn signed_data(
             CertificateChoices::Certificate(cert) => Certificate::from_parsed(cert.clone()),
             CertificateChoices::Other(_) => None,
         })
+        .fold(
+            (HashSet::new(), Vec::new()),
+            |(mut seen, mut kept), cert| {
+                if seen.insert(cert.fingerprint()) {
+                    kept.push(cert);
+                }
+                (seen, kept)
+            },
+        )
+        .1;
+    // The issuers any signer's certificate may chain through: what the message carried, those of
+    // an acceptable key size, and what the caller holds. Built once.
+    let pool: Vec<Certificate> = carried
+        .iter()
+        .filter(|cert| {
+            cert.rsa_modulus_bits()
+                .is_none_or(|bits| limits.check_rsa_bits(bits).is_ok())
+        })
+        .chain(keys.certs)
+        .cloned()
         .collect();
+    let hashes = digests(data.signer_infos.0.iter(), &content);
+    let issuance = Issuance::default();
     let verdicts: Vec<(Verification, Option<Signer>)> = data
         .signer_infos
         .0
@@ -68,16 +103,25 @@ pub(super) fn signed_data(
             one_signer(
                 si,
                 &data.encap_content_info.econtent_type,
-                &content,
-                &carried,
+                &Material {
+                    content: &content,
+                    hashes: &hashes,
+                    carried: &carried,
+                    pool: &pool,
+                    issuance: &issuance,
+                },
                 keys,
                 coverage,
                 from,
+                limits,
             )
         })
         .collect();
     // The best verdict among the signers: a good one, then one whose certificate falls short,
-    // then a bad one, then one nobody knows.
+    // then a bad one, then one nobody knows. A message is as good as its best signer: the
+    // signers are not alternatives to each other, one that is good for the sender is enough, and
+    // another signer (a list, a gateway, a second certificate) that falls short does not undo it.
+    // What a good verdict names is the signer who earned it.
     let rank = |v: &Verification| match v {
         Verification::Good { .. } => 0,
         Verification::InvalidCertificate { .. } => 1,
@@ -105,28 +149,77 @@ pub(super) fn signed_data(
 /// old mail says so in [`Keys::allow_deprecated`].
 const SHA1_CUTOFF: u64 = 1_609_459_200;
 
+/// What every signer of one SignedData is checked against, prepared once.
+struct Material<'a> {
+    content: &'a [u8],
+    /// The content hashed with each digest algorithm the signers use.
+    hashes: &'a [(DigestAlg, Vec<u8>)],
+    /// The certificates the message carried, each once.
+    carried: &'a [Certificate],
+    /// Where issuers are looked for: see [`signed_data`].
+    pool: &'a [Certificate],
+    issuance: &'a Issuance,
+}
+
+/// The content hashed with each digest algorithm any of `signers` names, directly or through its
+/// signature algorithm, each once.
+fn digests<'a>(
+    signers: impl Iterator<Item = &'a SignerInfo>,
+    content: &[u8],
+) -> Vec<(DigestAlg, Vec<u8>)> {
+    distinct(signers.flat_map(|si| {
+        let digest = DigestAlg::of(&si.digest_alg.oid).ok();
+        let signature = digest.and_then(|d| signature_digest(&si.signature_algorithm, d).ok());
+        digest.into_iter().chain(signature)
+    }))
+    .into_iter()
+    .map(|alg| (alg, alg.hash(content)))
+    .collect()
+}
+
 fn one_signer(
     si: &SignerInfo,
     content_type: &const_oid::ObjectIdentifier,
-    content: &[u8],
-    carried: &[Certificate],
+    material: &Material<'_>,
     keys: &Keys<'_>,
     coverage: Coverage,
-    from: Option<&str>,
+    from: &[String],
+    limits: &Limits,
 ) -> (Verification, Option<Signer>) {
+    let Material {
+        content,
+        hashes,
+        carried,
+        pool,
+        issuance,
+    } = *material;
     let bad = |why: BadSignature| (Verification::Bad { why, coverage }, None);
-    let pool: Vec<Certificate> = carried.iter().chain(keys.certs).cloned().collect();
-    let Some(cert) = pool.iter().find(|c| identifies(&si.sid, c)).cloned() else {
+    let Some(cert) = carried
+        .iter()
+        .chain(keys.certs)
+        .find(|c| identifies(&si.sid, c))
+        .cloned()
+    else {
         return (Verification::UnknownSigner { coverage }, None);
     };
     let signer = Signer {
         chain: carried
             .iter()
-            .filter(|c| c.as_der() != cert.as_der())
+            .filter(|c| c.fingerprint() != cert.fingerprint())
             .cloned()
             .collect(),
         cert: cert.clone(),
     };
+    // A key past the sizes allowed is not checked at all: a signature with it costs more than the
+    // message may ask for, and the RSA implementation cannot read the largest anyway.
+    if cert
+        .rsa_modulus_bits()
+        .is_some_and(|bits| limits.check_rsa_bits(bits).is_err())
+    {
+        return bad(BadSignature::Unsupported {
+            algorithm: ObjectIdentifier::of(&asn1::RSA_ENCRYPTION),
+        });
+    }
     let digest = match DigestAlg::of(&si.digest_alg.oid) {
         Ok(digest) => digest,
         Err(name) if si.digest_alg.oid == asn1::MD5 => {
@@ -147,7 +240,13 @@ fn one_signer(
             algorithm: ObjectIdentifier::of(&asn1::SHA1),
         });
     }
-    let content_hash = digest.hash(content);
+    let hashed = |alg: DigestAlg| {
+        hashes
+            .iter()
+            .find(|(known, _)| *known == alg)
+            .map_or_else(|| alg.hash(content), |(_, hash)| hash.clone())
+    };
+    let content_hash = hashed(digest);
     let hash = match &si.signed_attrs {
         Some(attrs) => {
             let stated = attribute(attrs, &asn1::MESSAGE_DIGEST)
@@ -178,7 +277,7 @@ fn one_signer(
             sig_digest.hash(&der)
         }
         None if sig_digest == digest => content_hash,
-        None => sig_digest.hash(content),
+        None => hashed(sig_digest),
     };
     match verifies(
         &cert.inner.tbs_certificate.subject_public_key_info,
@@ -194,7 +293,7 @@ fn one_signer(
     // The certificate is judged at the caller's now. The signing time is the signer's own
     // statement, so a backdated one must not make an expired or compromised certificate good: it
     // is reported, as a claim, and checked against nothing.
-    let problems = chain::problems(&cert, &pool, keys.anchors, keys.now, from);
+    let problems = chain::problems(&cert, pool, keys.anchors, keys.now, from, issuance);
     let signer_fp = cert.fingerprint();
     let verification = if problems.is_empty() {
         Verification::Good {

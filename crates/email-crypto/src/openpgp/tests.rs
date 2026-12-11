@@ -6,24 +6,31 @@
 //! signature configuration, then read back through [`read_keys`] as any key is. Instants are
 //! hours after the moment the keys are made: hour 0.
 
+use super::autocrypt::{Header, PreferEncrypt};
 use super::{
-    Encryption, Keys, Options, PublicKey, SecretKey, SignatureProblem, Transferable, Unlocking,
-    UnreadableReason, Verification, encrypt, generate, open, read_keys, sign,
+    Encryption, KeyStatus, Keys, Options, PublicKey, SecretKey, SignatureProblem, Transferable,
+    Unlocking, UnreadableReason, Verification, encrypt, generate, open, read_keys, sign,
+    sign_and_encrypt, wkd,
 };
 use crate::time::unix_secs;
 use crate::{ErrorKind, Limit, Limits, Recipient};
 use mail_parser::MessageParser;
 use pgp::bytes::Bytes;
 use pgp::composed::{
-    EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder, SignedPublicKey,
-    SubkeyParamsBuilder,
+    ArmorOptions, CleartextSignedMessage, DetachedSignature, EncryptionCaps, Esk, KeyType, Message,
+    MessageBuilder, SecretKeyParamsBuilder, SignedPublicKey, SignedPublicSubKey, SignedSecretKey,
+    SubkeyParamsBuilder, SubpacketConfig,
 };
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{
-    KeyFlags, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    KeyFlags, PublicSubkey, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData,
 };
 use pgp::ser::Serialize as _;
-use pgp::types::{ExpirationDuration, KeyDetails as _, Password, Timestamp};
+use pgp::types::{
+    ExpirationDuration, KeyDetails as _, KeyVersion, Password, PkeskVersion, Tag, Timestamp,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::time::{Duration, SystemTime};
@@ -503,4 +510,724 @@ fn an_rsa_key_outside_the_allowed_sizes_is_refused_as_an_smime_one_is() {
             }
         }
     }
+}
+
+// ---- The audit's findings: what a key and a message may be made to say.
+
+/// `secret` as this crate reads a key back.
+fn secret_from(inner: &SignedSecretKey) -> SecretKey {
+    match read_keys(&inner.to_bytes().unwrap(), &Limits::default())
+        .unwrap()
+        .into_iter()
+        .next()
+    {
+        Some(Transferable::Secret(secret)) => *secret,
+        other => panic!("a secret key, got {other:?}"),
+    }
+}
+
+/// The statement `secret` makes of itself that `reason` and `typ` say, at hour `when`.
+fn statement(
+    secret: &SecretKey,
+    typ: SignatureType,
+    when: u64,
+    extra: Vec<SubpacketData>,
+) -> Signature {
+    let public = secret.inner.to_public_key();
+    self_signature(secret, &public, typ, stamp(when), extra, false)
+}
+
+/// A key with a version 6 primary key that certifies and signs, and a version 6 X25519 subkey.
+fn v6_key(seed: u64) -> SecretKey {
+    let encrypting = SubkeyParamsBuilder::default()
+        .version(KeyVersion::V6)
+        .key_type(KeyType::X25519)
+        .can_encrypt(EncryptionCaps::All)
+        .created_at(stamp(0))
+        .build()
+        .unwrap();
+    let params = SecretKeyParamsBuilder::default()
+        .version(KeyVersion::V6)
+        .key_type(KeyType::Ed25519)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Vera <vera@example.test>".to_owned())
+        .created_at(stamp(0))
+        .subkeys(vec![encrypting])
+        .build()
+        .unwrap();
+    secret_from(&params.generate(rng(seed)).unwrap())
+}
+
+/// A 2048-bit RSA key, which signs with every hash.
+fn rsa_secret() -> SecretKey {
+    secret_from(&rsa_key(false))
+}
+
+/// A PGP/MIME `multipart/signed` message around `entity`, with `signature_part` after the head of
+/// its signature part.
+fn pgp_signed_mail(entity: &str, signature_part: &str) -> Vec<u8> {
+    format!(
+        "From: ann@example.test\r\nTo: bea@example.test\r\nSubject: Hi\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/signed; micalg=pgp-sha256;\r\n \
+         protocol=\"application/pgp-signature\"; boundary=\"b\"\r\n\r\n\
+         --b\r\n{entity}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\
+         {signature_part}\r\n--b--\r\n"
+    )
+    .into_bytes()
+}
+
+const ENTITY: &str =
+    "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHello\r\n";
+
+/// A detached signature of [`ENTITY`] by `secret`'s primary key with `hash`, made at hour `hours`.
+fn detached_with(secret: &SecretKey, hash: HashAlgorithm, hours: u64) -> DetachedSignature {
+    let key = &secret.inner.primary_key;
+    let subpackets = SubpacketConfig::UserDefined {
+        hashed: vec![
+            Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())).unwrap(),
+            Subpacket::regular(SubpacketData::SignatureCreationTime(stamp(hours))).unwrap(),
+        ],
+        unhashed: vec![
+            Subpacket::regular(SubpacketData::IssuerKeyId(key.legacy_key_id())).unwrap(),
+        ],
+    };
+    DetachedSignature::sign_binary_data_with_subpackets(
+        rng(1),
+        key,
+        &Password::empty(),
+        hash,
+        ENTITY.as_bytes(),
+        subpackets,
+    )
+    .unwrap()
+}
+
+/// [`ENTITY`] signed by `secret` with `hash`, as a message.
+fn signed_with_hash(secret: &SecretKey, hash: HashAlgorithm, hours: u64) -> Vec<u8> {
+    let armored = detached_with(secret, hash, hours)
+        .to_armored_string(ArmorOptions::default())
+        .unwrap();
+    pgp_signed_mail(ENTITY, &format!("\r\n{armored}"))
+}
+
+fn verdict_with(raw: &[u8], keys: &Keys, limits: &Limits) -> Result<Verification, ErrorKind> {
+    let parsed = MessageParser::new().parse(raw).unwrap();
+    open(parsed.root(), keys, limits)
+        .map(|opened| opened.unwrap().verification)
+        .map_err(|error| error.kind())
+}
+
+#[test]
+fn a_subkey_adopted_from_another_key_with_no_flags_does_not_sign_for_its_adopter() {
+    let alice = key();
+    let mallory = generate("Mallory <mallory@example.test>", at(0), &mut rng(2)).unwrap();
+    // Alice's primary key material, as a subkey of Mallory's key, bound with no flags at all and no
+    // back-signature: rPGP checks a back-signature only when the binding sets the sign flag.
+    let primary = &alice.inner.primary_key;
+    let adopted = PublicSubkey::new(
+        KeyVersion::V4,
+        primary.algorithm(),
+        primary.created_at(),
+        None,
+        primary.public_params().clone(),
+    )
+    .unwrap();
+    let mut public = mallory.inner.to_public_key();
+    let binding = adopted
+        .sign(
+            rng(4),
+            &mallory.inner.primary_key,
+            &public.primary_key,
+            &Password::empty(),
+            KeyFlags::default(),
+            None,
+        )
+        .unwrap();
+    public
+        .public_subkeys
+        .push(SignedPublicSubKey::new(adopted, vec![binding]));
+    let stolen = read_back(&public);
+
+    // Alice's own signature, made by her primary key.
+    let signed = signed_at(&alice, 5);
+    assert!(is_good(&verdict(&signed, alice.public(), 6)), "the control");
+    let found = verdict(&signed, stolen, 6);
+    assert!(
+        matches!(
+            found,
+            Verification::Invalid {
+                problem: SignatureProblem::KeyCannotSign,
+                ..
+            }
+        ),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_signing_subkey_with_its_back_signature_signs_and_verifies() {
+    let subkey = SubkeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_sign(true)
+        .created_at(stamp(0))
+        .build()
+        .unwrap();
+    let mut primary = SecretKeyParamsBuilder::default();
+    let params = primary
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(false)
+        .primary_user_id("Sue <sue@example.test>".to_owned())
+        .created_at(stamp(0))
+        .subkeys(vec![subkey])
+        .build()
+        .unwrap();
+    let sue = secret_from(&params.generate(rng(11)).unwrap());
+    let signed = signed_at(&sue, 5);
+    assert!(is_good(&verdict(&signed, sue.public(), 6)));
+}
+
+#[test]
+fn a_certification_or_revocation_by_another_key_does_not_stop_a_key_being_read() {
+    let (alice, mallory) = (
+        key(),
+        generate("Mallory <m@example.test>", at(0), &mut rng(2)).unwrap(),
+    );
+    let mut public = alice.inner.to_public_key();
+    // A third party's certification of Alice's user id, and revocations of her key and her subkey
+    // that Mallory made: none of them is Alice's, and each would fail the check of her key.
+    let certification = public.details.users[0]
+        .id
+        .sign_third_party(
+            rng(3),
+            &mallory.inner.primary_key,
+            &Password::empty(),
+            &public.primary_key,
+            SignatureType::CertGeneric,
+        )
+        .unwrap();
+    let key_revocation = self_signature(
+        &mallory,
+        &public,
+        SignatureType::KeyRevocation,
+        stamp(10),
+        reason(None),
+        false,
+    );
+    let subkey_revocation = self_signature(
+        &mallory,
+        &public,
+        SignatureType::SubkeyRevocation,
+        stamp(10),
+        reason(None),
+        true,
+    );
+    public.details.users[0]
+        .signatures
+        .extend(certification.signatures);
+    public.details.revocation_signatures.push(key_revocation);
+    public.public_subkeys[0].signatures.push(subkey_revocation);
+    let read = read_back(&public);
+    assert!(!read.is_revoked());
+    assert!(read.can_encrypt_at(at(20)));
+    assert_eq!(read.emails(), ["ann@example.test"]);
+    assert!(is_good(&verdict(&signed_at(&alice, 5), read, 20)));
+}
+
+#[test]
+fn a_key_with_more_than_max_items_signatures_of_its_own_is_refused() {
+    let secret = key();
+    let mut public = secret.inner.to_public_key();
+    let flood: Vec<Signature> = (1..=101)
+        .map(|hours| {
+            self_signature(
+                &secret,
+                &public,
+                SignatureType::Key,
+                stamp(hours),
+                Vec::new(),
+                false,
+            )
+        })
+        .collect();
+    public.details.direct_signatures.extend(flood);
+    let bytes = public.to_bytes().unwrap();
+    assert_eq!(
+        read_keys(&bytes, &Limits::default()).unwrap_err().kind(),
+        ErrorKind::LimitExceeded(Limit::Items)
+    );
+    assert!(read_keys(&bytes, &Limits::default().with_max_items(200)).is_ok());
+}
+
+#[test]
+fn a_message_with_more_than_max_signatures_signatures_is_refused() {
+    let secret = key();
+    let one = detached_with(&secret, HashAlgorithm::Sha256, 5);
+    let many = |copies: usize| {
+        use base64::Engine as _;
+        let packets: Vec<u8> = (0..copies).flat_map(|_| one.to_bytes().unwrap()).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(packets);
+        pgp_signed_mail(
+            ENTITY,
+            &format!("Content-Transfer-Encoding: base64\r\n\r\n{encoded}"),
+        )
+    };
+    let keys = Keys::new(vec![secret.public()], Vec::new(), at(6));
+    let limits = Limits::default();
+    assert!(is_good(&verdict_with(&many(16), &keys, &limits).unwrap()));
+    assert_eq!(
+        verdict_with(&many(17), &keys, &limits),
+        Err(ErrorKind::LimitExceeded(Limit::Signatures))
+    );
+}
+
+#[test]
+fn a_signature_with_a_weak_hash_is_not_accepted() {
+    let secret = rsa_secret();
+    let keys = Keys::new(vec![secret.public()], Vec::new(), at(6));
+    let lenient = Keys::new(vec![secret.public()], Vec::new(), at(6)).with_allow_deprecated(true);
+    let weak = |found: Result<Verification, ErrorKind>| {
+        matches!(
+            found,
+            Ok(Verification::Invalid {
+                problem: SignatureProblem::WeakHash,
+                ..
+            })
+        )
+    };
+    let limits = Limits::default();
+    let sha256 = signed_with_hash(&secret, HashAlgorithm::Sha256, 5);
+    assert!(is_good(&verdict_with(&sha256, &keys, &limits).unwrap()));
+    // SHA-1: refused past the cutoff, unless the caller says to read old mail.
+    let sha1 = signed_with_hash(&secret, HashAlgorithm::Sha1, 5);
+    assert!(weak(verdict_with(&sha1, &keys, &limits)));
+    assert!(is_good(&verdict_with(&sha1, &lenient, &limits).unwrap()));
+    // MD5 and RIPEMD-160: never.
+    for hash in [HashAlgorithm::Md5, HashAlgorithm::Ripemd160] {
+        let raw = signed_with_hash(&secret, hash, 5);
+        assert!(weak(verdict_with(&raw, &keys, &limits)), "{hash:?}");
+        assert!(
+            weak(verdict_with(&raw, &lenient, &limits)),
+            "{hash:?} allowed"
+        );
+    }
+}
+
+/// An encrypted-and-signed message from Ann whose own `From` is `inner_from`, with the outer
+/// `From` made `swapped` after it was sealed (the outer header is nobody's to vouch for), and
+/// opened by Bob.
+fn from_swapped_after_sealing(inner_from: &str, swapped: &str) -> super::Opened {
+    let (ann, bob) = (
+        key(),
+        generate("Bob <bob@example.test>", at(0), &mut rng(3)).unwrap(),
+    );
+    let text = String::from_utf8(message()).unwrap().replace(
+        "From: Ann <ann@example.test>",
+        &format!("From: {inner_from}"),
+    );
+    let sealed = sign_and_encrypt(
+        text.as_bytes(),
+        &Unlocking::new(ann.clone(), ""),
+        &[bob.public(), ann.public()],
+        at(0),
+        &Options::default(),
+        &mut rng(5),
+    )
+    .unwrap();
+    let tampered = String::from_utf8(sealed).unwrap().replacen(
+        &format!("From: {inner_from}"),
+        &format!("From: {swapped}"),
+        1,
+    );
+    let parsed = MessageParser::new().parse(tampered.as_bytes()).unwrap();
+    let keys = Keys::new(vec![ann.public()], vec![Unlocking::new(bob, "")], at(0));
+    open(parsed.root(), &keys, &Limits::default())
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn an_inner_from_the_signer_does_not_name_does_not_replace_the_outer_one() {
+    // Ann signs a message that claims to be from the CEO; the outer From is whatever a relay wrote.
+    let opened = from_swapped_after_sealing("CEO <ceo@example.test>", "Relay <relay@example.test>");
+    assert!(matches!(opened.verification, Verification::Good { .. }));
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(shown.contains("relay@example.test"), "{shown}");
+    assert!(!shown.contains("ceo@example.test"), "{shown}");
+    assert!(
+        opened
+            .protected_headers
+            .iter()
+            .any(|(name, value)| name == "From" && value.contains("ceo@example.test"))
+    );
+}
+
+#[test]
+fn an_inner_from_the_signer_names_replaces_the_outer_one() {
+    let opened = from_swapped_after_sealing("Ann <ann@example.test>", "Relay <relay@example.test>");
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(shown.contains("ann@example.test"), "{shown}");
+    assert!(!shown.contains("relay@example.test"), "{shown}");
+}
+
+/// `plaintext` encrypted to `bob`'s subkey as an OpenPGP message, with nothing else in it.
+fn encrypted_to(bob: &SecretKey, plaintext: &[u8]) -> Vec<u8> {
+    let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
+        .seipd_v1(&mut rng(3), SymmetricKeyAlgorithm::AES256);
+    builder
+        .encrypt_to_key(&mut rng(4), &bob.public().inner.public_subkeys[0])
+        .unwrap();
+    builder.to_vec(rng(5)).unwrap()
+}
+
+fn opened_with(bob: &SecretKey, raw: &[u8]) -> Option<super::Opened> {
+    let parsed = MessageParser::new().parse(raw).unwrap();
+    let keys = Keys::new(Vec::new(), vec![Unlocking::new(bob.clone(), "")], at(0));
+    open(parsed.root(), &keys, &Limits::default()).unwrap()
+}
+
+#[test]
+fn inner_header_fields_count_only_when_the_content_declares_protected_headers() {
+    let bob = generate("Bob <bob@example.test>", at(0), &mut rng(2)).unwrap();
+    let undeclared =
+        b"From: Eve <eve@example.test>\r\nSubject: Inside\r\nContent-Type: text/plain\r\n\r\nbody\r\n";
+    let declared = b"From: Eve <eve@example.test>\r\nSubject: Inside\r\n\
+                     Content-Type: text/plain; protected-headers=\"v1\"\r\n\r\nbody\r\n";
+    let opened = opened_with(&bob, &pgp_mime(&encrypted_to(&bob, undeclared))).unwrap();
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(
+        shown.contains("Subject: Hi") && !shown.contains("Inside"),
+        "{shown}"
+    );
+    assert!(opened.protected_headers.is_empty());
+
+    let opened = opened_with(&bob, &pgp_mime(&encrypted_to(&bob, declared))).unwrap();
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(shown.contains("Subject: Inside"), "{shown}");
+    // No signature, so the inner From is only listed.
+    assert!(shown.contains("From: ann@example.test") && !shown.contains("eve@example.test"));
+    assert!(
+        opened
+            .protected_headers
+            .iter()
+            .any(|(name, _)| name == "From")
+    );
+}
+
+#[test]
+fn gossip_counts_only_when_decrypted_and_only_for_the_messages_recipients() {
+    let (bob, cara) = (
+        generate("Bob <bob@example.test>", at(0), &mut rng(2)).unwrap(),
+        generate("Cara <cara@example.test>", at(0), &mut rng(3)).unwrap(),
+    );
+    let gossip = Header::new(
+        "cara@example.test",
+        PreferEncrypt::NoPreference,
+        cara.public(),
+    )
+    .to_gossip_field()
+    .unwrap();
+    let content = |to: &str| {
+        [
+            gossip.clone(),
+            format!(
+                "To: {to}\r\nContent-Type: text/plain; protected-headers=\"v1\"\r\n\r\nbody\r\n"
+            )
+            .into_bytes(),
+        ]
+        .concat()
+    };
+    // Cara is a recipient, and it was decrypted: her key is gossiped.
+    let sealed = pgp_mime(&encrypted_to(
+        &bob,
+        &content("bob@example.test, cara@example.test"),
+    ));
+    assert_eq!(opened_with(&bob, &sealed).unwrap().gossip.len(), 1);
+    // Cara is nobody the message went to.
+    let sealed = pgp_mime(&encrypted_to(&bob, &content("dan@example.test")));
+    assert!(opened_with(&bob, &sealed).unwrap().gossip.is_empty());
+    // Not encrypted at all: bytes anyone could have written.
+    let plain = MessageBuilder::from_bytes("", content("cara@example.test"))
+        .to_vec(rng(5))
+        .unwrap();
+    let opened = opened_with(&bob, &pgp_mime(&plain)).unwrap();
+    assert_eq!(opened.encryption, Encryption::NotEncrypted);
+    assert!(opened.gossip.is_empty());
+}
+
+#[test]
+fn a_pgp_mime_control_part_that_is_not_version_one_is_not_read() {
+    let bob = generate("Bob <bob@example.test>", at(0), &mut rng(2)).unwrap();
+    let raw = pgp_mime(&encrypted_to(
+        &bob,
+        b"Content-Type: text/plain\r\n\r\nbody\r\n",
+    ));
+    assert!(opened_with(&bob, &raw).is_some());
+    let other = String::from_utf8(raw)
+        .unwrap()
+        .replace("Version: 1", "Version: 2");
+    assert!(opened_with(&bob, other.as_bytes()).is_none());
+}
+
+#[test]
+fn a_key_is_judged_now_beside_its_standing_when_it_signed() {
+    let secret = key();
+    let signed = signed_at(&secret, 5);
+    let status = |public: PublicKey| match verdict(&signed, public, 20) {
+        Verification::Good { key_now, .. } => key_now,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(status(secret.public()), KeyStatus::default());
+    assert!(status(secret.public()).is_current());
+    let expired = status(expiring(&secret, 10));
+    assert!(expired.expired && !expired.revoked);
+    let retired = status(revoked(&secret, Some(RevocationCode::KeyRetired), 10));
+    assert!(retired.revoked && !retired.expired);
+}
+
+#[test]
+fn a_key_that_is_expired_or_revoked_does_not_sign() {
+    let secret = key();
+    let with = |statement: Signature| {
+        let mut inner = secret.inner.clone();
+        inner.details.direct_signatures.push(statement);
+        secret_from(&inner)
+    };
+    let expired = with(self_signature(
+        &secret,
+        &secret.inner.to_public_key(),
+        SignatureType::Key,
+        NEWEST,
+        vec![lifetime(10)],
+        false,
+    ));
+    let retired = with(statement(
+        &secret,
+        SignatureType::KeyRevocation,
+        10,
+        reason(Some(RevocationCode::KeySuperseded)),
+    ));
+    for key in [expired, retired] {
+        let signing = |hours: u64| {
+            sign(
+                &message(),
+                &Unlocking::new(key.clone(), ""),
+                at(hours),
+                &Options::default(),
+                &mut rng(5),
+            )
+            .map_err(|error| error.kind())
+        };
+        assert!(signing(5).is_ok());
+        assert_eq!(
+            signing(20),
+            Err(ErrorKind::CannotSign {
+                fingerprint: key.fingerprint()
+            })
+        );
+    }
+}
+
+/// The versions of the session key packets in a PGP/MIME encrypted message.
+fn pkesk_versions(sealed: &[u8]) -> Vec<PkeskVersion> {
+    let parsed = MessageParser::new().parse(sealed).unwrap();
+    let payload = parsed
+        .root()
+        .root_part()
+        .children()
+        .nth(1)
+        .unwrap()
+        .decoded()
+        .into_owned();
+    match Message::from_armor(payload.as_slice()).unwrap().0 {
+        Message::Encrypted { esk, .. } => esk
+            .iter()
+            .filter_map(|esk| match esk {
+                Esk::PublicKeyEncryptedSessionKey(pkesk) => Some(pkesk.version()),
+                Esk::SymKeyEncryptedSessionKey(_) => None,
+            })
+            .collect(),
+        _ => panic!("not encrypted"),
+    }
+}
+
+#[test]
+fn a_message_to_version_6_keys_is_written_with_the_aead_packet_and_read_back() {
+    let (ann, vera) = (key(), v6_key(21));
+    let seal = |to: &[PublicKey]| {
+        encrypt(&message(), to, at(0), &Options::default(), &mut rng(6)).unwrap()
+    };
+    // Every recipient reads version 2: version 6 session key packets, and Vera opens it.
+    let to_vera = seal(&[vera.public()]);
+    assert_eq!(pkesk_versions(&to_vera), [PkeskVersion::V6]);
+    let opened = opened_with(&vera, &to_vera).unwrap();
+    assert_eq!(opened.encryption, Encryption::Decrypted);
+    // Ann's key does not list version 2: the message stays readable by her.
+    let to_both = seal(&[ann.public(), vera.public()]);
+    assert!(
+        pkesk_versions(&to_both)
+            .iter()
+            .all(|v| *v == PkeskVersion::V3)
+    );
+    assert_eq!(
+        opened_with(&ann, &to_both).unwrap().encryption,
+        Encryption::Decrypted
+    );
+}
+
+#[test]
+fn user_ids_are_those_the_keys_own_certifications_stand_for() {
+    let secret = key();
+    let mut public = secret.inner.to_public_key();
+    let extra = |address: &str| {
+        pgp::packet::UserId::from_str(Default::default(), format!("Ann <{address}>"))
+            .unwrap()
+            .sign(
+                rng(8),
+                &secret.inner.primary_key,
+                &public.primary_key,
+                &Password::empty(),
+            )
+            .unwrap()
+    };
+    let (revoked_id, expiring_id) = (extra("old@example.test"), extra("temp@example.test"));
+    // The first extra id is revoked at hour 1000, after it was certified; the other expires.
+    let config = |typ, when: Timestamp, extra: Vec<SubpacketData>| {
+        let primary = &secret.inner.primary_key;
+        let mut config = SignatureConfig::from_key(&mut rng(9), primary, typ).unwrap();
+        config.hashed_subpackets = [
+            SubpacketData::SignatureCreationTime(when),
+            SubpacketData::IssuerFingerprint(primary.fingerprint()),
+        ]
+        .into_iter()
+        .chain(extra)
+        .map(|data| Subpacket::regular(data).unwrap())
+        .collect();
+        config
+    };
+    let revocation = config(SignatureType::CertRevocation, NEWEST, Vec::new())
+        .sign_certification(
+            &secret.inner.primary_key,
+            &public.primary_key,
+            &Password::empty(),
+            Tag::UserId,
+            &revoked_id.id,
+        )
+        .unwrap();
+    let expiring_certification = config(
+        SignatureType::CertPositive,
+        stamp(0),
+        vec![SubpacketData::SignatureExpirationTime(
+            ExpirationDuration::try_from(Duration::from_secs(10 * HOUR)).unwrap(),
+        )],
+    )
+    .sign_certification(
+        &secret.inner.primary_key,
+        &public.primary_key,
+        &Password::empty(),
+        Tag::UserId,
+        &expiring_id.id,
+    )
+    .unwrap();
+    let mut revoked_id = revoked_id;
+    revoked_id.signatures.push(revocation);
+    let mut expiring_id = expiring_id;
+    expiring_id.signatures = vec![expiring_certification];
+    public.details.users.extend([revoked_id, expiring_id]);
+    let read = read_back(&public);
+
+    assert_eq!(read.emails(), ["ann@example.test", "temp@example.test"]);
+    assert_eq!(
+        read.emails_at(at(5)),
+        ["ann@example.test", "temp@example.test"]
+    );
+    assert_eq!(read.emails_at(at(20)), ["ann@example.test"]);
+
+    // The Web Key Directory matches no address the key does not stand for.
+    let body = read.to_bytes().unwrap();
+    let find = |address: &str, hours: u64| {
+        wkd::key_for_address(&body, address, at(hours), &Limits::default()).is_some()
+    };
+    assert!(find("ann@example.test", 20));
+    assert!(find("temp@example.test", 5));
+    assert!(!find("temp@example.test", 20));
+    assert!(!find("old@example.test", 5));
+}
+
+#[test]
+fn an_autocrypt_address_that_would_end_the_field_is_not_written() {
+    let public = key().public();
+    for addr in [
+        "ann@example.test\r\nBcc: spy@example.test",
+        "ann@example.test; keydata=AAAA",
+        "ann@example.test\nX: y",
+        "ann @example.test",
+        "ann",
+    ] {
+        let header = Header::new(addr, PreferEncrypt::Mutual, public.clone());
+        assert_eq!(
+            header.to_field().unwrap_err().kind(),
+            ErrorKind::Malformed(crate::Format::OpenPgp),
+            "{addr:?}"
+        );
+        assert!(header.to_gossip_field().is_err(), "{addr:?}");
+    }
+    assert!(
+        Header::new("ann@example.test", PreferEncrypt::Mutual, public)
+            .to_field()
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_public_key_debug_prints_no_key_material() {
+    let printed = format!("{:?}", key().public());
+    assert!(printed.starts_with("PublicKey"), "{printed}");
+    assert!(
+        printed.len() < 400 && !printed.contains("details"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_cleartext_signed_message_shows_the_text_that_was_signed() {
+    let secret = key();
+    // Armor marker lines inside it are dash-escaped in the block and must come out as they were.
+    let text = "-----dashed line\r\n-----BEGIN PGP MESSAGE-----\r\nbody\r\n";
+    let armored =
+        CleartextSignedMessage::sign(rng(1), text, &secret.inner.primary_key, &Password::empty())
+            .unwrap()
+            .to_armored_string(ArmorOptions::default())
+            .unwrap();
+    assert!(armored.contains("- -----dashed line"), "{armored}");
+    let mail = format!(
+        "From: ann@example.test\r\nTo: bea@example.test\r\nSubject: Hi\r\n\
+         Content-Type: text/plain\r\n\r\n{armored}"
+    );
+    let parsed = MessageParser::new().parse(mail.as_bytes()).unwrap();
+    // The clock is past the moment the signature was made, which is the real one.
+    let keys = Keys::new(vec![secret.public()], Vec::new(), at(24 * 365));
+    let opened = open(parsed.root(), &keys, &Limits::default())
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(opened.verification, Verification::Good { .. }),
+        "{:?}",
+        opened.verification
+    );
+    assert_eq!(opened.encryption, Encryption::NotEncrypted);
+    let shown = String::from_utf8_lossy(&opened.message);
+    assert!(shown.contains("\r\n-----dashed line\r\n"), "{shown}");
+    assert!(!shown.contains("- -----dashed line"), "{shown}");
+}
+
+#[test]
+fn an_armor_marker_in_the_middle_of_a_line_is_text() {
+    let bob = generate("Bob <bob@example.test>", at(0), &mut rng(2)).unwrap();
+    let mail = "From: ann@example.test\r\nTo: bob@example.test\r\nSubject: Hi\r\n\
+                Content-Type: text/plain\r\n\r\n\
+                I wrote -----BEGIN PGP MESSAGE----- in a sentence,\r\n\
+                and so -----END PGP MESSAGE----- ended it.\r\n";
+    assert!(opened_with(&bob, mail.as_bytes()).is_none());
 }

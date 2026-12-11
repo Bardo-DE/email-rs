@@ -170,6 +170,70 @@ pub fn sub_authority(
     }
 }
 
+/// A certification authority issued by `parent`, valid 2020–2040, with no path length constraint,
+/// that something is wrong with: `critical_name_constraints` gives it a name constraints extension
+/// marked critical (which is not processed, so nothing may be believed through it), and `purposes`
+/// an extended key usage (`None` states none).
+pub fn limited_authority(
+    parent: &Authority,
+    label: &str,
+    serial: u32,
+    seed: u64,
+    critical_name_constraints: bool,
+    purposes: Option<Vec<const_oid::ObjectIdentifier>>,
+) -> Authority {
+    let key = ec_key(seed);
+    let name = Name::from_str(&format!("CN={label},O=Example")).unwrap();
+    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+    let mut builder = CertificateBuilder::new(
+        Profile::SubCA {
+            issuer: parent.name.clone(),
+            path_len_constraint: None,
+        },
+        SerialNumber::from(serial),
+        validity(at(2020, 1, 1), at(2040, 1, 1)),
+        name.clone(),
+        spki,
+        &parent.key,
+    )
+    .unwrap();
+    if critical_name_constraints {
+        builder.add_extension(&CriticalNameConstraints).unwrap();
+    }
+    if let Some(purposes) = purposes {
+        builder.add_extension(&ExtendedKeyUsage(purposes)).unwrap();
+    }
+    Authority {
+        cert: cert_of(&builder.build::<p256::ecdsa::DerSignature>().unwrap()),
+        key,
+        name,
+    }
+}
+
+/// An empty name constraints extension (2.5.29.30), marked critical: one this crate does not
+/// process.
+pub(crate) struct CriticalNameConstraints;
+
+impl const_oid::AssociatedOid for CriticalNameConstraints {
+    const OID: const_oid::ObjectIdentifier = const_oid::ObjectIdentifier::new_unwrap("2.5.29.30");
+}
+
+impl Encode for CriticalNameConstraints {
+    fn encoded_len(&self) -> der::Result<der::Length> {
+        der::Length::try_from(2usize)
+    }
+
+    fn encode(&self, writer: &mut impl der::Writer) -> der::Result<()> {
+        writer.write(&[0x30, 0x00])
+    }
+}
+
+impl x509_cert::ext::AsExtension for CriticalNameConstraints {
+    fn critical(&self, _: &Name, _: &[x509_cert::ext::Extension]) -> bool {
+        true
+    }
+}
+
 /// An "authority" that is no certification authority: an end-entity certificate (basic
 /// constraints `cA` false) issued by `parent`, whose key is nevertheless there to sign with.
 pub fn end_entity_authority(parent: &Authority, label: &str, serial: u32, seed: u64) -> Authority {

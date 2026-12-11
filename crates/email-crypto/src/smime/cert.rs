@@ -6,7 +6,6 @@ use super::smime_error;
 use crate::common::distinct;
 use crate::{Error, Limits, Result};
 use der::{Decode, Encode};
-use rsa::traits::PublicKeyParts as _;
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use x509_cert::Certificate as X509;
@@ -24,6 +23,8 @@ pub struct Certificate {
     /// The subject public key info, DER, encoded once when the certificate was read: what a
     /// private key is matched to it by.
     spki: Vec<u8>,
+    /// The SHA-256 of `der`, taken once: chain building compares and remembers certificates by it.
+    fingerprint: Fingerprint,
 }
 
 impl std::hash::Hash for Certificate {
@@ -44,7 +45,8 @@ impl std::fmt::Debug for Certificate {
 /// Every certificate in `bytes`: one DER certificate, or any number of PEM blocks.
 ///
 /// Within `limits`: [`Limits::max_input`] bytes, [`Limits::max_items`] certificates,
-/// [`Limits::rsa_bits`] for an RSA key. A PEM block that is cut short is an error, and so is any
+/// [`Limits::rsa_bits`] for an RSA key (also one the RSA implementation could not read, which is
+/// then too large rather than malformed). A PEM block that is cut short is an error, and so is any
 /// one that is not a certificate.
 ///
 /// # Errors
@@ -136,8 +138,8 @@ impl Certificate {
         let inner = X509::from_der(der).map_err(|e| smime_error("a certificate", e))?;
         let certificate = Certificate::from_parsed(inner)
             .ok_or_else(|| Error::smime("a certificate that cannot be encoded again"))?;
-        if let Some(key) = certificate.rsa_public() {
-            limits.check_rsa_bits(key.size() * 8)?;
+        if let Some(bits) = certificate.rsa_modulus_bits() {
+            limits.check_rsa_bits(bits)?;
         }
         Ok(certificate)
     }
@@ -151,7 +153,13 @@ impl Certificate {
             .subject_public_key_info
             .to_der()
             .ok()?;
-        Some(Certificate { inner, der, spki })
+        let digest: [u8; 32] = Sha256::digest(&der).into();
+        Some(Certificate {
+            inner,
+            der,
+            spki,
+            fingerprint: Fingerprint::from(digest),
+        })
     }
 
     /// The certificate, DER.
@@ -173,8 +181,7 @@ impl Certificate {
     /// SHA-256 over the DER encoding.
     #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
-        let digest: [u8; 32] = Sha256::digest(&self.der).into();
-        Fingerprint::from(digest)
+        self.fingerprint
     }
 
     /// The subject's distinguished name, RFC 4514.
@@ -350,6 +357,54 @@ impl Certificate {
                 .0
                 .iter()
                 .any(|p| *p == asn1::EMAIL_PROTECTION || *p == asn1::ANY_EXTENDED_KEY_USAGE),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// The size in bits of its RSA modulus, when it has an RSA key: read from the key's own
+    /// encoding, so it is known for a key the RSA implementation refuses as too large.
+    pub(crate) fn rsa_modulus_bits(&self) -> Option<usize> {
+        use rsa::pkcs1::RsaPublicKey as Pkcs1;
+        let spki = &self.inner.tbs_certificate.subject_public_key_info;
+        if spki.algorithm.oid != asn1::RSA_ENCRYPTION {
+            return None;
+        }
+        let key = Pkcs1::from_der(spki.subject_public_key.as_bytes()?).ok()?;
+        Some(asn1::bit_length(key.modulus.as_bytes()))
+    }
+
+    /// The first extension marked critical that is neither processed by this crate nor in
+    /// `allowed`, if there is one (RFC 5280 section 4.2: such a certificate is rejected).
+    ///
+    /// Processed: basic constraints, key usage, extended key usage, subject alternative name and
+    /// the identifiers and policies that are only read, never enforced (subject and authority key
+    /// identifier, certificate policies, issuer alternative name). Name constraints and policy
+    /// constraints are not processed, so a certificate that makes them critical is not believed.
+    pub(crate) fn unknown_critical_extension(
+        &self,
+        allowed: &[const_oid::ObjectIdentifier],
+    ) -> Option<const_oid::ObjectIdentifier> {
+        self.inner
+            .tbs_certificate
+            .extensions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|ext| ext.critical)
+            .map(|ext| ext.extn_id)
+            .find(|id| !asn1::PROCESSED_EXTENSIONS.contains(id) && !allowed.contains(id))
+    }
+
+    /// Whether the extended key usage, if the certificate states one, allows one of `purposes`
+    /// (or `anyExtendedKeyUsage`): on a CA certificate it limits what its certificates may be
+    /// for (RFC 5280 section 4.2.1.12). With none stated, anything.
+    pub(crate) fn allows_purpose(&self, purposes: &[const_oid::ObjectIdentifier]) -> bool {
+        match self.inner.tbs_certificate.get::<ExtendedKeyUsage>() {
+            Ok(Some((_, eku))) => eku
+                .0
+                .iter()
+                .any(|p| *p == asn1::ANY_EXTENDED_KEY_USAGE || purposes.contains(p)),
             Ok(None) => true,
             Err(_) => false,
         }

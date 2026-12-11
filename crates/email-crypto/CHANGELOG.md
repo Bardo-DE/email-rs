@@ -13,11 +13,13 @@ The first release.
 ### Added
 
 - OpenPGP (RFC 9580, via rPGP) with PGP/MIME (RFC 3156): sign, encrypt, open, key reading, key standing (expiry, soft and hard revocation, key flags), Autocrypt 1.1 headers and gossip, Web Key Directory URLs, protected headers.
-- S/MIME 4.0 (RFC 8551): sign, encrypt (AES-GCM and AES-CBC), open, certificate path validation under the caller's clock with pathLenConstraint and keyCertSign, PKCS#12 identities with a required MAC.
-- The Verified Mark Certificate check behind BIMI logos (feature `vmc`).
-- Messages are read from the caller's mail-parser parse; signed coverage is the part's exact bytes, and ambiguous MIME structure is refused.
-- Refuses OpenPGP data without integrity protection, PKCS#12 without a MAC, and RSA keys outside `Limits::rsa_bits`.
-- `Limits` on every reader; no I/O, no panics on any input; a `testing` feature with throwaway keys, outside semver.
+- S/MIME 4.0 (RFC 8551): sign, encrypt (AES-GCM and AES-CBC), open, certificate path validation under the caller's clock with pathLenConstraint, keyCertSign, the extended key usage of each issuer and refusal of critical extensions it does not process, PKCS#12 identities with a required MAC (PBKDF2 only). Several signers: the best verdict is the message's, and every signer's certificate must name every address of the `From`.
+- The Verified Mark Certificate check behind BIMI logos (feature `vmc`), reading the logo as `image/svg+xml` or gzipped as `image/svg+xml+gzip`.
+- Messages are read from the caller's mail-parser parse; signed coverage is the part's exact bytes, and ambiguous MIME structure is refused (two `Content-Type` or `From` fields, a `multipart/signed` without exactly two parts).
+- Protected headers: those that name people (`From`, `Sender`, `Reply-To`, `To`, `Cc`) replace the outer ones only under a good signature whose signer names the inner `From`.
+- Refuses OpenPGP data without integrity protection, PKCS#12 without a MAC, CBC inside authenticated-enveloped data, and RSA keys outside `Limits::rsa_bits` (2048 to 4096 bits; a signer past it is `Unsupported`, not forged).
+- `Limits` on every reader, with private fields, getters and `with_*` setters, and a bound on the signatures and on the certificates a message carries (`max_signatures`, `max_items`) so that what a message can make a check cost is bounded; no I/O, no panics on any input, `#![forbid(unsafe_code)]`; a `testing` feature with throwaway keys, outside semver.
+- One reason (`UnreadableReason::Damaged`) for every failure to decrypt once the content key is looked for, so the reason is no padding oracle.
 
 [Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-crypto-v0.1.0...HEAD
 [0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/email-crypto-v0.1.0

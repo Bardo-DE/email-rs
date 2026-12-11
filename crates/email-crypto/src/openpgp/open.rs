@@ -6,32 +6,49 @@
 //! [`recipients`] take its [`MessageRef`]. What comes back is a whole message again, ready for a
 //! message parser: the decrypted or signed content under the original header, with any protected
 //! headers from inside the encrypted part in place of the outer ones.
+//!
+//! Which of those fields a reader may believe is narrow. A field written inside the content is
+//! the sender's statement only when the content declares `protected-headers="v1"` on its
+//! `Content-Type` (RFC 9788 section 2), and it replaces the outer one only under a good
+//! signature, and, for the fields that name people, only when the signer's key names the address
+//! the message says it is from. A good signature does not say who the message was for: whoever
+//! can read an encrypted-and-signed message can encrypt it again, unchanged, to somebody else
+//! (surreptitious forwarding), and the `To` and `Cc` inside will still say what they said. Treat
+//! them as the sender's claim about the recipients, and not as proof the message was meant for
+//! the reader.
 
 use super::autocrypt::{Header, gossip_of};
-use super::keys::find;
-use super::rpgp::{convert_fingerprint, convert_key_id};
+use super::keys::{find, find_line};
+use super::rpgp::{convert_fingerprint, convert_key_id, is_refused_hash};
 use super::standing::{self, Problem};
 use super::{Fingerprint, KeyId, Keys, PublicKey, Unlocking};
 use crate::common::comma_separated;
 use crate::coverage::covering;
 use crate::entity::{
-    MAX_DEPTH, check_parts, check_unambiguous, crlf, has_protocol, is_type, parser, shown,
-    signed_pair,
+    MAX_DEPTH, check_parts, check_unambiguous, concat, crlf, entity, has_protocol, is_type, parser,
+    shown, signed_pair,
 };
 use crate::time::unix_secs;
-use crate::wire;
+use crate::wire::{self, CRLF};
 use crate::{Coverage, Error, Format, Limit, Limits, Result};
-use mail_parser::{MessagePart, MessageRef};
+use mail_parser::{HeaderName, Headers, MessagePart, MessageRef};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message, TheRing};
 use pgp::composed::{Edata, SignedPublicKey, SignedPublicSubKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType};
 use pgp::types::{Password, VerifyingKey};
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::ControlFlow;
 
 /// How far past the reader's clock a signature's creation time may be before it is refused as
 /// made in the future: a day, for clocks that disagree.
 const CLOCK_SKEW: u64 = 24 * 60 * 60;
+
+/// When a SHA-1 signature stops being believed, as seconds after the epoch: 2021-01-01T00:00:00Z,
+/// the cutoff S/MIME uses. Compared with the caller's clock and never with the signature's own
+/// date, which its maker chooses: a forger would choose one before the cutoff.
+const SHA1_CUTOFF: u64 = 1_609_459_200;
 
 /// A key a signature may have been made by: a certificate's primary key or one of its subkeys.
 #[derive(Clone, Copy)]
@@ -63,7 +80,21 @@ impl Candidate<'_> {
                 use pgp::types::KeyDetails as _;
                 standing::primary_signs(&cert.details, cert.primary_key.algorithm().can_sign())
             }
-            Candidate::Sub(_, sub) => standing::subkey_signs(sub),
+            // A subkey is a signer only when the primary key has the subkey's own word that it
+            // belongs to it (the back-signature), whatever its flags: see `standing::backsigned`.
+            Candidate::Sub(cert, sub) => {
+                standing::subkey_signs(sub) && standing::backsigned(cert, sub)
+            }
+        }
+    }
+
+    /// What the key says about itself at `now` (whole seconds since the epoch), which a good
+    /// signature made while it was valid does not depend on.
+    fn status(&self, now: u64) -> KeyStatus {
+        let standings = self.standings();
+        KeyStatus {
+            expired: standings.iter().any(|standing| standing.expired_at(now)),
+            revoked: standings.iter().any(standing::Standing::is_revoked),
         }
     }
 
@@ -92,7 +123,9 @@ pub enum SignatureProblem {
     MadeInTheFuture,
     /// Its signature expiration time (RFC 9580 section 5.2.3.18) has passed.
     Expired,
-    /// The key that made it is not flagged for signing (RFC 9580 section 5.2.3.29).
+    /// The key that made it is not for signing: not flagged for it (RFC 9580 section 5.2.3.29),
+    /// or a subkey that does not carry a valid back-signature (a primary key binding signature,
+    /// RFC 9580 section 5.2.1, type 0x19) proving it agrees to belong to the primary key.
     KeyCannotSign,
     /// The key that made it did not exist yet at the signature's time.
     KeyNotYetValid,
@@ -105,6 +138,9 @@ pub enum SignatureProblem {
     /// whenever the signature was made, or by a soft one (superseded, retired) made at or before
     /// the signature's time. A signature made before a soft revocation stands.
     KeyRevoked,
+    /// It was made with a hash that is not accepted: MD5 or RIPEMD-160 always, and SHA-1 once the
+    /// reader's clock is past 2020, unless [`Keys::allow_deprecated`] says to read old mail.
+    WeakHash,
 }
 
 impl fmt::Display for SignatureProblem {
@@ -118,6 +154,7 @@ impl fmt::Display for SignatureProblem {
             SignatureProblem::KeyNotYetValid => "the key did not exist yet",
             SignatureProblem::KeyExpired => "the key has expired",
             SignatureProblem::KeyRevoked => "the key is revoked",
+            SignatureProblem::WeakHash => "it was made with a hash that is not accepted",
         })
     }
 }
@@ -139,7 +176,15 @@ fn problem_with(
     signature: &Signature,
     candidate: Candidate<'_>,
     now: u64,
+    allow_deprecated: bool,
 ) -> Option<SignatureProblem> {
+    let weak = signature.hash_alg().is_some_and(|hash| {
+        is_refused_hash(hash)
+            || (hash == HashAlgorithm::Sha1 && !allow_deprecated && now >= SHA1_CUTOFF)
+    });
+    if weak {
+        return Some(SignatureProblem::WeakHash);
+    }
     if !matches!(
         signature.typ(),
         Some(SignatureType::Binary | SignatureType::Text)
@@ -172,6 +217,34 @@ fn problem_with(
         .map(SignatureProblem::from)
 }
 
+/// What a signer's key says about itself at the reader's clock, beside the verdict on the
+/// signature, which judges the key at the moment the signature says it was made.
+///
+/// That moment is the signer's own claim: a signature carries a creation time its maker chooses.
+/// Someone who holds a key that has since expired, or that its owner retired or superseded
+/// (a soft revocation, which leaves what it signed before standing), can sign now and date the
+/// signature before that, and it is [`Verification::Good`]. Only a hard revocation (compromised,
+/// or with no reason) voids what a key signed at any time. A caller that does not want to believe
+/// a key that is no longer in good standing, whatever the signature says of the time it was made,
+/// reads this: the clock is [`Keys::now`], and the key is the signing key and the primary key it
+/// is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct KeyStatus {
+    /// The key's expiration time has passed at `now`.
+    pub expired: bool,
+    /// A revocation signature on the key holds, soft or hard, made at any time.
+    pub revoked: bool,
+}
+
+impl KeyStatus {
+    /// Whether the key is neither expired nor revoked now.
+    #[must_use]
+    pub fn is_current(self) -> bool {
+        !self.expired && !self.revoked
+    }
+}
+
 /// What checking a message's signature found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -184,6 +257,9 @@ pub enum Verification {
         signer: Fingerprint,
         /// How much of the message it covers.
         coverage: Coverage,
+        /// Whether the signer's key is expired or revoked now. A good signature was made while
+        /// the key was valid by its own account of the time; see [`KeyStatus`].
+        key_now: KeyStatus,
     },
     /// The signature matches the bytes and a key given, and is still not accepted: the
     /// signature or the key fails a check that needs the clock or the key's own statements.
@@ -240,9 +316,20 @@ impl fmt::Display for Verification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Verification::NoSignature => f.write_str("no signature"),
-            Verification::Good { signer, coverage } => {
-                write!(f, "good signature from key {signer}{}", covering(*coverage))
-            }
+            Verification::Good {
+                signer,
+                coverage,
+                key_now,
+            } => write!(
+                f,
+                "good signature from key {signer}{}{}",
+                covering(*coverage),
+                match (key_now.revoked, key_now.expired) {
+                    (true, _) => ", a key that has since been revoked",
+                    (false, true) => ", a key that has since expired",
+                    (false, false) => "",
+                }
+            ),
             Verification::Invalid {
                 signer,
                 problem,
@@ -325,14 +412,23 @@ pub struct Opened {
     /// What checking its signature found.
     pub verification: Verification,
     /// The header fields the decrypted or signed content carried itself (protected headers), as
-    /// name and unfolded value, whether or not the message above shows them. They replace the
-    /// outer ones in [`message`](Opened::message) only under a good signature that covers
-    /// them — otherwise whoever holds the recipient's public key could encrypt a message that
-    /// claims any `From` — except `Subject`, which the outer header hides on purpose and which
-    /// names nobody. A caller that wants an unsigned inner field decides for itself.
+    /// name and unfolded value, whether or not the message above shows them. Only content that
+    /// declares `protected-headers="v1"` on its `Content-Type` (RFC 9788 section 2) has any;
+    /// without that, what the content holds besides its `Content-*` fields is not read as
+    /// header fields of the message.
+    ///
+    /// They replace the outer ones in [`message`](Opened::message) only under a good signature
+    /// whose key names the address the inner `From` is — otherwise whoever holds the recipient's
+    /// public key could encrypt a message that claims any `From` — except `Subject`, which the
+    /// outer header hides on purpose and which names nobody, and which is replaced without a
+    /// signature too. A caller that wants an unsigned inner field decides for itself.
     pub protected_headers: Vec<(String, String)>,
     /// `Autocrypt-Gossip` headers found inside the encrypted part: what the sender's program
-    /// says the other recipients' keys are.
+    /// says the other recipients' keys are. Only when the message was decrypted here (an
+    /// unencrypted one has none, since anybody could have written them), and only those whose
+    /// address is a `To` or `Cc` recipient of the message, inside or outside. Whether to believe
+    /// them is the caller's to decide: they are as good as the sender, which a
+    /// [`Verification::Good`] signature on the message is the evidence for.
     pub gossip: Vec<Header>,
 }
 
@@ -404,12 +500,20 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 /// rather than a message with nothing in it.
 ///
 /// A signature is `Good` only when its bytes match, it is of a signing type, it has not expired
-/// at `keys.now`, and the key that made it is flagged for signing and, at the moment the
-/// signature says it was made, was neither expired nor revoked (RFC 9580 sections 5.2.3.13,
-/// 5.2.3.29 and 5.2.3.31). A key that has expired since, or been revoked as superseded or
-/// retired since, still made a good signature before; a key revoked as compromised, or for no
-/// reason, made none. Whether the key is the sender's is the caller's to decide from the
-/// signer's fingerprint.
+/// at `keys.now`, its hash is accepted (MD5 and RIPEMD-160 never, SHA-1 not once `keys.now` is
+/// past 2020, unless [`Keys::allow_deprecated`]), and the key that made it is for signing (a
+/// subkey only when its binding carries a valid back-signature) and, at the moment the signature
+/// says it was made, was neither expired nor revoked (RFC 9580 sections 5.2.3.13, 5.2.3.29 and
+/// 5.2.3.31). A key that has expired since, or been revoked as superseded or retired since, still
+/// made a good signature before; a key revoked as compromised, or for no reason, made none.
+/// Because the moment is the signer's claim, a `Good` carries [`KeyStatus`], what its key is
+/// now, for a caller that wants to refuse a signature from a key no longer in good standing.
+/// Whether the key is the sender's is the caller's to decide from the signer's fingerprint.
+///
+/// At most [`Limits::max_signatures`] signatures are considered: a message with more is a
+/// [`Limit::Signatures`] error, as the check of each is work the sender chooses. rPGP verifies a
+/// signature by hashing the data afresh, and offers no way to hash it once for several, so the
+/// bound is what keeps the work in check.
 ///
 /// A message that is encrypted and that no key given opens, or that cannot be read, is still
 /// `Ok(Some(..))` with the reason in [`Opened::encryption`]: a verdict, not an error. The
@@ -419,7 +523,8 @@ pub fn recipients(message: MessageRef<'_>, limits: &Limits) -> Result<Option<Vec
 ///
 /// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`], [`Limit::Parts`],
 /// [`Limit::Output`] or, for an RSA key in `keys` outside [`Limits::rsa_bits`],
-/// [`Limit::RsaBits`]; [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::OpenPgp`] for
+/// [`Limit::RsaBits`] or [`Limit::Signatures`]; [`ErrorKind::Malformed`](crate::ErrorKind) with
+/// [`Format::OpenPgp`] for
 /// ambiguous structure (more than one `Content-Type` or `Content-Transfer-Encoding` field on a
 /// signed or encrypted part, or one of its first two children).
 ///
@@ -481,13 +586,14 @@ fn open_checked(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result
     }
     if is_signed(top) {
         check_unambiguous(top, Format::OpenPgp)?;
-        let Some((content, verification)) = verify_signed(top, keys, Coverage::Whole) else {
+        let Some((content, verification)) = verify_signed(top, keys, Coverage::Whole, limits)?
+        else {
             return Ok(None);
         };
         let view = shown(
             message,
-            &content,
-            matches!(verification, Verification::Good { .. }),
+            &protected_view(&content, limits),
+            signer_addresses(&verification, keys).as_deref(),
             limits,
         );
         return Ok(Some(Opened {
@@ -501,7 +607,7 @@ fn open_checked(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result
     if top.is_multipart() {
         // A signed part inside something larger: a mailing list's footer appended beside it,
         // most often. Whatever sits beside it is unsigned, so the signature covers only part.
-        let Some((_, verification)) = nested_signed(top, keys, 0)? else {
+        let Some((_, verification)) = nested_signed(top, keys, 0, limits)? else {
             return Ok(None);
         };
         return Ok(Some(Opened {
@@ -533,6 +639,11 @@ fn is_signed(part: MessagePart<'_>) -> bool {
 fn encrypted_payload(top: MessagePart<'_>) -> Result<Option<Vec<u8>>> {
     if is_encrypted(top) {
         check_unambiguous(top, Format::OpenPgp)?;
+        // The control part says which version of PGP/MIME this is (RFC 3156 section 4): one
+        // that does not say `Version: 1` is not one this reads.
+        if !top.children().next().is_some_and(is_version_one) {
+            return Ok(None);
+        }
         return Ok(top
             .children()
             .nth(1)
@@ -540,13 +651,27 @@ fn encrypted_payload(top: MessagePart<'_>) -> Result<Option<Vec<u8>>> {
     }
     if is_type(top, wire::TEXT, wire::PLAIN) {
         let text = top.decoded();
-        let Some((_, block, _)) = armored_block(&text, wire::PGP_BEGIN_MESSAGE) else {
+        let Some(Armored {
+            kind: Armor::Message,
+            block,
+            ..
+        }) = first_armor(&text)
+        else {
             return Ok(None);
         };
         check_unambiguous(top, Format::OpenPgp)?;
         return Ok(Some(block.to_vec()));
     }
     Ok(None)
+}
+
+/// Whether `control` is the `application/pgp-encrypted` part of a PGP/MIME message with the
+/// field `Version: 1` (RFC 3156 section 4).
+fn is_version_one(control: MessagePart<'_>) -> bool {
+    String::from_utf8_lossy(&control.decoded())
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| name.trim().eq_ignore_ascii_case("version") && value.trim() == "1")
 }
 
 fn message_from(bytes: &[u8]) -> pgp::errors::Result<Message<'_>> {
@@ -557,12 +682,18 @@ fn message_from(bytes: &[u8]) -> pgp::errors::Result<Message<'_>> {
     }
 }
 
+/// The key ids a message is encrypted to. A version 3 session key packet names its recipient by
+/// key id; a version 6 one, which goes with the AEAD packet, by fingerprint, and names no one
+/// for an anonymous recipient (RFC 9580 sections 5.1.1 and 5.1.2): the id of a fingerprint is
+/// the one its key has, and no one is the all-zero wildcard id.
 fn key_ids_of(esk: &[pgp::composed::Esk]) -> Vec<KeyId> {
     esk.iter()
         .filter_map(|esk| match esk {
-            pgp::composed::Esk::PublicKeyEncryptedSessionKey(pkesk) => {
-                pkesk.id().ok().map(convert_key_id)
-            }
+            pgp::composed::Esk::PublicKeyEncryptedSessionKey(pkesk) => match pkesk.fingerprint() {
+                Ok(Some(fingerprint)) => convert_fingerprint(fingerprint).map(|fp| fp.key_id()),
+                Ok(None) => Some(KeyId::from([0; 8])),
+                Err(_) => pkesk.id().ok().map(convert_key_id),
+            },
             pgp::composed::Esk::SymKeyEncryptedSessionKey(_) => None,
         })
         .collect()
@@ -608,11 +739,25 @@ fn open_encrypted(
                     let top = inner.root().root_part();
                     let nested = if is_signed(top) {
                         check_unambiguous(top, Format::OpenPgp)?;
-                        verify_signed(top, keys, Coverage::Whole)
+                        verify_signed(top, keys, Coverage::Whole, limits)?
                     } else {
                         None
                     };
-                    (gossip_of(inner.headers(), limits), nested)
+                    // Gossip is a statement made inside the encryption, so it counts only when
+                    // this decrypted something: unencrypted bytes could be written by anyone.
+                    // And only about the people the message went to.
+                    let gossip = if plain.encryption == Encryption::Decrypted {
+                        gossip_of(inner.headers(), limits)
+                            .into_iter()
+                            .filter(|header| {
+                                addressed(inner.headers(), &header.addr)
+                                    || addressed(message.headers(), &header.addr)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (gossip, nested)
                 }
                 None => (Vec::new(), None),
             };
@@ -625,8 +770,8 @@ fn open_encrypted(
             };
             let view = shown(
                 message,
-                &content,
-                matches!(verification, Verification::Good { .. }),
+                &protected_view(&content, limits),
+                signer_addresses(&verification, keys).as_deref(),
                 limits,
             );
             Ok(Opened {
@@ -638,6 +783,61 @@ fn open_encrypted(
             })
         }
     }
+}
+
+/// Whether `address` (lower-case) is a `To` or `Cc` recipient in `headers`.
+fn addressed(headers: Headers<'_>, address: &str) -> bool {
+    headers.to().is_some_and(|list| list.contains(address))
+        || headers.cc().is_some_and(|list| list.contains(address))
+}
+
+/// The addresses the good signer's key names at the reader's clock, when `verification` is a good
+/// signature by one of `keys.public`: what the content's identity fields may be checked against.
+/// `None` for anything but a good signature.
+fn signer_addresses(verification: &Verification, keys: &Keys) -> Option<Vec<String>> {
+    let Verification::Good { signer, .. } = verification else {
+        return None;
+    };
+    keys.public
+        .iter()
+        .find(|key| key.fingerprint() == *signer)
+        .map(|key| key.emails_at(keys.now))
+}
+
+/// Whether a `Content-Type` field value carries `protected-headers="v1"` (RFC 9788 section 2).
+fn declares_protected_headers(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .skip(1)
+        .filter_map(|parameter| parameter.split_once('='))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("protected-headers")
+                && value.trim().trim_matches('"').eq_ignore_ascii_case("v1")
+        })
+}
+
+/// `content`, the entity a good or bad signature or an encryption covers, as far as it may speak
+/// for the message it is in: always its `Content-*` fields and body, and its other header fields
+/// only when its `Content-Type` declares `protected-headers="v1"` (RFC 9788 section 2). A sender
+/// who protects headers says so; without it a `From` or `Subject` inside is a line of the
+/// content, which whoever wrote the content wrote, not a header field of the message.
+fn protected_view<'a>(content: &'a [u8], limits: &Limits) -> Cow<'a, [u8]> {
+    let inner = entity(content, limits);
+    let declared = inner
+        .fields
+        .iter()
+        .filter(|field| field.is_named(&HeaderName::ContentType))
+        .any(|field| declares_protected_headers(&field.value()));
+    if declared {
+        return Cow::Borrowed(content);
+    }
+    let described: Vec<_> = inner
+        .fields
+        .iter()
+        .filter(|field| field.is_content())
+        .cloned()
+        .collect();
+    Cow::Owned([&concat(&described)[..], CRLF.as_bytes(), inner.body].concat())
 }
 
 /// What decrypting (or just reading) an OpenPGP message produced.
@@ -720,11 +920,13 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
         .read_output(&mut message)
         .map_err(|_| unreadable(UnreadableReason::Content))?
         .ok_or_else(|| Stop::Limit(Error::limit(Limit::Output)))?;
-    let now = unix_secs(keys.now);
     let verification = match &message {
         Message::Signed { reader, .. } => {
             let broken = |_| unreadable(UnreadableReason::Content);
             let count = reader.num_signatures().map_err(broken)?;
+            if count > limits.max_signatures() {
+                return Err(Stop::Limit(Error::limit(Limit::Signatures)));
+            }
             let signatures = (0..count)
                 .filter_map(|i| {
                     reader
@@ -734,13 +936,9 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
                         .transpose()
                 })
                 .collect::<std::result::Result<Vec<(usize, Signature)>, Stop>>()?;
-            Some(judge(
-                &signatures,
-                &keys.public,
-                Coverage::Whole,
-                now,
-                |index, key| message.verify_nested_explicit(index, key.key()).is_ok(),
-            ))
+            Some(judge(&signatures, keys, Coverage::Whole, |index, key| {
+                message.verify_nested_explicit(index, key.key()).is_ok()
+            }))
         }
         _ => None,
     };
@@ -751,41 +949,45 @@ fn decrypt(payload: &[u8], keys: &Keys, limits: &Limits) -> std::result::Result<
     })
 }
 
-/// A `multipart/signed` part checked: its signed content, and what the check found.
+/// A `multipart/signed` part checked: its signed content, and what the check found. A signature
+/// part with more than [`Limits::max_signatures`] signatures is a limit error.
 fn verify_signed(
     entity: MessagePart<'_>,
     keys: &Keys,
     coverage: Coverage,
-) -> Option<(Vec<u8>, Verification)> {
-    let (signed, signature) = signed_pair(entity)?;
+    limits: &Limits,
+) -> Result<Option<(Vec<u8>, Verification)>> {
+    let Some((signed, signature)) = signed_pair(entity) else {
+        return Ok(None);
+    };
     let data = crlf(signed.raw());
     let armored = signature.decoded();
+    let cap = limits.max_signatures();
     let signatures: Vec<(usize, Signature)> = match DetachedSignature::from_reader_many(&*armored) {
+        // One past the cap says there are too many, and stops reading a stream of them.
         Ok((found, _)) => found
             .filter_map(std::result::Result::ok)
             .map(|detached| detached.signature)
+            .take(cap.saturating_add(1))
             .enumerate()
             .collect(),
         Err(_) => Vec::new(),
     };
+    if signatures.len() > cap {
+        return Err(Error::limit(Limit::Signatures));
+    }
     let verification = if signatures.is_empty() {
         // A signature part that holds no signature is a signature that does not verify.
         Verification::Bad { coverage }
     } else {
-        judge(
-            &signatures,
-            &keys.public,
-            coverage,
-            unix_secs(keys.now),
-            |index, key| {
-                signatures
-                    .iter()
-                    .find(|(i, _)| *i == index)
-                    .is_some_and(|(_, sig)| key.signed(sig, &data))
-            },
-        )
+        judge(&signatures, keys, coverage, |index, key| {
+            signatures
+                .iter()
+                .find(|(i, _)| *i == index)
+                .is_some_and(|(_, sig)| key.signed(sig, &data))
+        })
     };
-    Some((signed.raw().to_vec(), verification))
+    Ok(Some((signed.raw().to_vec(), verification)))
 }
 
 /// The first `multipart/signed` anywhere below `entity`, checked, with [`Coverage::Part`].
@@ -793,6 +995,7 @@ fn nested_signed(
     entity: MessagePart<'_>,
     keys: &Keys,
     depth: usize,
+    limits: &Limits,
 ) -> Result<Option<(Vec<u8>, Verification)>> {
     if depth > MAX_DEPTH {
         return Ok(None);
@@ -802,12 +1005,12 @@ fn nested_signed(
     entity
         .children()
         .map(|child| -> Result<Option<(Vec<u8>, Verification)>> {
-            Ok(if is_signed(child) {
+            if is_signed(child) {
                 check_unambiguous(child, Format::OpenPgp)?;
-                verify_signed(child, keys, Coverage::Part)
+                verify_signed(child, keys, Coverage::Part, limits)
             } else {
-                nested_signed(child, keys, depth + 1)?
-            })
+                nested_signed(child, keys, depth + 1, limits)
+            }
         })
         .find_map(Result::transpose)
         .transpose()
@@ -825,8 +1028,9 @@ struct Attempt<'a> {
 
 /// What one [`Attempt`] came to.
 enum Outcome {
-    /// It verifies and is acceptable, as made by the certificate with this fingerprint.
-    Good(Fingerprint),
+    /// It verifies and is acceptable, as made by the certificate with this fingerprint, a key
+    /// that is now as the status says.
+    Good(Fingerprint, KeyStatus),
     /// It verifies and is not acceptable.
     Invalid(Fingerprint, SignatureProblem),
     /// It does not verify.
@@ -893,40 +1097,51 @@ fn attempts_for<'a>(
         .collect()
 }
 
-/// The verdict on a set of signatures at `now` (seconds since the epoch): good if any signature
-/// by a known key verifies and is acceptable, invalid if one verifies and is not, bad if one by
-/// a known key does not verify, unknown if no signer is known.
+/// The verdict on a set of signatures at the clock of `keys` (`keys.now`, seconds since the
+/// epoch): good if any signature by a known key verifies and is acceptable, invalid if one
+/// verifies and is not, bad if one by a known key does not verify, unknown if no signer is known.
 fn judge(
     signatures: &[(usize, Signature)],
-    certs: &[PublicKey],
+    keys: &Keys,
     coverage: Coverage,
-    now: u64,
     verifies: impl Fn(usize, Candidate<'_>) -> bool,
 ) -> Verification {
+    let now = unix_secs(keys.now);
     // The first good one settles it, and the rest are not checked.
     let tally = match signatures
         .iter()
-        .flat_map(|(index, signature)| attempts_for(*index, signature, certs))
+        .flat_map(|(index, signature)| attempts_for(*index, signature, &keys.public))
         .map(|attempt| {
             if !verifies(attempt.index, attempt.candidate) {
                 Outcome::Bad
             } else {
                 let signer = attempt.signer.fingerprint();
-                match problem_with(attempt.signature, attempt.candidate, now) {
-                    None => Outcome::Good(signer),
+                match problem_with(
+                    attempt.signature,
+                    attempt.candidate,
+                    now,
+                    keys.allow_deprecated,
+                ) {
+                    None => Outcome::Good(signer, attempt.candidate.status(now)),
                     Some(problem) => Outcome::Invalid(signer, problem),
                 }
             }
         })
         .try_fold(Tally::default(), |tally, outcome| match outcome {
-            Outcome::Good(signer) => ControlFlow::Break(signer),
+            Outcome::Good(signer, key_now) => ControlFlow::Break((signer, key_now)),
             Outcome::Invalid(signer, problem) => ControlFlow::Continue(Tally {
                 invalid: tally.invalid.or(Some((signer, problem))),
                 ..tally
             }),
             Outcome::Bad => ControlFlow::Continue(Tally { bad: true, ..tally }),
         }) {
-        ControlFlow::Break(signer) => return Verification::Good { signer, coverage },
+        ControlFlow::Break((signer, key_now)) => {
+            return Verification::Good {
+                signer,
+                coverage,
+                key_now,
+            };
+        }
         ControlFlow::Continue(tally) => tally,
     };
     if let Some((signer, problem)) = tally.invalid {
@@ -955,11 +1170,24 @@ fn judge(
 
 /// Inline PGP in a plain-text body: an armored `PGP MESSAGE` decrypted in place, or a
 /// cleartext-signed block checked. Text outside the block makes the coverage partial.
+///
+/// Only a marker that starts a line begins a block, and the first block in the text is the one
+/// read: a cleartext-signed message that quotes `-----BEGIN PGP MESSAGE-----` in its text is
+/// read as the signed message it is.
 fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Option<Opened>> {
     let text = message.root_part().decoded();
-    if let Some((before, block, after)) = armored_block(&text, wire::PGP_BEGIN_MESSAGE) {
-        check_unambiguous(message.root_part(), Format::OpenPgp)?;
-        let coverage = coverage_of(before, after);
+    let Some(Armored {
+        kind,
+        before,
+        block,
+        after,
+    }) = first_armor(&text)
+    else {
+        return Ok(None);
+    };
+    check_unambiguous(message.root_part(), Format::OpenPgp)?;
+    let coverage = coverage_of(before, after);
+    if kind == Armor::Message {
         return Ok(Some(match decrypt(block, keys, limits) {
             Err(Stop::Limit(error)) => return Err(error),
             Err(Stop::Unreadable(encryption)) => Opened {
@@ -973,15 +1201,19 @@ fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Optio
                 message: shown(
                     message,
                     &plain_text(&[before, &plain.data, after].concat()),
-                    false,
+                    None,
                     limits,
                 )
                 .message,
                 encryption: plain.encryption,
                 verification: match plain.verification {
-                    Some(Verification::Good { signer, .. }) => {
-                        Verification::Good { signer, coverage }
-                    }
+                    Some(Verification::Good {
+                        signer, key_now, ..
+                    }) => Verification::Good {
+                        signer,
+                        coverage,
+                        key_now,
+                    },
                     Some(Verification::Invalid {
                         signer, problem, ..
                     }) => Verification::Invalid {
@@ -1000,34 +1232,30 @@ fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Optio
             },
         }));
     }
-    let Some((before, block, after)) = armored_block(&text, wire::PGP_BEGIN_SIGNED_MESSAGE) else {
-        return Ok(None);
-    };
-    check_unambiguous(message.root_part(), Format::OpenPgp)?;
-    let coverage = coverage_of(before, after);
     let block = String::from_utf8_lossy(block);
     let Ok((signed, _)) = CleartextSignedMessage::from_string(&block) else {
         return Ok(None);
     };
+    if signed.signatures().len() > limits.max_signatures() {
+        return Err(Error::limit(Limit::Signatures));
+    }
     let signatures: Vec<(usize, Signature)> =
         signed.signatures().iter().cloned().enumerate().collect();
-    let verification = judge(
-        &signatures,
-        &keys.public,
-        coverage,
-        unix_secs(keys.now),
-        |index, key| {
-            signed
-                .signatures()
-                .get(index)
-                .is_some_and(|sig| key.signed(sig, signed.signed_text().as_bytes()))
-        },
-    );
+    // What the signature covers, and what is shown: the text with its dash escapes taken off and
+    // its trailing blanks and line endings as they were hashed (RFC 9580 section 7.1), not the
+    // armored form, which differs from it by exactly what an attacker may vary.
+    let signed_text = signed.signed_text();
+    let verification = judge(&signatures, keys, coverage, |index, key| {
+        signed
+            .signatures()
+            .get(index)
+            .is_some_and(|sig| key.signed(sig, signed_text.as_bytes()))
+    });
     Ok(Some(Opened {
         message: shown(
             message,
-            &plain_text(&[before, signed.text().as_bytes(), after].concat()),
-            false,
+            &plain_text(&[before, signed_text.as_bytes(), after].concat()),
+            None,
             limits,
         )
         .message,
@@ -1038,17 +1266,49 @@ fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Optio
     }))
 }
 
-/// `text` split around the first armored block that starts with `begin`: the text before, the
-/// block through its `-----END PGP …-----` line, and the text after.
-fn armored_block<'a>(text: &'a [u8], begin: &[u8]) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
-    let start = find(text, begin)?;
-    let end_marker = start + find(text.get(start..)?, wire::PGP_END)?;
+/// Which kind of armored block begins a stretch of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Armor {
+    /// `-----BEGIN PGP MESSAGE-----`
+    Message,
+    /// `-----BEGIN PGP SIGNED MESSAGE-----`
+    Signed,
+}
+
+/// An armored block cut out of the text around it.
+struct Armored<'a> {
+    kind: Armor,
+    /// The text before the block.
+    before: &'a [u8],
+    /// The block, through its `-----END PGP …-----` line.
+    block: &'a [u8],
+    /// The text after the block.
+    after: &'a [u8],
+}
+
+/// The first armored block in `text`, whichever kind it is. A marker counts only at the start
+/// of a line (RFC 9580 section 6.2).
+fn first_armor(text: &[u8]) -> Option<Armored<'_>> {
+    let message = find_line(text, wire::PGP_BEGIN_MESSAGE);
+    let signed = find_line(text, wire::PGP_BEGIN_SIGNED_MESSAGE);
+    let (kind, start) = match (message, signed) {
+        (Some(message), Some(signed)) if signed < message => (Armor::Signed, signed),
+        (Some(message), _) => (Armor::Message, message),
+        (None, Some(signed)) => (Armor::Signed, signed),
+        (None, None) => return None,
+    };
+    let end_marker = start + find_line(text.get(start..)?, wire::PGP_END)?;
     let end = text
         .get(end_marker..)?
         .iter()
         .position(|&b| b == b'\n')
         .map_or(text.len(), |at| end_marker + at + 1);
-    Some((text.get(..start)?, text.get(start..end)?, text.get(end..)?))
+    Some(Armored {
+        kind,
+        before: text.get(..start)?,
+        block: text.get(start..end)?,
+        after: text.get(end..)?,
+    })
 }
 
 fn coverage_of(before: &[u8], after: &[u8]) -> Coverage {

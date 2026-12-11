@@ -923,8 +923,9 @@ fn auth_enveloped_aes_gcm_opens_and_a_tampered_one_does_not() {
     let Encryption::Unreadable { why } = &opened.encryption else {
         panic!("{:?}", opened.encryption);
     };
-    assert_eq!(why, &UnreadableReason::Integrity);
-    assert!(why.to_string().contains("integrity"), "{why}");
+    // One reason for every failure after the key is unwrapped: see `UnreadableReason::Damaged`.
+    assert_eq!(why, &UnreadableReason::Damaged);
+    assert!(why.to_string().contains("tampered with"), "{why}");
 }
 
 #[test]
@@ -981,4 +982,486 @@ fn a_plain_message_carries_no_smime() {
     assert!(
         read::open_smime(&message(ALICE, BOB, DATE), &Keys::new(&[], &[], &[], now())).is_none()
     );
+}
+
+// What the audit of 2026-12-12 found: each test is the attack input and what must happen to it.
+
+/// The message `signed_data` makes from `content`, signed by Alice, under the outer header `head`.
+fn opaque_signed(head: &str, content: &[u8]) -> Vec<u8> {
+    pkcs7_message(
+        head,
+        "signed-data",
+        &signed_data(&alice(), content, true, false, now()),
+    )
+}
+
+/// A signed part that says it is from somebody the certificate does not name, under an outer
+/// header that is Alice's: the outer sender and recipients stay, and what the content claimed is
+/// reported beside them.
+#[test]
+fn a_from_inside_the_signed_part_that_the_certificate_does_not_name_does_not_replace_the_outer() {
+    let content = b"From: Mallory <mallory@evil.test>\r\nTo: victim@example.test\r\n\
+                    Subject: Inner subject\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                    Inside.\r\n";
+    let opened = opened_by(&opaque_signed(&head(), content), &[], &anchors());
+    assert!(
+        matches!(opened.verification, Verification::Good { .. }),
+        "{:?}",
+        opened.verification
+    );
+    let shown = String::from_utf8_lossy(&opened.message).into_owned();
+    assert!(shown.contains(&format!("From: Alice <{ALICE}>")), "{shown}");
+    assert!(!shown.contains("mallory@evil.test"), "{shown}");
+    assert!(!shown.contains("victim@example.test"), "{shown}");
+    let read = read::parse(&opened.message).unwrap();
+    assert_eq!(read.to, [BOB]);
+    // What names nobody is the signer's to change.
+    assert_eq!(read.subject, "Inner subject");
+    assert!(
+        opened
+            .protected_headers
+            .iter()
+            .any(|(name, value)| name == "From" && value.contains("mallory@evil.test")),
+        "{:?}",
+        opened.protected_headers
+    );
+}
+
+/// The same signed part from the address the certificate does name: now its headers are shown.
+#[test]
+fn a_from_inside_the_signed_part_that_the_certificate_names_replaces_the_outer() {
+    let content = format!(
+        "From: Alice Inner <{ALICE}>\r\nTo: carol@example.test\r\nSubject: Inner subject\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\nInside.\r\n"
+    );
+    let opened = opened_by(&opaque_signed(&head(), content.as_bytes()), &[], &anchors());
+    let shown = String::from_utf8_lossy(&opened.message).into_owned();
+    assert!(shown.contains("From: Alice Inner"), "{shown}");
+    assert_eq!(
+        read::parse(&opened.message).unwrap().to,
+        ["carol@example.test"]
+    );
+    // Two mailboxes in the content's From, one of them the signer: not one the signer is.
+    let content = format!(
+        "From: Alice <{ALICE}>, Mallory <mallory@evil.test>\r\nTo: carol@example.test\r\n\
+         Content-Type: text/plain\r\n\r\nInside.\r\n"
+    );
+    let opened = opened_by(&opaque_signed(&head(), content.as_bytes()), &[], &anchors());
+    let shown = String::from_utf8_lossy(&opened.message).into_owned();
+    assert!(!shown.contains("mallory@evil.test"), "{shown}");
+    assert_eq!(read::parse(&opened.message).unwrap().to, [BOB]);
+}
+
+/// H2: CBC with no tag re-wrapped as authenticated-enveloped data was labelled authenticated.
+#[test]
+fn cbc_inside_authenticated_enveloped_data_is_refused() {
+    use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    let key = [0x33u8; 16];
+    let iv = [0x55u8; 16];
+    let ciphertext = cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, &iv)
+        .unwrap()
+        .encrypt_padded_vec_mut::<Pkcs7>(INNER);
+    let wrapped = rsa::RsaPublicKey::from_public_key_der_for_test(bob().cert())
+        .encrypt(&mut rng(5), rsa::Pkcs1v15Encrypt, &key)
+        .unwrap();
+    #[derive(der::Sequence)]
+    struct AuthEnveloped {
+        version: CmsVersion,
+        recip_infos: RecipientInfos,
+        auth_encrypted_content_info: EncryptedContentInfo,
+        mac: der::asn1::OctetString,
+    }
+    let data = AuthEnveloped {
+        version: CmsVersion::V0,
+        recip_infos: RecipientInfos(
+            SetOfVec::try_from(vec![RecipientInfo::Ktri(KeyTransRecipientInfo {
+                version: CmsVersion::V0,
+                rid: RecipientIdentifier::IssuerAndSerialNumber(issuer_and_serial(bob().cert())),
+                key_enc_alg: AlgorithmIdentifierOwned {
+                    oid: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+                    parameters: None,
+                },
+                enc_key: octets(&wrapped),
+            })])
+            .unwrap(),
+        ),
+        auth_encrypted_content_info: EncryptedContentInfo {
+            content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1"),
+            content_enc_alg: AlgorithmIdentifierOwned {
+                // aes128-CBC.
+                oid: const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2"),
+                parameters: Some(Any::from_der(&octets(&iv).to_der().unwrap()).unwrap()),
+            },
+            encrypted_content: Some(octets(&ciphertext)),
+        },
+        mac: octets(&[0u8; 16]),
+    };
+    let der = ContentInfo {
+        content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.23"),
+        content: Any::from_der(&data.to_der().unwrap()).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let raw = pkcs7_message(&head(), "authEnveloped-data", &der);
+    let opened = opened_by(&raw, &[bob()], &[]);
+    assert_eq!(
+        opened.encryption,
+        Encryption::Unreadable {
+            why: UnreadableReason::CbcInAuthenticatedData
+        }
+    );
+}
+
+/// M2: whatever fails after the content key is looked for — the key transport, its size, the
+/// padding of the content — is one reason, so the reason is no oracle.
+#[test]
+fn every_failure_to_decrypt_is_one_reason() {
+    use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    let iv = [0x22u8; 16];
+    let envelope = |wrapped: &[u8], ciphertext: &[u8]| {
+        let data = EnvelopedData {
+            version: CmsVersion::V0,
+            originator_info: None,
+            recip_infos: RecipientInfos(
+                SetOfVec::try_from(vec![RecipientInfo::Ktri(KeyTransRecipientInfo {
+                    version: CmsVersion::V0,
+                    rid: RecipientIdentifier::IssuerAndSerialNumber(issuer_and_serial(
+                        bob().cert(),
+                    )),
+                    key_enc_alg: AlgorithmIdentifierOwned {
+                        oid: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+                        parameters: None,
+                    },
+                    enc_key: octets(wrapped),
+                })])
+                .unwrap(),
+            ),
+            encrypted_content: EncryptedContentInfo {
+                content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1"),
+                content_enc_alg: AlgorithmIdentifierOwned {
+                    oid: const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2"),
+                    parameters: Some(Any::from_der(&octets(&iv).to_der().unwrap()).unwrap()),
+                },
+                encrypted_content: Some(octets(ciphertext)),
+            },
+            unprotected_attrs: None,
+        };
+        let der = ContentInfo {
+            content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3"),
+            content: Any::from_der(&data.to_der().unwrap()).unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        opened_by(
+            &pkcs7_message(&head(), "enveloped-data", &der),
+            &[bob()],
+            &[],
+        )
+        .encryption
+    };
+    let public = rsa::RsaPublicKey::from_public_key_der_for_test(bob().cert());
+    let wrap = |key: &[u8]| {
+        public
+            .encrypt(&mut rng(6), rsa::Pkcs1v15Encrypt, key)
+            .unwrap()
+    };
+    let key = [0x11u8; 16];
+    let good = cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, &iv)
+        .unwrap()
+        .encrypt_padded_vec_mut::<Pkcs7>(INNER);
+    // The key transport does not decrypt; the key is the wrong size; the padding does not decode.
+    let cases = [
+        envelope(&[7u8; 256], &good),
+        envelope(&wrap(&[1u8; 7]), &good),
+        envelope(&wrap(&key), &good[..good.len() - 1]),
+    ];
+    for case in cases {
+        assert_eq!(
+            case,
+            Encryption::Unreadable {
+                why: UnreadableReason::Damaged
+            }
+        );
+    }
+    assert_eq!(envelope(&wrap(&key), &good), Encryption::Decrypted);
+}
+
+/// `der` (a ContentInfo holding SignedData) with `signers` SignerInfos in all, the extra ones
+/// carrying a damaged signature, and `certs` more certificates carried.
+fn crowded(der: &[u8], signers: usize, certs: usize) -> Vec<u8> {
+    use cms::cert::CertificateChoices;
+    let info = ContentInfo::from_der(der).unwrap();
+    let mut data: SignedData = info.content.decode_as().unwrap();
+    let first = data.signer_infos.0.as_slice()[0].clone();
+    let infos: Vec<SignerInfo> = std::iter::once(first.clone())
+        .chain((1..signers).map(|i| SignerInfo {
+            signature: octets(format!("damaged {i}").as_bytes()),
+            ..first.clone()
+        }))
+        .collect();
+    data.signer_infos = SignerInfos::try_from(infos).unwrap();
+    let mut carried: Vec<CertificateChoices> = data.certificates.take().unwrap().0.into_vec();
+    let CertificateChoices::Certificate(template) = carried[0].clone() else {
+        panic!("a certificate");
+    };
+    carried.extend((0..certs).map(|i| {
+        let mut other = template.clone();
+        other.tbs_certificate.serial_number =
+            x509_cert::serial_number::SerialNumber::from(10_000 + i as u32);
+        CertificateChoices::Certificate(other)
+    }));
+    data.certificates = Some(CertificateSet::try_from(carried).unwrap());
+    ContentInfo {
+        content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2"),
+        content: Any::from_der(&data.to_der().unwrap()).unwrap(),
+    }
+    .to_der()
+    .unwrap()
+}
+
+/// H3: what a message can make this crate do is bounded by what [`Limits`] says it may carry.
+#[test]
+fn many_signers_and_many_certificates_are_refused_before_the_work() {
+    let one = signed_data(&alice(), INNER, true, false, now());
+    let keys = Keys::new(&[], &[], &[], now());
+    let open = |der: &[u8], limits: &Limits| {
+        read::open_smime_with(&pkcs7_message(&head(), "signed-data", der), &keys, limits)
+    };
+    let limits = Limits::default();
+    let refused = open(&crowded(&one, limits.max_signatures() + 1, 0), &limits).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Signatures));
+    // One over the bound is enough: a CertificateSet is sorted when built, in time quadratic
+    // in its size, so a test of thousands spends minutes building its own input.
+    let refused = open(&crowded(&one, 1, limits.max_items() + 1), &limits).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
+    // The caller's own bound.
+    let one_signer = Limits::default().with_max_signatures(1);
+    let refused = open(&crowded(&one, 2, 0), &one_signer).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Signatures));
+    // At the bound it reads, and the good signer is the verdict beside the damaged ones: a
+    // message is as good as its best signer.
+    let anchors = anchors();
+    let keys = Keys::new(&[], &[], &anchors, now());
+    let at_bound = pkcs7_message(
+        &head(),
+        "signed-data",
+        &crowded(&one, limits.max_signatures(), 0),
+    );
+    let opened = read::open_smime_with(&at_bound, &keys, &limits)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(opened.verification, Verification::Good { .. }),
+        "{:?}",
+        opened.verification
+    );
+    assert_eq!(opened.signer.unwrap().cert, alice().cert().clone());
+}
+
+/// M3: a signer whose RSA key is larger than the implementation reads is not a forger.
+#[test]
+fn an_rsa_key_past_the_allowed_size_is_unsupported_not_forged() {
+    use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+    let modulus: Vec<u8> = std::iter::once(0xC1)
+        .chain(std::iter::repeat_n(0x5B, 575))
+        .collect();
+    let public = rsa::pkcs1::RsaPublicKey {
+        modulus: der::asn1::UintRef::new(&modulus).unwrap(),
+        public_exponent: der::asn1::UintRef::new(&[1, 0, 1]).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let spki = spki::SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+            parameters: Some(Any::null()),
+        },
+        subject_public_key: der::asn1::BitString::from_bytes(&public).unwrap(),
+    };
+    let issuer = &pki().intermediate;
+    let big = CertificateBuilder::new(
+        Profile::Leaf {
+            issuer: issuer.name.clone(),
+            enable_key_agreement: false,
+            enable_key_encipherment: true,
+        },
+        x509_cert::serial_number::SerialNumber::from(900u32),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(86_400)).unwrap(),
+        std::str::FromStr::from_str("CN=Big").unwrap(),
+        spki,
+        &issuer.key,
+    )
+    .unwrap()
+    .build::<p256::ecdsa::DerSignature>()
+    .unwrap();
+    let big_der = big.to_der().unwrap();
+    // Read as a certificate, it is too large, not unreadable.
+    assert_eq!(
+        Certificate::from_der(&big_der, &Limits::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded(Limit::RsaBits)
+    );
+
+    let content = ContentInfo::from_der(&signed_data(&alice(), INNER, true, false, now())).unwrap();
+    let mut data: SignedData = content.content.decode_as().unwrap();
+    let mut infos = data.signer_infos.0.as_slice()[0].clone();
+    infos.sid = SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
+        issuer: big.tbs_certificate.issuer.clone(),
+        serial_number: big.tbs_certificate.serial_number.clone(),
+    });
+    data.signer_infos = SignerInfos::try_from(vec![infos]).unwrap();
+    data.certificates = Some(
+        CertificateSet::try_from(vec![cms::cert::CertificateChoices::Certificate(big)]).unwrap(),
+    );
+    let der = ContentInfo {
+        content_type: const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2"),
+        content: Any::from_der(&data.to_der().unwrap()).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let opened = opened_by(
+        &pkcs7_message(&head(), "signed-data", &der),
+        &[],
+        &anchors(),
+    );
+    assert!(
+        matches!(
+            opened.verification,
+            Verification::Bad {
+                why: BadSignature::Unsupported { .. },
+                ..
+            }
+        ),
+        "{:?}",
+        opened.verification
+    );
+}
+
+/// M4: a `multipart/signed` has two parts; with a third, readers that take the first two and
+/// readers that take the last two would verify different bytes.
+#[test]
+fn a_multipart_signed_with_three_parts_is_refused() {
+    let raw = String::from_utf8(signed_by_alice()).unwrap();
+    let boundary = raw
+        .split("boundary=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+    let closing = format!("--{boundary}--");
+    let three = raw.replacen(
+        &closing,
+        &format!("--{boundary}\r\nContent-Type: text/plain\r\n\r\nA third part.\r\n{closing}"),
+        1,
+    );
+    assert_ne!(three, raw);
+    let refused = read::open_smime_with(
+        three.as_bytes(),
+        &Keys::new(&[], &[], &[], now()),
+        &Limits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        ErrorKind::Malformed(email_crypto::Format::Smime)
+    );
+}
+
+/// M6: two `From` fields are two answers to who sent it; `mail-parser` takes the last, others the
+/// first.
+#[test]
+fn a_message_with_two_from_fields_is_refused() {
+    let raw = signed_by_alice();
+    let two = [&b"From: Mallory <mallory@evil.test>\r\n"[..], &raw[..]].concat();
+    let refused = read::open_smime_with(
+        &two,
+        &Keys::new(&[], &[], &anchors(), now()),
+        &Limits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        ErrorKind::Malformed(email_crypto::Format::Smime)
+    );
+    // Not one that carries no S/MIME.
+    let plain = b"From: a@example.test\r\nFrom: b@example.test\r\n\r\nhi\r\n";
+    assert!(
+        read::open_smime_with(plain, &Keys::new(&[], &[], &[], now()), &Limits::default())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A `From` with several mailboxes is as good as its least named: the certificate names all of
+/// them or the signature is not for the sender.
+#[test]
+fn a_certificate_must_name_every_mailbox_of_the_from() {
+    let both = format!("From: Alice <{ALICE}>, Bob <{BOB}>\r\nTo: x@example.test\r\n");
+    let opened = opened_by(&opaque_signed(&both, INNER), &[], &anchors());
+    let Verification::InvalidCertificate { problems, .. } = &opened.verification else {
+        panic!("{:?}", opened.verification);
+    };
+    assert_eq!(
+        problems,
+        &[CertificateProblem::NotFrom {
+            from: BOB.to_owned()
+        }]
+    );
+}
+
+/// M1: an intermediate this crate cannot fully judge, or one that is not for mail, vouches for
+/// nothing.
+#[test]
+fn an_intermediate_with_a_critical_extension_or_the_wrong_purpose_is_untrusted() {
+    let root = &pki().root;
+    // (label, critical name constraints, extended key usage, is it believed)
+    let cases = [
+        ("Critical", true, None, false),
+        ("Server", false, Some(vec![SERVER_AUTH]), false),
+        ("Mail", false, Some(vec![EMAIL_PROTECTION]), true),
+        ("Plain", false, None, true),
+    ];
+    for (at, (label, critical, purposes, believed)) in cases.into_iter().enumerate() {
+        let ca = limited_authority(
+            root,
+            label,
+            40 + at as u32,
+            400 + at as u64,
+            critical,
+            purposes,
+        );
+        let chain = vec![ca.cert.clone(), root.cert.clone()];
+        let (carol, verification) = verdict_for_carol(&ca, chain, &anchors());
+        if believed {
+            assert!(
+                matches!(verification, Verification::Good { .. }),
+                "{label}: {verification:?}"
+            );
+        } else {
+            assert_eq!(verification, untrusted(&carol), "{label}");
+        }
+    }
+}
+
+/// M1: a certificate that states its signature algorithm one way in the signed part and another
+/// outside it is not an issuer's work.
+#[test]
+fn a_certificate_whose_two_signature_algorithms_differ_is_not_believed() {
+    let mut mutated = x509_cert::Certificate::from_der(pki().intermediate.cert.as_der()).unwrap();
+    mutated.signature_algorithm = AlgorithmIdentifierOwned {
+        oid: const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3"),
+        parameters: None,
+    };
+    let mutated = Certificate::try_from(mutated.to_der().unwrap().as_slice()).unwrap();
+    let alice = alice();
+    let carol = Identity::new(
+        alice.key().clone(),
+        alice.cert().clone(),
+        vec![mutated, pki().root.cert.clone()],
+    )
+    .unwrap();
+    let raw = sealed(Op::Sign, Some(&carol), &[], &message(ALICE, BOB, DATE));
+    let opened = opened_by(&raw, &[], &anchors());
+    assert_eq!(opened.verification, untrusted(&carol));
 }

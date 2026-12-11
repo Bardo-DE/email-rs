@@ -109,8 +109,7 @@ fn a_pkcs12_file_asking_for_too_much_work_is_refused_before_the_work() {
     let file = alice().to_pkcs12("pw", &mut rng(3)).unwrap();
     // The file asks for 100,000 iterations of key derivation, which the default allows.
     assert!(Identity::from_pkcs12(&file, "pw", &Limits::default()).is_ok());
-    let mut limits = Limits::default();
-    limits.max_kdf_iterations = 50_000;
+    let limits = Limits::default().with_max_kdf_iterations(50_000);
     let refused = Identity::from_pkcs12(&file, "pw", &limits).unwrap_err();
     assert_eq!(
         refused.kind(),
@@ -142,17 +141,14 @@ fn inputs_past_a_limit_are_refused_not_read() {
             .is_some()
     );
 
-    let mut small = Limits::default();
-    small.max_input = signed.len() - 1;
+    let small = Limits::default().with_max_input(signed.len() - 1);
     let refused = read::open_smime_with(&signed, &keys, &small).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Input));
     // `open` has no way to say so: past the default it reports no S/MIME at all.
-    let mut one_part = Limits::default();
-    one_part.max_parts = 1;
+    let one_part = Limits::default().with_max_parts(1);
     let refused = read::open_smime_with(&signed, &keys, &one_part).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Parts));
-    let mut two_parts = Limits::default();
-    two_parts.max_parts = 2;
+    let two_parts = Limits::default().with_max_parts(2);
     assert!(
         read::open_smime_with(&signed, &keys, &two_parts)
             .unwrap()
@@ -183,8 +179,7 @@ fn inputs_past_a_limit_are_refused_not_read() {
     );
     let refused = read::open_pgp_with(&pgp, &keys, &one_part).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Parts));
-    let mut small = Limits::default();
-    small.max_input = pgp.len() - 1;
+    let small = Limits::default().with_max_input(pgp.len() - 1);
     let refused = read::open_pgp_with(&pgp, &keys, &small).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Input));
 
@@ -194,8 +189,7 @@ fn inputs_past_a_limit_are_refused_not_read() {
         key.public().to_bytes().unwrap(),
     ]
     .concat();
-    let mut one_item = Limits::default();
-    one_item.max_items = 1;
+    let one_item = Limits::default().with_max_items(1);
     assert_eq!(
         openpgp::read_keys(&pair, &Limits::default()).unwrap().len(),
         2
@@ -210,8 +204,7 @@ fn inputs_past_a_limit_are_refused_not_read() {
     let refused = smime::read_certs(pem.as_bytes(), &one_item).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
     // An RSA key outside the allowed sizes is refused when the certificate is read.
-    let mut big_only = Limits::default();
-    big_only.rsa_bits = (4096, 8192);
+    let big_only = Limits::default().with_rsa_bits(4096, 8192);
     let refused =
         smime::read_certs(alice().cert().to_pem().unwrap().as_bytes(), &big_only).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::RsaBits));
@@ -286,7 +279,8 @@ fn openpgp_sign_encrypt_and_sign_and_encrypt_each_open_again() {
         opened.verification,
         openpgp::Verification::Good {
             signer: me.fingerprint(),
-            coverage: Coverage::Whole
+            coverage: Coverage::Whole,
+            key_now: openpgp::KeyStatus::default()
         }
     );
     assert_eq!(opened.encryption, openpgp::Encryption::NotEncrypted);

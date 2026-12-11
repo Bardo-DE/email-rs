@@ -14,7 +14,9 @@
 //!   random number generator and every instant (a [`SystemTime`](std::time::SystemTime)) are
 //!   arguments. Web Key Directory and BIMI give the caller URLs and bytes to check, never a
 //!   request.
-//! - **No `unsafe`.** The workspace forbids it (`unsafe_code = "forbid"`).
+//! - **No `unsafe`.** The crate says so itself (`#![forbid(unsafe_code)]`, which the workspace
+//!   lint level alone would leave to a cap in dependents' builds); the dependencies are another
+//!   matter.
 //! - **No panic sites of its own.** `unwrap`, `expect`, `panic!` and slice indexing are denied
 //!   by lint in this crate's non-test code, times are converted with saturating arithmetic
 //!   (an instant before 1970 is 0, one past year 9999 is the end of year 9999), and a failure is
@@ -121,20 +123,20 @@
 //!
 //! | Specification | What this crate does with it | Status |
 //! | --- | --- | --- |
-//! | [RFC 9580] OpenPGP | Reads version 4 and version 6 keys, checking every self-signature that binds a user id or a subkey; key expiry, revocation (a hard one voids a key's signatures at any time, a soft one only those made after it) and flags (sections 5.2.3.13, 5.2.3.29, 5.2.3.31); document signatures of type 0x00 and 0x01 (5.2.1); fingerprints and key ids (5.5.4); armor (6). Makes version 4 keys and SEIPD version 1 messages. Reads what rPGP 0.22 reads, except the symmetrically encrypted data packet without integrity protection (5.7), which is never decrypted. | partial |
+//! | [RFC 9580] OpenPGP | Reads version 4 and version 6 keys, checking every self-signature that binds a user id or a subkey; key expiry, revocation (a hard one voids a key's signatures at any time, a soft one only those made after it) and flags (sections 5.2.3.13, 5.2.3.29, 5.2.3.31); document signatures of type 0x00 and 0x01 (5.2.1); fingerprints and key ids (5.5.4); armor (6). Makes version 4 keys, and SEIPD version 1 messages (version 2, AEAD, when every recipient reads it). Reads what rPGP 0.22 reads, except the symmetrically encrypted data packet without integrity protection (5.7), which is never decrypted. | partial |
 //! | [RFC 4880] OpenPGP (obsolete) | Messages and keys of the older format are read through rPGP; a version 3 key is refused. | partial |
 //! | [RFC 3156] PGP/MIME | `multipart/encrypted` (4), `multipart/signed` (5), and sign-and-encrypt as one OpenPGP message (6.2), written and read; signed then encrypted as two MIME layers (6.1) read. | implemented |
-//! | RFC 4880 section 7 cleartext signatures and inline PGP | Read from a plain-text body, with partial coverage when text lies outside the block. Never written. | partial |
+//! | RFC 4880 section 7 cleartext signatures and inline PGP | Read from a plain-text body, with partial coverage when text lies outside the block; the text shown is the text that was signed (dash escapes removed), and only an armor marker that starts a line begins a block. Never written. | partial |
 //! | [Autocrypt] Level 1.1 | The `Autocrypt` header and `Autocrypt-Gossip`, read and written; `prefer-encrypt`; unknown critical attributes make a header unusable. | partial |
 //! | [Web Key Directory] (draft-koch-openpgp-webkey-service) | The advanced and direct URLs of an address, and picking the key that has a user id for the address out of the answer. | partial |
-//! | [RFC 9788] header protection (draft-autocrypt-lamps-protected-headers) | OpenPGP: `Subject` and the other [`openpgp::PROTECTED_HEADERS`] written inside the encrypted part with `protected-headers="v1"`, outer `Subject: ...`. Both formats: inner headers read, and used only under a good signature. | partial |
-//! | [RFC 8551] S/MIME 4.0 | `multipart/signed` (3.5.3), `application/pkcs7-mime` enveloped, signed and auth-enveloped data (3.3, 3.5.2), sign then encrypt (3.6), S/MIME capabilities attribute (2.5.2), algorithm cutoffs (2.7). No elliptic-curve key agreement, no RSASSA-PSS, no header wrapping. | partial |
+//! | [RFC 9788] header protection (draft-autocrypt-lamps-protected-headers) | OpenPGP: `Subject` and the other [`openpgp::PROTECTED_HEADERS`] written inside the encrypted part with `protected-headers="v1"`, outer `Subject: ...`. Both formats: inner headers read (OpenPGP: only from content that declares `protected-headers="v1"`), and used only under a good signature, and `From`, `Sender`, `Reply-To`, `To` and `Cc` only when the signer's certificate or key names the inner `From`. | partial |
+//! | [RFC 8551] S/MIME 4.0 | `multipart/signed` (3.5.3), `application/pkcs7-mime` enveloped, signed and auth-enveloped data (3.3, 3.5.2), sign then encrypt (3.6), S/MIME capabilities attribute (2.5.2), algorithm cutoffs (2.7). Not a conforming receiving agent: it reads no elliptic-curve key agreement, no RSASSA-PSS or Ed25519 signatures (RFC 8551 section 2.3 asks readers for the former), no RSAES-OAEP with a label or a hash pair beyond SHA-1 and SHA-2, and no header wrapping; mail made with those is `Unsupported`, never guessed at. | partial |
 //! | [RFC 5652] CMS | SignedData (signed attributes, detached or encapsulated), EnvelopedData with key transport recipients, EncryptedData inside PKCS#12; BER with indefinite lengths is read. | partial |
 //! | [RFC 5083], [RFC 5084] | AuthEnvelopedData with AES-GCM, read. | implemented (read only) |
 //! | [RFC 8017], [RFC 4055] | RSA PKCS#1 v1.5 signatures and key transport, RSAES-OAEP key transport (read), with SHA-1, SHA-256, SHA-384 or SHA-512. | partial |
 //! | ECDSA in CMS ([RFC 5753] and [RFC 5758] OIDs) | ECDSA on P-256 and P-384 signs and verifies. | partial |
 //! | [RFC 1847] | `multipart/signed` and `multipart/encrypted` structure. | implemented |
-//! | [RFC 5280] X.509 | Certificate parsing, dates, basic constraints (`cA` and `pathLenConstraint`, 4.2.1.9) and key usage (`keyCertSign`) of issuers, signature of each link, a chain of at most 8, extended key usage. No revocation, no name or policy constraints. | partial |
+//! | [RFC 5280] X.509 | Certificate parsing, dates, basic constraints (`cA` and `pathLenConstraint`, 4.2.1.9) and key usage (`keyCertSign`) of issuers, signature of each link (the two signature algorithm fields must agree, 4.1.1.2), a chain of at most 8, extended key usage of the signer and of each issuer that states one, refusal of a critical extension that is not processed (4.2). No revocation, no name or policy constraints (a certificate that makes them critical is refused). | partial |
 //! | [RFC 8550] certificate handling | Addresses from the subject alternative name (then `emailAddress`), key usage and `emailProtection` for signing and for encrypting. | partial |
 //! | [RFC 7292] PKCS#12 | Read: PBES2 or triple-DES key encryption, HMAC-SHA-256 or HMAC-SHA-1 integrity check, which the file must have. Written: PBES2 with PBKDF2-HMAC-SHA-256 and AES-256-CBC, HMAC-SHA-256. RC2, PBMAC1 ([RFC 9579]) and a file with no integrity check refused. | partial |
 //! | BIMI Verified Mark Certificates, [RFC 3709] logotype | [`vmc::verify`]: chain, dates, the BIMI extended key usage, the domain, the embedded SVG and its hash. | partial |
@@ -187,8 +189,9 @@
 //! | [`max_input`](Limits::max_input) | Bytes of one message, key file, certificate file or PKCS#12 file. | 64 MiB | [`Limit::Input`]. For an Autocrypt header, the bytes of key in it: the header is not usable (`None`). |
 //! | [`max_output`](Limits::max_output) | Bytes a message decrypts or decompresses to. | 64 MiB | [`Limit::Output`]. OpenPGP stops reading one byte past the limit, so a compression bomb costs about the limit, not its inflated size. S/MIME has no compression: its plaintext is no longer than its ciphertext, which `max_input` already bounds. |
 //! | [`max_parts`](Limits::max_parts) | MIME parts in one message, counted through every multipart down to 16 levels; also the decrypted content, parsed with the same limit. | 1000 | [`Limit::Parts`], also when the caller's own parser stopped at its limit: what was not parsed cannot be said not to hold a signature. |
-//! | [`max_items`](Limits::max_items) | Keys in one OpenPGP key file or Autocrypt header, certificates in one PEM bundle, bags in one PKCS#12 file. | 100 | [`Limit::Items`]. |
-//! | [`rsa_bits`](Limits::rsa_bits) | Smallest and largest RSA modulus of an S/MIME certificate or private key, and of an OpenPGP key's primary key and subkeys, whether read or handed to [`openpgp::open`] to verify or decrypt with. | 1024 to 8192 | [`Limit::RsaBits`]. |
+//! | [`max_items`](Limits::max_items) | Keys in one OpenPGP key file or Autocrypt header, and in each OpenPGP key its user ids, subkeys and own signatures; certificates in one PEM bundle or carried by one S/MIME signature, bags in one PKCS#12 file. | 100 | [`Limit::Items`]. |
+//! | [`max_signatures`](Limits::max_signatures) | Signatures one message is checked for: S/MIME SignerInfos, OpenPGP signature packets. | 16 | [`Limit::Signatures`], before any is checked. |
+//! | [`rsa_bits`](Limits::rsa_bits) | Smallest and largest RSA modulus of an S/MIME certificate or private key (also one carried by a message), and of an OpenPGP key's primary key and subkeys, whether read or handed to [`openpgp::open`] to verify or decrypt with. The RSA implementation reads nothing over 4096 bits, so the largest is not raised. | 2048 to 4096 | [`Limit::RsaBits`] when a key is read; a message's signer whose key is outside it is [`BadSignature::Unsupported`](smime::BadSignature::Unsupported), not a forgery. |
 //! | [`max_nodes`](Limits::max_nodes) | ASN.1 elements read when a BER structure is rewritten as DER. | 100,000 | [`Limit::Nodes`], from [`smime::recipients`], [`smime::open`] and the PKCS#12 reader: a structure that large is refused, not read as no S/MIME. |
 //! | [`max_kdf_iterations`](Limits::max_kdf_iterations) | Key-derivation iterations summed over everything in one PKCS#12 file. | 10,000,000 | [`Limit::KdfIterations`], before the work is done. |
 //!
@@ -199,12 +202,20 @@
 //! Work and memory are linear in the size of the input, with these exceptions. A message is
 //! held a few times at once (as the caller's parse, as decoded parts, as the canonical form a
 //! signature is checked over, and as the message returned), so memory is a small multiple of
-//! `max_input`, plus up to `max_output` for decrypted content. Signature checking tries each
-//! signature against each key it names, and certificate chain building tries each certificate
-//! of the pool against each link of a chain of at most 8, so those grow with the number of keys
-//! and certificates the caller hands in, not with anything the message chooses; the message can
-//! only add certificates (up to the part and size limits). A PKCS#12 file's password check costs
-//! at most [`max_kdf_iterations`](Limits::max_kdf_iterations) iterations of an HMAC in all.
+//! `max_input`, plus up to `max_output` for decrypted content. What a message can make the
+//! signature checks do is bounded by what [`Limits`] lets it carry, not by its size alone: at
+//! most [`max_signatures`](Limits::max_signatures) signatures, each of S/MIME's against the
+//! content hashed once per digest algorithm (at most four, whatever the number of signers) and
+//! checked with one key; and, building the chain of each signer's certificate (at most 8 links),
+//! at most one signature check per pair of certificates, of the at most
+//! [`max_items`](Limits::max_items) the message carries plus those the caller holds, remembered
+//! across the signers. The work therefore grows with the number of keys and certificates the
+//! caller hands in and with those two limits, which the caller sets, and not with anything else
+//! the message chooses. A PKCS#12 file's password check costs at most
+//! [`max_kdf_iterations`](Limits::max_kdf_iterations) iterations of an HMAC in all, and only
+//! PBKDF2 is read (a key derivation with another cost, scrypt's memory, is refused).
+//!
+//! Decrypted plaintext, keys read and secrets are not all wiped: see [`manual::security`].
 //!
 //! No reader panics on any input: see [Design](#design). `Passphrase`, secret keys and private
 //! keys are never printed.
@@ -215,8 +226,8 @@
 //! [`manual::defaults`]; the security trade-offs are in [`manual::security`]. The values a caller
 //! might want to change, in short:
 //!
-//! - **[`Limits::default`]**: generous for real mail (64 MiB, 1000 parts), cheap to hold against
-//!   a hostile sender.
+//! - **[`Limits::default`]**: generous for real mail (64 MiB, 1000 parts, 16 signatures, RSA keys
+//!   of 2048 to 4096 bits), cheap to hold against a hostile sender.
 //! - **[`smime::Keys::allow_deprecated`] is off**: SHA-1 signatures and triple DES are refused
 //!   once the caller's clock is past the cutoffs. A caller that opens an archive of old mail
 //!   turns it on, knowing a forger can then choose those algorithms.
@@ -247,6 +258,7 @@
 //!
 //! [`manual`] explains what each feature adds in more detail.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),

@@ -5,6 +5,7 @@
 use email_crypto::ErrorKind;
 use email_crypto::testing::bimi::*;
 use email_crypto::vmc::{MarkProblem, same_logo, verify};
+use sha2::{Digest as _, Sha256};
 
 #[test]
 fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
@@ -82,6 +83,43 @@ fn a_mark_certificate_vouches_for_its_logo_only_when_all_of_it_holds() {
             ),
             "brand.example",
             Err(MarkProblem::LogoHash),
+        ),
+        (
+            "the logo gzipped, as the BIMI guidelines carry it (image/svg+xml+gzip)",
+            pem(
+                &trusted,
+                &Mark {
+                    gzipped: true,
+                    ..Mark::new(domains, logo)
+                },
+            ),
+            "brand.example",
+            Ok(logo.to_vec()),
+        ),
+        (
+            "a gzipped logo with a hash for the unzipped one",
+            pem(
+                &trusted,
+                &Mark {
+                    gzipped: true,
+                    stated_hash: Some(Sha256::digest(logo).to_vec()),
+                    ..Mark::new(domains, logo)
+                },
+            ),
+            "brand.example",
+            Err(MarkProblem::LogoHash),
+        ),
+        (
+            "a critical extension nothing here processes",
+            pem(
+                &trusted,
+                &Mark {
+                    critical_name_constraints: true,
+                    ..Mark::new(domains, logo)
+                },
+            ),
+            "brand.example",
+            Err(MarkProblem::CriticalExtension),
         ),
         (
             "not a certificate",

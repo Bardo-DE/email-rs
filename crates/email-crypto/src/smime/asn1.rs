@@ -108,6 +108,32 @@ pub(crate) fn known_name(id: &Oid) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+/// The extensions this crate processes, or only reads and never enforces, so that a certificate
+/// marking one critical is not refused for it (RFC 5280 section 4.2): subject key identifier,
+/// key usage, subject and issuer alternative name, basic constraints, certificate policies,
+/// authority key identifier, extended key usage. Name constraints, policy constraints, policy
+/// mappings and inhibit-any-policy are not here: they are not enforced, so a certificate that
+/// makes one critical is refused.
+pub(crate) const PROCESSED_EXTENSIONS: [Oid; 8] = [
+    Oid::new_unwrap("2.5.29.14"),
+    Oid::new_unwrap("2.5.29.15"),
+    Oid::new_unwrap("2.5.29.17"),
+    Oid::new_unwrap("2.5.29.18"),
+    Oid::new_unwrap("2.5.29.19"),
+    Oid::new_unwrap("2.5.29.32"),
+    Oid::new_unwrap("2.5.29.35"),
+    Oid::new_unwrap("2.5.29.37"),
+];
+
+/// The length of a big-endian unsigned integer in bits, leading zero bytes not counted.
+pub(crate) fn bit_length(bytes: &[u8]) -> usize {
+    let skipped = bytes.iter().take_while(|&&b| b == 0).count();
+    let rest = bytes.get(skipped..).unwrap_or_default();
+    rest.first().map_or(0, |&first| {
+        (rest.len() * 8).saturating_sub(usize::try_from(first.leading_zeros()).unwrap_or(0))
+    })
+}
+
 /// A human name for an object identifier, for messages: its name when this module knows it,
 /// its dotted form otherwise.
 pub(crate) fn name(id: &Oid) -> String {

@@ -4,8 +4,9 @@
 //! Reading takes what current exporters write — PBES2 with PBKDF2 and AES (RFC 8018), an
 //! HMAC-SHA-256 or HMAC-SHA-1 integrity check — and the triple-DES key encryption older ones
 //! still use. RC2, which some exporters still use for the certificates, is refused with a word on
-//! how to export again; so is PBMAC1 (RFC 9579), not yet read here, and a file with no integrity
-//! check at all, which nothing vouches for. Writing produces PBES2 with
+//! how to export again; so is PBMAC1 (RFC 9579), not yet read here, PBES2 with a key derivation
+//! other than PBKDF2 (scrypt costs memory, which the iteration limit does not meter), and a file
+//! with no integrity check at all, which nothing vouches for. Writing produces PBES2 with
 //! PBKDF2-HMAC-SHA-256 and AES-256-CBC, and an HMAC-SHA-256 check: what OpenSSL 3 writes and
 //! every current reader opens.
 
@@ -45,7 +46,7 @@ struct Work {
 impl Work {
     fn new(limits: &Limits) -> Work {
         Work {
-            remaining: limits.max_kdf_iterations,
+            remaining: limits.max_kdf_iterations(),
         }
     }
 
@@ -383,23 +384,33 @@ fn check_mac(mac: &MacData, data: &[u8], password: &str, work: &mut Work) -> Res
 }
 
 /// Charge a PBES2 scheme's PBKDF2 iterations to `work`: the file chooses them, and the password
-/// check runs them before anything else is known.
+/// check runs them before anything else is known. PBKDF2 is the only key derivation function
+/// read: another (scrypt, whose cost is memory and not iterations) has no meter here, so a file
+/// that asks for it is refused rather than left to run unmetered.
 fn charge_pbes2(algorithm: &AlgorithmIdentifierOwned, work: &mut Work) -> Result<()> {
+    let unreadable = || Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters");
     let params = algorithm
         .parameters
         .as_ref()
         .and_then(|p| p.decode_as::<asn1::Pbes2Params>().ok())
-        .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters"))?;
-    if params.key_derivation.oid == asn1::PBKDF2 {
-        let pbkdf2 = params
-            .key_derivation
-            .parameters
-            .as_ref()
-            .and_then(|p| p.decode_as::<asn1::Pbkdf2Params>().ok())
-            .ok_or_else(|| Error::malformed(Format::Pkcs12, "unreadable PKCS#12 parameters"))?;
-        work.spend(pbkdf2.iterations, 1)?;
+        .ok_or_else(unreadable)?;
+    if params.key_derivation.oid != asn1::PBKDF2 {
+        return Err(Error::unsupported(
+            Format::Pkcs12,
+            format!(
+                "this PKCS#12 file derives its key with {}, which is not read here; export it \
+                 again with PBKDF2 (OpenSSL 3's default)",
+                asn1::name(&params.key_derivation.oid)
+            ),
+        ));
     }
-    Ok(())
+    let pbkdf2 = params
+        .key_derivation
+        .parameters
+        .as_ref()
+        .and_then(|p| p.decode_as::<asn1::Pbkdf2Params>().ok())
+        .ok_or_else(unreadable)?;
+    work.spend(pbkdf2.iterations, 1)
 }
 
 /// Contents encrypted under the password: PBES2, or PKCS#12's own triple-DES scheme.
@@ -595,5 +606,30 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    /// A PBES2 file that derives its key with scrypt is refused before any work is done: scrypt's
+    /// cost is memory, which `max_kdf_iterations` does not meter.
+    #[test]
+    fn a_key_derivation_other_than_pbkdf2_is_refused() {
+        let scrypt = const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11591.4.11");
+        let params = asn1::Pbes2Params {
+            key_derivation: AlgorithmIdentifierOwned {
+                oid: scrypt,
+                parameters: None,
+            },
+            encryption: AlgorithmIdentifierOwned {
+                oid: asn1::AES256_CBC,
+                parameters: None,
+            },
+        };
+        let algorithm = AlgorithmIdentifierOwned {
+            oid: asn1::PBES2,
+            parameters: Some(Any::encode_from(&params).unwrap()),
+        };
+        let mut work = Work::new(&Limits::default());
+        let refused = decrypt(&algorithm, &[0; 16], "pw", &mut work).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Unsupported(Format::Pkcs12));
+        assert_eq!(work.remaining, Limits::default().max_kdf_iterations());
     }
 }

@@ -49,7 +49,7 @@ impl fmt::Display for ObjectIdentifier {
 
 /// One reason a signature that matches its bytes is still not believed: something wrong with
 /// the certificate that made it (RFC 8550 section 4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CertificateProblem {
     /// No chain of issuers leads from it to a trust anchor.
@@ -68,10 +68,19 @@ pub enum CertificateProblem {
     },
     /// Its key usage or extended key usage does not allow signing mail (RFC 8550 section 4.4).
     NotForEmail,
-    /// It does not name the address the message is from.
+    /// It does not name the address the message is from: with several mailboxes in `From`, the
+    /// first one it does not name.
     NotFrom {
         /// The address the message is from.
         from: String,
+    },
+    /// It, or an issuer in its chain, has an extension marked critical that this crate does not
+    /// process (RFC 5280 section 4.2: a certificate with one must be rejected). Name and policy
+    /// constraints are among them: they are not enforced, so a certificate that makes them
+    /// critical is not believed.
+    CriticalExtension {
+        /// The extension's object identifier.
+        extension: ObjectIdentifier,
     },
 }
 
@@ -89,12 +98,18 @@ impl fmt::Display for CertificateProblem {
             }
             CertificateProblem::NotForEmail => f.write_str("not for signing mail"),
             CertificateProblem::NotFrom { from } => write!(f, "does not name {from}"),
+            CertificateProblem::CriticalExtension { extension } => {
+                write!(
+                    f,
+                    "has a critical extension, {extension}, that is not processed"
+                )
+            }
         }
     }
 }
 
 /// Why a signature does not hold at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BadSignature {
     /// The content's digest is not the one the signature covers: the message was changed after
@@ -177,14 +192,27 @@ impl fmt::Display for MalformedSignature {
 }
 
 /// What checking a message's S/MIME signature found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// With several signers this is the best of their verdicts, in the order [`Good`], then
+/// [`InvalidCertificate`], [`Bad`], [`UnknownSigner`]: the signers are not alternatives to each
+/// other, one that is good for the sender is enough, and another that is not (a gateway, a list,
+/// an attacker's addition) does not undo it. Each signer's certificate is held to the same
+/// sender, so a good verdict is always one whose certificate names every address in `From`.
+///
+/// [`Good`]: Verification::Good
+/// [`InvalidCertificate`]: Verification::InvalidCertificate
+/// [`Bad`]: Verification::Bad
+/// [`UnknownSigner`]: Verification::UnknownSigner
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Verification {
     /// The message carries no S/MIME signature.
     NoSignature,
     /// Signed by the certificate named, the signed bytes are the bytes here, and the certificate
     /// chains to a trust anchor, was valid at the caller's `now`, is for mail, and names the
-    /// sender.
+    /// sender (every address of the `From`). A good signature proves who signed, not that
+    /// the headers inside the signed content are theirs; see
+    /// [`manual::security`](crate::manual::security) for what it does with those.
     Good {
         /// The fingerprint of the signer's certificate.
         signer: Fingerprint,
@@ -252,7 +280,7 @@ impl fmt::Display for Verification {
 }
 
 /// What opening a message's S/MIME encryption found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Encryption {
     /// Not encrypted.
@@ -333,19 +361,22 @@ pub enum UnreadableReason {
     },
     /// RSAES-OAEP names a pair of hashes this crate does not read.
     OaepCombination,
-    /// The message key could not be decrypted with the identity's key.
-    KeyUnwrap,
     /// The content encryption states no initialisation vector.
     NoInitialisationVector,
-    /// The message key is the wrong size for the content encryption.
-    KeySize,
-    /// The content could not be decrypted: damaged, or not for this key.
+    /// The content could not be decrypted: the message key could not be unwrapped, was the wrong
+    /// size, the padding did not decode or the authentication tag did not hold. One reason for
+    /// all of them, on purpose: telling a stranger which step failed makes the RSA key transport
+    /// an oracle (Bleichenbacher).
     Damaged,
     /// Encrypted with triple DES, which is refused once the caller's clock is past 2023 (unless
     /// [`Keys::allow_deprecated`](crate::smime::Keys::allow_deprecated)).
     TripleDes,
     /// AES-GCM outside authenticated-enveloped data.
     GcmOutsideAuthenticatedData,
+    /// CBC (AES or triple DES) inside authenticated-enveloped data: RFC 5083 allows only
+    /// authenticated encryption there, and CBC proves nothing, so it would be labelled
+    /// authenticated without a tag.
+    CbcInAuthenticatedData,
     /// The content is encrypted with an algorithm refused as too weak or not read here.
     ContentAlgorithm {
         /// The content encryption algorithm.
@@ -359,8 +390,6 @@ pub enum UnreadableReason {
     GcmTagMismatch,
     /// The AES-GCM tag has a length this crate does not read.
     GcmTagLength,
-    /// The content failed its integrity check: damaged or tampered with.
-    Integrity,
 }
 
 impl fmt::Display for UnreadableReason {
@@ -391,19 +420,20 @@ impl fmt::Display for UnreadableReason {
             UnreadableReason::OaepCombination => {
                 f.write_str("that RSAES-OAEP combination is not read here")
             }
-            UnreadableReason::KeyUnwrap => f.write_str("the message key could not be decrypted"),
             UnreadableReason::NoInitialisationVector => {
                 f.write_str("the encryption states no initialisation vector")
             }
-            UnreadableReason::KeySize => f.write_str("the message key is the wrong size"),
-            UnreadableReason::Damaged => {
-                f.write_str("the content could not be decrypted: damaged, or not for this key")
-            }
+            UnreadableReason::Damaged => f.write_str(
+                "the content could not be decrypted: damaged, tampered with or not for this key",
+            ),
             UnreadableReason::TripleDes => {
                 f.write_str("encrypted with triple DES, which is no longer read")
             }
             UnreadableReason::GcmOutsideAuthenticatedData => {
                 f.write_str("AES-GCM outside authenticated enveloped data")
+            }
+            UnreadableReason::CbcInAuthenticatedData => {
+                f.write_str("CBC inside authenticated enveloped data, which proves nothing")
             }
             UnreadableReason::ContentAlgorithm { algorithm } => write!(
                 f,
@@ -418,9 +448,6 @@ impl fmt::Display for UnreadableReason {
             }
             UnreadableReason::GcmTagLength => {
                 f.write_str("that AES-GCM tag length is not read here")
-            }
-            UnreadableReason::Integrity => {
-                f.write_str("the content failed its integrity check: damaged or tampered with")
             }
         }
     }

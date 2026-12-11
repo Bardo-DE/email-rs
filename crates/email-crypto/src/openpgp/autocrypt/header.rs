@@ -4,7 +4,7 @@ use super::PreferEncrypt;
 use crate::entity::unfolded;
 use crate::openpgp::keys::{PublicKey, Transferable, read_keys};
 use crate::wire::{self, CRLF};
-use crate::{Limits, Result};
+use crate::{Error, Limits, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mail_parser::{HeaderName, Headers};
@@ -53,7 +53,8 @@ pub struct Header {
 }
 
 impl Header {
-    /// A header for `addr` carrying `key`.
+    /// A header for `addr` carrying `key`. The address is checked when the header is written:
+    /// [`Header::to_field`] refuses one that is not a bare address.
     #[must_use]
     pub fn new(addr: impl Into<String>, prefer_encrypt: PreferEncrypt, key: PublicKey) -> Header {
         Header {
@@ -102,7 +103,10 @@ impl Header {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if the key cannot be serialized.
+    /// [`ErrorKind::Malformed`](crate::ErrorKind::Malformed) if the key cannot be serialized, or
+    /// the address has a control character (a line break among them), a space, a `;` or a `,`: it
+    /// would end the attribute, or the field, and let its writer add attributes or header fields of
+    /// its own.
     pub fn to_field(&self) -> Result<Vec<u8>> {
         self.field(HeaderName::Autocrypt.as_str())
     }
@@ -119,6 +123,12 @@ impl Header {
     /// The key data is folded into 76-column lines so the field stays inside RFC 5322's line
     /// limit whatever the key's size.
     fn field(&self, name: &str) -> Result<Vec<u8>> {
+        let addr = self.addr.trim();
+        if !is_plain_address(addr) {
+            return Err(Error::openpgp(
+                "an Autocrypt address is a bare address with no control character, space or `;`",
+            ));
+        }
         let preference = if self.prefer_encrypt == PreferEncrypt::Mutual {
             format!("prefer-encrypt={}; ", self.prefer_encrypt)
         } else {
@@ -131,12 +141,17 @@ impl Header {
             .chunks(76)
             .map(|chunk| format!("{CRLF} {}", String::from_utf8_lossy(chunk)))
             .collect();
-        Ok(format!(
-            "{name}: addr={}; {preference}keydata={keydata}{CRLF}",
-            self.addr.trim()
-        )
-        .into_bytes())
+        Ok(format!("{name}: addr={addr}; {preference}keydata={keydata}{CRLF}").into_bytes())
     }
+}
+
+/// Whether `addr` can be written as an attribute value: something with an `@`, and nothing that
+/// would end the attribute or the field.
+fn is_plain_address(addr: &str) -> bool {
+    addr.contains('@')
+        && !addr
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ';' | ','))
 }
 
 /// Every usable `Autocrypt-Gossip:` header among `headers` — the decrypted part's.
@@ -203,7 +218,7 @@ fn attributes(text: &str, limits: &Limits) -> Option<Header> {
         Transferable::Secret(secret) => secret.public(),
     };
     Some(Header {
-        addr: addr.filter(|a| a.contains('@'))?,
+        addr: addr.filter(|a| is_plain_address(a))?,
         prefer_encrypt,
         key,
     })

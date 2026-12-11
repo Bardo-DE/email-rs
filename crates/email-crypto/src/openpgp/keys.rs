@@ -5,7 +5,7 @@
 //! self-signature binding its user ids and subkeys verified when it was read, so nothing past
 //! this module holds a key whose parts were stitched together by someone else.
 
-use super::rpgp::{convert_fingerprint, convert_key_id, pgp_error};
+use super::rpgp::{convert_fingerprint, convert_key_id, is_refused_hash, pgp_error};
 use super::standing;
 use super::{Fingerprint, KeyId};
 use crate::common::distinct;
@@ -13,12 +13,13 @@ use crate::time::{from_unix_secs, unix_secs};
 use crate::wire;
 use crate::{Error, Limits, Passphrase, Result, Rng};
 use pgp::composed::{
-    ArmorOptions, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder, SignedPublicKey,
-    SignedSecretKey, SubkeyParamsBuilder,
+    ArmorOptions, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder,
+    SignedKeyDetails, SignedPublicKey, SignedSecretKey, SubkeyParamsBuilder,
 };
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
+use pgp::packet::Signature;
 use pgp::ser::Serialize as _;
 use pgp::types::{
     CompressionAlgorithm, KeyDetails, Password, PublicParams, Timestamp as PgpTimestamp,
@@ -32,11 +33,22 @@ use zeroize::Zeroizing;
 /// A public key — a correspondent's, or the public half of the user's own.
 ///
 /// Equal when the same key material and signatures; hashed by fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the fingerprint and nothing else: a derived one would print the key and every
+/// signature on it into each log line that touched it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
     pub(super) inner: SignedPublicKey,
     /// Checked to be representable when the key was read or made, so it never has to be guessed.
     fingerprint: Fingerprint,
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicKey")
+            .field("fingerprint", &self.fingerprint())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Hash for PublicKey {
@@ -99,19 +111,44 @@ impl PublicKey {
             .collect()
     }
 
-    /// The user ids, as text. One that is not UTF-8 is left out rather than guessed at.
+    /// The user ids, as text, that the key's own newest certification still stands for.
+    ///
+    /// Each is judged by its newest self-certification (types 0x10 to 0x13): one a certification
+    /// revocation (0x30) as new as that certification revokes is left out, as is one that is not
+    /// UTF-8, rather than guessed at. Time is not known here, so an id whose certification
+    /// has an expiration time is listed; [`PublicKey::user_ids_at`] drops it once it is past.
     pub fn user_ids(&self) -> Vec<String> {
+        self.standing_user_ids(None)
+    }
+
+    /// [`PublicKey::user_ids`] without those whose certification had expired at `now`.
+    pub fn user_ids_at(&self, now: SystemTime) -> Vec<String> {
+        self.standing_user_ids(Some(unix_secs(now)))
+    }
+
+    fn standing_user_ids(&self, now: Option<u64>) -> Vec<String> {
         self.inner
             .details
             .users
             .iter()
+            .filter(|user| standing::user_stands(user, now))
             .filter_map(|user| user.id.as_str().map(str::to_owned))
             .collect()
     }
 
-    /// The addresses in the user ids, lower-cased, in order, each once.
+    /// The addresses in the user ids of [`PublicKey::user_ids`], lower-cased, in order, each once.
     pub fn emails(&self) -> Vec<String> {
         distinct(self.user_ids().iter().filter_map(|uid| address_in(uid)))
+    }
+
+    /// The addresses in the user ids of [`PublicKey::user_ids_at`], lower-cased, in order, each
+    /// once: the addresses the key may be said to name at `now`.
+    pub fn emails_at(&self, now: SystemTime) -> Vec<String> {
+        distinct(
+            self.user_ids_at(now)
+                .iter()
+                .filter_map(|uid| address_in(uid)),
+        )
     }
 
     /// The transferable public key, binary: what a key store keeps and Autocrypt carries.
@@ -418,7 +455,7 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
     let (read, _) = PublicOrSecret::from_reader_many(bytes).map_err(pgp_error)?;
     read.into_iter().try_fold(keys, |mut keys, key| {
         limits.check_items(keys.len() + 1)?;
-        let key = key.map_err(pgp_error)?;
+        let key = own_signatures(key.map_err(pgp_error)?, limits)?;
         match &key {
             PublicOrSecret::Public(inner) => rsa_bits_of_public(inner, limits)?,
             PublicOrSecret::Secret(inner) => rsa_bits_of_secret(inner, limits)?,
@@ -440,6 +477,130 @@ fn read_block(bytes: &[u8], keys: Vec<Transferable>, limits: &Limits) -> Result<
     })
 }
 
+/// Whether `signature` may be one of `primary`'s own statements about itself: it names no other
+/// key as its issuer, by fingerprint or by key id, and its hash is not one that is always refused.
+///
+/// What a key says about itself is signed by that key; a certification by a third party (a
+/// signature of someone else's on a user id), or a revocation by a designated revoker, is not a
+/// statement of the key's own, and carrying one must not stop the key from being read.
+fn is_own(signature: &Signature, primary: &impl KeyDetails) -> bool {
+    let fingerprint = primary.fingerprint();
+    let key_id = primary.legacy_key_id();
+    signature
+        .issuer_fingerprint()
+        .iter()
+        .all(|issuer| **issuer == fingerprint)
+        && signature
+            .issuer_key_id()
+            .iter()
+            .all(|issuer| **issuer == key_id)
+        && !signature.hash_alg().is_some_and(is_refused_hash)
+}
+
+fn keep_own(signatures: &mut Vec<Signature>, primary: &impl KeyDetails) {
+    signatures.retain(|signature| is_own(signature, primary));
+}
+
+/// `details` with only the signatures `primary` made, and the user ids and attributes that are
+/// left with none dropped (a user id nobody the key trusts vouched for is not the key's).
+fn keep_own_details(details: &mut SignedKeyDetails, primary: &impl KeyDetails) {
+    keep_own(&mut details.revocation_signatures, primary);
+    keep_own(&mut details.direct_signatures, primary);
+    for user in &mut details.users {
+        keep_own(&mut user.signatures, primary);
+    }
+    details.users.retain(|user| !user.signatures.is_empty());
+    for attribute in &mut details.user_attributes {
+        keep_own(&mut attribute.signatures, primary);
+    }
+    details
+        .user_attributes
+        .retain(|attribute| !attribute.signatures.is_empty());
+}
+
+/// How many signatures `details` holds.
+fn signature_count(details: &SignedKeyDetails) -> usize {
+    details.revocation_signatures.len()
+        + details.direct_signatures.len()
+        + details
+            .users
+            .iter()
+            .map(|user| user.signatures.len())
+            .sum::<usize>()
+        + details
+            .user_attributes
+            .iter()
+            .map(|attribute| attribute.signatures.len())
+            .sum::<usize>()
+}
+
+/// Refuse a key with more user ids, user attributes, subkeys, or signatures of its own in all
+/// than [`Limits::max_items`]: each is checked in [`PublicOrSecret::verify_bindings`], so a key
+/// stuffed with them is a way to make a reader burn its processor.
+fn check_key_size(
+    details: &SignedKeyDetails,
+    subkeys: usize,
+    subkey_signatures: usize,
+    limits: &Limits,
+) -> Result<()> {
+    limits.check_items(details.users.len())?;
+    limits.check_items(details.user_attributes.len())?;
+    limits.check_items(subkeys)?;
+    limits.check_items(signature_count(details).saturating_add(subkey_signatures))
+}
+
+/// `key` with the signatures that are not its own taken off (see [`is_own`]), within the bounds
+/// on a key's size.
+fn own_signatures(key: PublicOrSecret, limits: &Limits) -> Result<PublicOrSecret> {
+    Ok(match key {
+        PublicOrSecret::Public(mut inner) => {
+            keep_own_details(&mut inner.details, &inner.primary_key);
+            for sub in &mut inner.public_subkeys {
+                keep_own(&mut sub.signatures, &inner.primary_key);
+            }
+            inner
+                .public_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            let sub_signatures = inner
+                .public_subkeys
+                .iter()
+                .map(|sub| sub.signatures.len())
+                .sum::<usize>();
+            check_key_size(
+                &inner.details,
+                inner.public_subkeys.len(),
+                sub_signatures,
+                limits,
+            )?;
+            PublicOrSecret::Public(inner)
+        }
+        PublicOrSecret::Secret(mut inner) => {
+            keep_own_details(&mut inner.details, &inner.primary_key);
+            for sub in &mut inner.public_subkeys {
+                keep_own(&mut sub.signatures, &inner.primary_key);
+            }
+            inner
+                .public_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            for sub in &mut inner.secret_subkeys {
+                keep_own(&mut sub.signatures, &inner.primary_key);
+            }
+            inner
+                .secret_subkeys
+                .retain(|sub| !sub.signatures.is_empty());
+            let sub_signatures = inner
+                .public_subkeys
+                .iter()
+                .map(|sub| sub.signatures.len())
+                .chain(inner.secret_subkeys.iter().map(|sub| sub.signatures.len()))
+                .sum::<usize>();
+            let subkeys = inner.public_subkeys.len() + inner.secret_subkeys.len();
+            check_key_size(&inner.details, subkeys, sub_signatures, limits)?;
+            PublicOrSecret::Secret(inner)
+        }
+    })
+}
+
 /// The armored blocks in `bytes`, each from its `-----BEGIN PGP` line to its `-----END PGP`
 /// line. Empty when there are none, which is what a binary keyring looks like.
 fn armor_blocks(bytes: &[u8]) -> Vec<&[u8]> {
@@ -451,8 +612,10 @@ fn armor_blocks(bytes: &[u8]) -> Vec<&[u8]> {
 /// The first armored block in `rest`, and what follows it. `None` when there is none, or it never
 /// ends.
 fn next_armor(rest: &[u8]) -> Option<(&[u8], &[u8])> {
-    let after = rest.get(find(rest, wire::PGP_BEGIN)?..).unwrap_or_default();
-    let end_marker = find(after, wire::PGP_END)?;
+    let after = rest
+        .get(find_line(rest, wire::PGP_BEGIN)?..)
+        .unwrap_or_default();
+    let end_marker = find_line(after, wire::PGP_END)?;
     // To the end of the END line.
     let line_end = after
         .get(end_marker..)
@@ -464,6 +627,24 @@ fn next_armor(rest: &[u8]) -> Option<(&[u8], &[u8])> {
         after.get(..line_end).unwrap_or_default(),
         after.get(line_end..).unwrap_or_default(),
     ))
+}
+
+/// Where `needle` first starts a line of `hay`: armor markers are lines (RFC 9580 section 6.2),
+/// and one met in the middle of a line is text.
+pub(super) fn find_line(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len())
+        .enumerate()
+        .find(|&(at, window)| {
+            window == needle
+                && at
+                    .checked_sub(1)
+                    .and_then(|before| hay.get(before))
+                    .is_none_or(|&b| b == b'\n')
+        })
+        .map(|(at, _)| at)
 }
 
 pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -590,5 +771,10 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(blocks[1].starts_with(b"-----BEGIN") && blocks[1].ends_with(b"BLOCK-----\n"));
         assert!(armor_blocks(b"\x99\x01binary").is_empty());
+        // A marker in the middle of a line is text, not the start of a block.
+        assert!(
+            armor_blocks(b"see -----BEGIN PGP PUBLIC KEY BLOCK----- and -----END PGP X-----\n")
+                .is_empty()
+        );
     }
 }

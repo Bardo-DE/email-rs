@@ -199,7 +199,8 @@ pub enum Limit {
     Output,
     /// [`Limits::max_parts`](crate::Limits::max_parts).
     Parts,
-    /// [`Limits::max_items`](crate::Limits::max_items).
+    /// [`Limits::max_items`](crate::Limits::max_items): keys, certificates (also those a
+    /// signature carries) or PKCS#12 bags.
     Items,
     /// [`Limits::max_nodes`](crate::Limits::max_nodes): a BER structure of more elements than
     /// that, in a CMS message or a PKCS#12 file.
@@ -209,6 +210,9 @@ pub enum Limit {
     RsaBits,
     /// [`Limits::max_kdf_iterations`](crate::Limits::max_kdf_iterations).
     KdfIterations,
+    /// [`Limits::max_signatures`](crate::Limits::max_signatures): more signatures on one message
+    /// than are checked.
+    Signatures,
 }
 
 impl fmt::Display for Limit {
@@ -221,6 +225,7 @@ impl fmt::Display for Limit {
             Limit::Nodes => "number of ASN.1 elements",
             Limit::RsaBits => "RSA key size",
             Limit::KdfIterations => "key derivation iterations",
+            Limit::Signatures => "number of signatures",
         })
     }
 }

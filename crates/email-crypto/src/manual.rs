@@ -115,7 +115,8 @@ pub mod features {}
 ///   DES are always refused. **[`allow_deprecated`](crate::smime::Keys::allow_deprecated)** lifts
 ///   the SHA-1 and triple-DES cutoffs: it is off by default, and a caller that opens an archive of
 ///   old mail turns it on, knowing a forger can then choose those algorithms. A certificate that
-///   is itself signed with SHA-1 or MD5 is never believed, whatever this says.
+///   is itself signed with SHA-1 or MD5 is never believed, whatever this says: the flag is for
+///   the message's own signature, not for the chain it is judged through.
 /// - **OpenPGP signatures** are judged by the clock, and the key that made them at the
 ///   signature's own creation time: a signature that says it was made more than a day after
 ///   `now` is refused
@@ -135,6 +136,24 @@ pub mod features {}
 /// self-signature was verified when the key was read, so a key whose user ids or subkeys are not
 /// bound by its own signatures is refused at [`read_keys`](crate::openpgp::read_keys), not
 /// half-trusted.
+///
+/// Only the key's own signatures are read. A signature on a user id or subkey that another key
+/// made (a third party's certification, the web of trust's signatures a keyserver collects) is
+/// dropped when the key is read, unread, rather than making the key unreadable; a user id left
+/// with none of its own is dropped with them. A revocation by a designated revoker (a revocation
+/// key subpacket, deprecated by RFC 9580) is such a signature: designated revokers are not
+/// supported, and only the key's own revocation holds. A signature made with MD5 or RIPEMD-160
+/// is not read either; SHA-1 self-signatures are, which is how most old keys are bound. A key is
+/// also bounded in size: at most [`Limits::max_items`](crate::Limits::max_items) user ids, user
+/// attributes, subkeys, and signatures of its own in all.
+///
+/// - **User ids**: a user id stands by its own newest certification (types 0x10 to 0x13): one
+///   revoked by a certification revocation (0x30) as new as that certification is not listed by
+///   [`user_ids`](crate::openpgp::PublicKey::user_ids) or
+///   [`emails`](crate::openpgp::PublicKey::emails), or matched by the Web Key Directory, and
+///   one whose certification has expired at `now` is not listed by
+///   [`user_ids_at`](crate::openpgp::PublicKey::user_ids_at) or
+///   [`emails_at`](crate::openpgp::PublicKey::emails_at).
 ///
 /// - **Expiry**: the key's creation time plus the key expiration time of its newest
 ///   self-signature (a direct-key signature or a user id binding for the primary key, the
@@ -166,7 +185,29 @@ pub mod features {}
 ///   algorithm decides (a signing algorithm may sign, an encrypting one may encrypt). A signature
 ///   by a key that is not for signing is
 ///   [`KeyCannotSign`](crate::openpgp::SignatureProblem::KeyCannotSign). For encryption, a subkey
-///   needs the communications or storage encryption flag.
+///   needs the communications or storage encryption flag. A **subkey that signs**, by its flags or
+///   by its algorithm when it has none, also needs a valid back-signature in its newest binding (a
+///   primary key binding signature, type 0x19, made by the subkey over the primary key and
+///   itself): without it, a primary key could adopt any other key's material as a subkey and have
+///   that key's signatures read as its own.
+/// - **Hashes**: MD5 and RIPEMD-160 signatures are never accepted
+///   ([`WeakHash`](crate::openpgp::SignatureProblem::WeakHash)), and SHA-1 ones not once the
+///   caller's clock is past 2020, unless
+///   [`allow_deprecated`](crate::openpgp::Keys::allow_deprecated). The clock is the caller's
+///   (`now`), never the signature's own claim.
+/// - **Standing now**: a signature is judged at the time it says it was made, which is its maker's
+///   claim. Someone who holds a key that has since expired or been retired can date a new
+///   signature before it. A [`Good`](crate::openpgp::Verification::Good) therefore carries
+///   [`KeyStatus`](crate::openpgp::KeyStatus), whether its key is expired or revoked *now*, for a
+///   caller that wants to refuse such a signature.
+/// - **Signing**: [`sign`](crate::openpgp::sign) and
+///   [`sign_and_encrypt`](crate::openpgp::sign_and_encrypt) refuse a signing key that is expired,
+///   revoked or not yet made at `now`, with
+///   [`ErrorKind::CannotSign`](crate::ErrorKind::CannotSign); a subkey signs when it is flagged
+///   and back-signed, and the newest such one is chosen.
+/// - **Encrypting**: the encrypted-data packet is SEIPD version 2 (AEAD, OCB) when every recipient
+///   key is version 6 or lists it in its Features, and SEIPD version 1 otherwise, which every
+///   version 4 key reads.
 /// - **Signature type**: only binary (0x00) and text (0x01) document signatures are accepted; a
 ///   certification or binding made to look like one is
 ///   [`WrongType`](crate::openpgp::SignatureProblem::WrongType).
@@ -196,9 +237,12 @@ pub mod defaults {}
 ///   is accepted*: the crate's callers are mail clients, the keys are the user's own, there is
 ///   no remote timing channel, and no fixed `rsa` release exists. If you build a service, do not
 ///   use RSA decryption in this crate for ciphertexts you did not expect, and do not report to
-///   the sender which step failed ([`UnreadableReason::KeyUnwrap`](crate::smime::UnreadableReason::KeyUnwrap)
-///   against [`Damaged`](crate::smime::UnreadableReason::Damaged) tells a stranger more than they
-///   should learn).
+///   the sender how long a step took or which failed. The reasons this crate gives do not: a key
+///   that does not unwrap, a key of the wrong size, padding that does not decode and a tag that
+///   does not hold are all [`Damaged`](crate::smime::UnreadableReason::Damaged). RSA signing
+///   (S/MIME) is blinded with the random number generator it is given, which closes the timing
+///   channel of the same advisory for signatures; decryption is not blinded, because opening a
+///   message takes no random number generator to blind it with.
 /// - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5, reached through rPGP's X448): non-constant-time
 ///   arithmetic, with the same local-key reasoning as above. It goes when rPGP moves past
 ///   `crypto-bigint` 0.5.
@@ -220,9 +264,13 @@ pub mod defaults {}
 ///   not prove the content unchanged. [`Encryption::DecryptedAuthenticated`](crate::smime::Encryption::DecryptedAuthenticated)
 ///   is AES-GCM in authenticated enveloped data (RFC 5083), whose tag was checked. AES-GCM
 ///   outside authenticated enveloped data is refused
-///   ([`GcmOutsideAuthenticatedData`](crate::smime::UnreadableReason::GcmOutsideAuthenticatedData)).
-///   A failed tag is [`Integrity`](crate::smime::UnreadableReason::Integrity). CBC padding
-///   that does not decode is [`Damaged`](crate::smime::UnreadableReason::Damaged).
+///   ([`GcmOutsideAuthenticatedData`](crate::smime::UnreadableReason::GcmOutsideAuthenticatedData)),
+///   and so is CBC inside authenticated enveloped data
+///   ([`CbcInAuthenticatedData`](crate::smime::UnreadableReason::CbcInAuthenticatedData)): CBC
+///   has no tag, so a message of it re-wrapped as authenticated would otherwise be called
+///   authenticated. A failed tag and CBC padding that does not decode are both
+///   [`Damaged`](crate::smime::UnreadableReason::Damaged), as is every other failure once the
+///   content key is looked for: the reason is no oracle.
 /// - OpenPGP: only the integrity-protected packet (SEIPD, RFC 9580 section 5.13) is decrypted.
 ///   Its modification detection code is checked as the content is read to its end, and a failure
 ///   is [`UnreadableReason::Content`](crate::openpgp::UnreadableReason::Content). The obsolete
@@ -258,25 +306,70 @@ pub mod defaults {}
 /// current key (refresh keys from the user's sources before relying on them).
 ///
 /// The certificate path check is also short of RFC 5280 in these ways: no name constraints, no
-/// policy constraints, and a chain of at most 8 certificates. What it does check of an issuer
-/// (also for [`vmc::verify`](crate::vmc::verify)): basic constraints with `cA` set, `keyCertSign`
-/// when it states a key usage, and a `pathLenConstraint` (RFC 5280 section 4.2.1.9) that allows
-/// the certification authorities below it, not counting self-issued ones. A trust anchor's own
-/// constraint binds the whole path.
+/// policy constraints (and policy qualifiers, mappings and `inhibitAnyPolicy` are not read), and a
+/// chain of at most 8 certificates. What it does check of an issuer (also for
+/// [`vmc::verify`](crate::vmc::verify)): basic constraints with `cA` set, `keyCertSign` when it
+/// states a key usage, a `pathLenConstraint` (RFC 5280 section 4.2.1.9) that allows the
+/// certification authorities below it, not counting self-issued ones, and an extended key usage,
+/// when it states one, that allows the purpose (mail, or marks). A trust anchor's own constraint
+/// binds the whole path, and an anchor's other extensions are not looked at. A certificate in the
+/// path, the signer's included, with a critical extension this crate does not process is not
+/// believed (RFC 5280 section 4.2): that includes name constraints and policy constraints marked
+/// critical, so a CA that depends on them to stay within its names is refused, not trusted
+/// without them. The signed and the outer signature algorithm fields of a certificate must be
+/// the same (section 4.1.1.2). A certificate signed with SHA-1 or MD5 is never believed as an
+/// issuer's work, [`allow_deprecated`](crate::smime::Keys::allow_deprecated) or not: that flag
+/// is for the signature on the message, not for the chain.
+///
+/// # Several signers
+///
+/// An S/MIME signature may carry several signers. The verdict is the best of theirs: a good one,
+/// else one whose certificate falls short, else a bad one, else an unknown one, and
+/// [`Opened::signer`](crate::smime::Opened::signer) is the signer who earned it. The signers are
+/// not alternatives to each other and none of them is the others' business: one that is good
+/// for the sender is enough, and a gateway, a list or an attacker adding a signer that is bad
+/// cannot take the verdict away from the real one. It cannot give it either: each signer's
+/// certificate must still name every address of the `From`, so a signer who is somebody else
+/// earns nothing. At most [`Limits::max_signatures`](crate::Limits::max_signatures) are checked.
 ///
 /// # Protected headers
 ///
 /// Headers carried inside a signed or encrypted entity (RFC 9788, in its widely read
-/// `protected-headers="v1"` form) replace the outer `From`, `To`, `Cc`, `Reply-To` and the
-/// rest in [`Opened::message`](crate::openpgp::Opened::message) only under a
-/// [`Good`](crate::openpgp::Verification::Good) signature that covers that entity. Otherwise
-/// whoever holds the recipient's public key could encrypt a message that claims any `From`.
-/// Without a good signature the outer fields stay, and the inner ones are listed apart as
-/// `protected_headers` for a caller that wants to decide for itself. The one exception is
-/// `Subject`, which the outer header hides on purpose (`...`) and which names nobody: it is
-/// shown from inside an encrypted part whether or not a signature covers it. `Content-*` and
+/// `protected-headers="v1"` form) replace the outer ones in
+/// [`Opened::message`](crate::openpgp::Opened::message) by two rules.
+///
+/// - The fields that name people, `From`, `Sender`, `Reply-To`, `To` and `Cc`, replace the
+///   outer ones only under a good signature that covers the entity **and** only when the inner
+///   `From` is one field with one mailbox that the signer's certificate (S/MIME) or key's user
+///   ids (OpenPGP) names. A good signature proves who signed, not that the headers the signed
+///   content claims are theirs: without the second condition a correspondent whose certificate
+///   is valid for their own address could sign a content whose `From` and `To` say anything, and
+///   the reader would see it as the sender's. Otherwise whoever holds the recipient's public key
+///   could encrypt a message that claims any `From`, and without a good signature the outer
+///   fields stay in every case.
+/// - The other fields (`Date`, `Message-ID`, `In-Reply-To`, `References`, and the rest) replace
+///   under any good signature that covers the entity. `Subject` also replaces without one: the
+///   outer header hides it on purpose (`...`) and it names nobody, so it is shown from inside
+///   an encrypted part whether or not a signature covers it.
+///
+/// An OpenPGP entity that does not declare `protected-headers="v1"` on its `Content-Type` has no
+/// protected headers: what is in it besides its `Content-*` fields is not read as header fields
+/// of the message.
+///
+/// A good signature does not say who the message was for: whoever can read a message that is
+/// signed and encrypted can encrypt it again to someone else, unchanged (surreptitious
+/// forwarding), and the `To` inside will still be the original's. Treat the inner recipients as
+/// the sender's claim, not as proof that the message was meant for the reader.
+///
+/// What does not replace stays as the outer message had it, and the inner fields are all listed
+/// apart as `protected_headers` for a caller that wants to decide for itself. `Content-*` and
 /// `MIME-Version` always come from the inner entity, since they describe it. `Autocrypt-Gossip`
 /// is for the program and is left out of the shown message.
+///
+/// A signed message can still be forwarded to someone it was not written to, with its
+/// signature intact (surreptitious forwarding): the signature does not name the recipients, and
+/// the inner `To` is the signer's claim of them, shown only when it is the signer's own. A
+/// caller that must know a message was meant for it compares the recipients itself.
 ///
 /// # Ambiguous structure is refused
 ///
@@ -285,7 +378,11 @@ pub mod defaults {}
 /// part, or either of its first two children, with more than one `Content-Type` or more than one
 /// `Content-Transfer-Encoding` field is refused: `mail-parser` takes the last of them, other
 /// readers the first, and a forger could choose which one the signature or the decryption is
-/// judged by and which one the user sees. A `multipart/signed` whose delimiter or whose two
+/// judged by and which one the user sees. A message with more than one `From` field, which an
+/// S/MIME signature is about to be judged against, is refused for the same reason, and so is a
+/// `multipart/signed` with other than two parts (RFC 1847 section 2.1: a reader that takes the
+/// first two and one that takes the last two would verify different bytes). A `From` with several
+/// mailboxes is allowed, and the certificate must name every one of them. A `multipart/signed` whose delimiter or whose two
 /// parts' ends were found only in the middle of a line (`FALLBACK_DELIMITER`) is not split, so
 /// a signature is checked over the parts as a strict reader of RFC 2046 finds them. A message its
 /// parser cut short at a part or depth limit is
@@ -307,7 +404,9 @@ pub mod defaults {}
 ///   until they are handed back. The RustCrypto key types an S/MIME private key holds wipe
 ///   themselves on drop.
 /// - What is **not** wiped: the `message` of an [`Opened`](crate::openpgp::Opened), which is
-///   plaintext the caller is to show and not to keep (this crate keeps it nowhere), and
+///   plaintext the caller is to show and not to keep (this crate keeps it nowhere), the copies
+///   of decrypted plaintext made once it leaves decryption (the part tree and the message built
+///   from it, in both formats; the buffers hold nothing the caller does not get back), and
 ///   whatever rPGP holds of a secret key or a passphrase it was given: this crate hands rPGP a
 ///   copy of the passphrase's text, and does not audit rPGP's own handling of it.
 pub mod security {}
@@ -342,7 +441,14 @@ pub mod security {}
 ///   signs and can be verified, but mail cannot be encrypted to it or decrypted by it here.
 /// - **RSASSA-PSS signatures, DSA, EdDSA in S/MIME, ECDSA on other curves than P-256 and P-384,
 ///   SHA-3.** Unsupported ([`BadSignature::Unsupported`](crate::smime::BadSignature::Unsupported)
-///   or [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a key).
+///   or [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a key). RFC 8551 section
+///   2.3 asks a receiving agent for RSASSA-PSS, so this crate is not a conforming S/MIME 4.0
+///   receiver, and mail from programs that sign with it is reported unsupported. A signature
+///   by an RSA key past [`Limits::rsa_bits`](crate::Limits::rsa_bits) (the RSA implementation
+///   reads at most 4096 bits) is
+///   [`BadSignature::Unsupported`](crate::smime::BadSignature::Unsupported), not a forgery.
+///   RSAES-OAEP is read with SHA-1 or SHA-2 hashes and MGF1; the label is taken as empty, as
+///   S/MIME has it.
 /// - **CMS compressed data (RFC 3274)** and other CMS content types than signed, enveloped,
 ///   authenticated-enveloped and (inside PKCS#12) encrypted data:
 ///   [`UnreadableReason::ContentType`](crate::smime::UnreadableReason::ContentType).

@@ -110,6 +110,12 @@ fn decrypt_content(
     }
 }
 
+/// Every failure once the message key is in hand is one reason: which of the key size, the
+/// padding or the tag it was must not be told (see [`UnreadableReason::Damaged`]).
+fn damaged<E>(_: E) -> UnreadableReason {
+    UnreadableReason::Damaged
+}
+
 /// When triple DES stops being read, as seconds after the epoch: 2024-01-01T00:00:00Z. NIST
 /// disallowed it for encryption after 2023 (SP 800-131A rev. 2), so a message that uses it was
 /// made by something that should not have.
@@ -126,7 +132,16 @@ fn content_decrypt(
     keys: &Keys<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, UnreadableReason> {
     use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-    let damaged = |_| UnreadableReason::Damaged;
+    // Authenticated-enveloped data (RFC 5083) holds authenticated encryption only: CBC under it
+    // has no tag, and would be reported as authenticated.
+    if auth.is_some()
+        && matches!(
+            algorithm.oid,
+            asn1::AES128_CBC | asn1::AES192_CBC | asn1::AES256_CBC | asn1::DES_EDE3_CBC
+        )
+    {
+        return Err(UnreadableReason::CbcInAuthenticatedData);
+    }
     let iv = || -> Result<Vec<u8>, UnreadableReason> {
         algorithm
             .parameters
@@ -138,7 +153,7 @@ fn content_decrypt(
     macro_rules! cbc {
         ($cipher:ty) => {
             cbc::Decryptor::<$cipher>::new_from_slices(key, &iv()?)
-                .map_err(|_| UnreadableReason::KeySize)?
+                .map_err(damaged)?
                 .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
                 .map(Zeroizing::new)
                 .map_err(damaged)
@@ -189,14 +204,13 @@ fn gcm(
     let nonce = Nonce::<U12>::from_slice(params.nonce.as_bytes());
     let sealed = [ciphertext, mac].concat();
     let payload = Payload { msg: &sealed, aad };
-    let failed = |_| UnreadableReason::Integrity;
     macro_rules! open {
         ($cipher:ty, $tag:ty) => {
             AesGcm::<$cipher, U12, $tag>::new_from_slice(key)
-                .map_err(|_| UnreadableReason::KeySize)?
+                .map_err(damaged)?
                 .decrypt(nonce, payload)
                 .map(Zeroizing::new)
-                .map_err(failed)
+                .map_err(damaged)
         };
     }
     match (algorithm.oid, mac.len()) {

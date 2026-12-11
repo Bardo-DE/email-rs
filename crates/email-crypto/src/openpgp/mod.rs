@@ -38,7 +38,8 @@ pub use identifier::{Fingerprint, KeyId};
 pub use keys::{PublicKey, SecretKey, Transferable, generate, read_keys};
 #[cfg(feature = "openpgp")]
 pub use open::{
-    Encryption, Opened, SignatureProblem, UnreadableReason, Verification, open, recipients,
+    Encryption, KeyStatus, Opened, SignatureProblem, UnreadableReason, Verification, open,
+    recipients,
 };
 #[cfg(feature = "openpgp")]
 pub use seal::{Options, PROTECTED_HEADERS, encrypt, sign, sign_and_encrypt};

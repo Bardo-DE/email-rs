@@ -24,15 +24,15 @@ use super::{
     BadSignature, Encryption, MalformedSignature, ObjectIdentifier, UnreadableReason, Verification,
 };
 use crate::entity::{
-    MAX_DEPTH, check_parts, check_unambiguous, crlf, has_protocol, is_type, parser, shown,
-    signed_pair,
+    MAX_DEPTH, check_parts, check_single_from, check_unambiguous, crlf, from_addresses,
+    has_protocol, has_two_parts, is_type, parser, shown, signed_pair,
 };
 use crate::wire;
-use crate::{Coverage, Format, Limits, Result};
+use crate::{Coverage, Error, Format, Limits, Result};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{EnvelopedData, RecipientIdentifier, RecipientInfo, RecipientInfos};
 use der::{Decode, Encode};
-use mail_parser::{HeaderForm, HeaderName, MessagePart, MessageRef};
+use mail_parser::{MessagePart, MessageRef};
 use std::time::SystemTime;
 
 /// What [`open`] may use.
@@ -86,7 +86,7 @@ impl<'a> Keys<'a> {
 
 /// The certificate a signature was made with, and the issuers the message carried beside it:
 /// what a reader keeps of a correspondent's signed mail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Signer {
     /// The signer's certificate.
@@ -96,7 +96,7 @@ pub struct Signer {
 }
 
 /// A message opened for reading.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Opened {
     /// The message as the reader should show it: decrypted, or with the signature taken off,
@@ -109,8 +109,10 @@ pub struct Opened {
     pub verification: Verification,
     /// The header fields the decrypted or signed content carried itself (protected headers), as
     /// name and unfolded value, whether or not the message above shows them. They replace the
-    /// outer ones in [`message`](Opened::message) only under a good signature that covers
-    /// them; see the OpenPGP counterpart for why.
+    /// outer ones in [`message`](Opened::message) only under a good signature that covers them,
+    /// and those that name people (`From`, `Sender`, `Reply-To`, `To`, `Cc`) only when the
+    /// signer's certificate names the content's `From`: see
+    /// [`manual::security`](crate::manual::security).
     pub protected_headers: Vec<(String, String)>,
     /// The certificate that made the signature, whatever the verdict on it — `None` when there
     /// was no signature or no certificate for it.
@@ -118,7 +120,7 @@ pub struct Opened {
 }
 
 /// How an encrypted message names one of the certificates it is encrypted to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RecipientId {
     /// By the issuer's distinguished name and the certificate's serial number (RFC 5652 section
@@ -279,9 +281,16 @@ pub(super) fn ids(infos: &RecipientInfos) -> Vec<RecipientId> {
 /// [`ErrorKind::LimitExceeded`](crate::ErrorKind) with [`Limit::Input`](crate::Limit),
 /// [`Limit::Parts`](crate::Limit), [`Limit::Output`](crate::Limit) or, for a CMS structure of
 /// more than [`Limits::max_nodes`] elements, [`Limit::Nodes`](crate::Limit);
+/// [`Limit::Signatures`](crate::Limit) for more signers than [`Limits::max_signatures`], and
+/// [`Limit::Items`](crate::Limit) for a signature carrying more than [`Limits::max_items`]
+/// certificates;
 /// [`ErrorKind::Malformed`](crate::ErrorKind) with [`Format::Smime`] for ambiguous structure
 /// (more than one `Content-Type` or `Content-Transfer-Encoding` field on a signed or enveloped
-/// part, or one of a `multipart/signed`'s two parts).
+/// part, or one of a `multipart/signed`'s two parts; a `multipart/signed` that does not have
+/// exactly two parts; more than one `From` field, when a signature is to be judged against it).
+///
+/// A signature's certificate must name every address in the message's `From`. With several
+/// signers, the best verdict is the message's (see [`manual::security`](crate::manual::security)).
 ///
 /// # Examples
 ///
@@ -327,10 +336,9 @@ pub fn open(message: MessageRef<'_>, keys: &Keys<'_>, limits: &Limits) -> Result
     if is_signed(top) || is_pkcs7(top) {
         check_unambiguous(top, Format::Smime)?;
     }
-    let from = sender(message);
-    let from = from.as_deref();
+    let from = Sender::of(message);
     if is_signed(top) {
-        let Some(checked) = detached(top, keys, Coverage::Whole, from, limits)? else {
+        let Some(checked) = detached(top, keys, Coverage::Whole, from.addresses()?, limits)? else {
             return Ok(None);
         };
         return Ok(Some(opened(
@@ -341,11 +349,11 @@ pub fn open(message: MessageRef<'_>, keys: &Keys<'_>, limits: &Limits) -> Result
         )));
     }
     if is_pkcs7(top) {
-        return opaque(message, keys, from, limits).map(Some);
+        return opaque(message, keys, &from, limits).map(Some);
     }
     // A signed part inside something larger — a mailing list's footer beside it — covers only
     // part of what the reader shows.
-    let Some(checked) = nested(top, keys, from, 0, limits)? else {
+    let Some(checked) = nested(top, keys, &from, 0, limits)? else {
         return Ok(None);
     };
     Ok(Some(Opened {
@@ -358,19 +366,19 @@ pub fn open(message: MessageRef<'_>, keys: &Keys<'_>, limits: &Limits) -> Result
 }
 
 /// A message to show from a signature checked: the content under the outer header, with the
-/// content's own header fields replacing the outer ones only under a good signature.
+/// content's own header fields replacing the outer ones only under a good signature, and those
+/// that name people only when the signer's certificate names the content's `From`.
 fn opened(
     outer: MessageRef<'_>,
     checked: Checked,
     encryption: Encryption,
     limits: &Limits,
 ) -> Opened {
-    let view = shown(
-        outer,
-        &checked.content,
-        matches!(checked.verification, Verification::Good { .. }),
-        limits,
-    );
+    let named = match (&checked.verification, &checked.signer) {
+        (Verification::Good { .. }, Some(signer)) => Some(signer.cert.emails()),
+        _ => None,
+    };
+    let view = shown(outer, &checked.content, named.as_deref(), limits);
     Opened {
         message: view.message,
         encryption,
@@ -380,19 +388,26 @@ fn opened(
     }
 }
 
-/// The sender's address, from the `From` field of the message's header. The field is read as
-/// addresses whatever form the caller's parser gave it.
-fn sender(message: MessageRef<'_>) -> Option<String> {
-    let header = message.headers().get(HeaderName::From)?;
-    let parsed = header.parse_as(HeaderForm::Addresses);
-    let address = parsed
-        .value()
-        .as_address()?
-        .first()?
-        .address()?
-        .trim()
-        .to_ascii_lowercase();
-    Some(address)
+/// The addresses of the message's `From` field: what a signer's certificate must name. A message
+/// with more than one `From` field has no answer, and is refused when a signature is about to be
+/// judged against it (not before: a message with no S/MIME in it is nobody's business).
+struct Sender(Option<Vec<String>>);
+
+impl Sender {
+    fn of(message: MessageRef<'_>) -> Sender {
+        Sender(
+            check_single_from(message, Format::Smime)
+                .ok()
+                .map(|()| from_addresses(message)),
+        )
+    }
+
+    /// Every address of the `From` field; empty when there is none.
+    fn addresses(&self) -> Result<&[String]> {
+        self.0.as_deref().ok_or_else(|| {
+            Error::malformed(Format::Smime, "a message with more than one From field")
+        })
+    }
 }
 
 /// A signature checked: the content it covers, as the reader should show it, and the verdict.
@@ -448,7 +463,7 @@ fn either<T: for<'a> Decode<'a>>(info: &ContentInfo, limits: &Limits) -> Result<
 fn opaque(
     message: MessageRef<'_>,
     keys: &Keys<'_>,
-    from: Option<&str>,
+    from: &Sender,
     limits: &Limits,
 ) -> Result<Opened> {
     let top = message.root_part();
@@ -464,7 +479,14 @@ fn opaque(
     };
     match info.content_type {
         asn1::SIGNED_DATA => {
-            let checked = signed_data(&info, None, keys, Coverage::Whole, from, limits)?;
+            let checked = signed_data(
+                &info,
+                None,
+                keys,
+                Coverage::Whole,
+                from.addresses()?,
+                limits,
+            )?;
             Ok(opened(message, checked, Encryption::NotEncrypted, limits))
         }
         asn1::ENVELOPED_DATA | asn1::AUTH_ENVELOPED_DATA => {
@@ -500,7 +522,7 @@ fn opaque(
 fn within(
     plain: &[u8],
     keys: &Keys<'_>,
-    from: Option<&str>,
+    from: &Sender,
     depth: usize,
     limits: &Limits,
 ) -> Result<Checked> {
@@ -521,14 +543,24 @@ fn within(
         check_unambiguous(entity, Format::Smime)?;
     }
     if is_signed(entity) {
-        return Ok(detached(entity, keys, Coverage::Whole, from, limits)?.unwrap_or_else(unsigned));
+        return Ok(
+            detached(entity, keys, Coverage::Whole, from.addresses()?, limits)?
+                .unwrap_or_else(unsigned),
+        );
     }
     if is_pkcs7(entity) {
         let Some(info) = content_info(entity, limits)? else {
             return Ok(unsigned());
         };
         if info.content_type == asn1::SIGNED_DATA {
-            return signed_data(&info, None, keys, Coverage::Whole, from, limits);
+            return signed_data(
+                &info,
+                None,
+                keys,
+                Coverage::Whole,
+                from.addresses()?,
+                limits,
+            );
         }
         // Encrypted twice over: opened again, for the same recipient.
         if matches!(
@@ -550,11 +582,20 @@ fn detached(
     entity: MessagePart<'_>,
     keys: &Keys<'_>,
     coverage: Coverage,
-    from: Option<&str>,
+    from: &[String],
     limits: &Limits,
 ) -> Result<Option<Checked>> {
     let Some((signed, signature)) = signed_pair(entity) else {
-        return Ok(None);
+        // A `multipart/signed` has exactly two parts (RFC 1847 section 2.1): with another number
+        // the bytes a signature covers are a guess, and readers guess differently.
+        return if entity.is_multipart() && !has_two_parts(entity) {
+            Err(Error::malformed(
+                Format::Smime,
+                "a multipart/signed that does not have exactly two parts",
+            ))
+        } else {
+            Ok(None)
+        };
     };
     // RFC 8551 §3.1.1: the signature is over the canonical form, CRLF line ends and nothing else
     // changed — trailing whitespace included.
@@ -583,7 +624,7 @@ fn detached(
 fn nested(
     entity: MessagePart<'_>,
     keys: &Keys<'_>,
-    from: Option<&str>,
+    from: &Sender,
     depth: usize,
     limits: &Limits,
 ) -> Result<Option<Checked>> {
@@ -597,12 +638,14 @@ fn nested(
         .map(|child| -> Result<Option<Checked>> {
             Ok(if is_signed(child) {
                 check_unambiguous(child, Format::Smime)?;
-                detached(child, keys, Coverage::Part, from, limits)?
+                detached(child, keys, Coverage::Part, from.addresses()?, limits)?
             } else if is_pkcs7(child) {
                 check_unambiguous(child, Format::Smime)?;
                 content_info(child, limits)?
                     .filter(|info| info.content_type == asn1::SIGNED_DATA)
-                    .map(|info| signed_data(&info, None, keys, Coverage::Part, from, limits))
+                    .map(|info| {
+                        signed_data(&info, None, keys, Coverage::Part, from.addresses()?, limits)
+                    })
                     .transpose()?
             } else {
                 nested(child, keys, from, depth + 1, limits)?

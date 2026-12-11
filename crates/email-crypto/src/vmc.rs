@@ -12,8 +12,24 @@
 //!   `id-kp-BrandIndicatorforMessageIdentification` (1.3.6.1.5.5.7.3.31);
 //! - it names the domain: a subject alternative name `dNSName` equal to it, whole;
 //! - it carries the logo (RFC 3709 logotype extension, the subject logo), as a `data:` URL of
-//!   `image/svg+xml`, and one of the hashes the certificate states for it, SHA-256 or wider,
-//!   matches the bytes.
+//!   `image/svg+xml` or `image/svg+xml+gzip` (see below), and one of the hashes the certificate
+//!   states for it, SHA-256 or wider, matches the bytes;
+//! - neither it nor an issuer has a critical extension this crate does not process (RFC 5280
+//!   section 4.2), and an issuer's extended key usage, if it states one, allows the BIMI purpose.
+//!
+//! # The logo's media type, and gzip
+//!
+//! The BIMI mark certificate guidelines have the certificate carry the logo as SVG Tiny PS
+//! compressed with gzip: the logotype's media type is `image/svg+xml+gzip` and its URI a
+//! `data:image/svg+xml+gzip;base64,` URL holding the gzip stream (RFC 3709 itself says nothing
+//! of either; the guidelines were not consulted online while this was written, so a certificate
+//! that spells it otherwise is a bug report). Both spellings are read, each of plain
+//! `image/svg+xml` and of `image/svg+xml+gzip`, and what the base64 holds decides whether it is
+//! decompressed (the gzip magic, `1f 8b`), not the name, so a certificate that names one and
+//! carries the other is still read. The hash the certificate states is over the bytes as
+//! carried (the gzip stream when it is gzipped), which is what RFC 3709 hashes: the object the
+//! URI names. Decompression is bounded: no more than [`MAX_SVG`] bytes come out of a stream,
+//! however small it is (the gzip bomb bound of [`svg_bytes`]).
 //!
 //! The logo returned is the certificate's. The caller also fetched the record's `l=`, and shows
 //! nothing unless the two are the same image ([`same_logo`]).
@@ -38,6 +54,17 @@ pub(crate) const ID_KP_BRAND_INDICATOR_FOR_MESSAGE_IDENTIFICATION: Oid =
 /// `id-pe-logotype` (RFC 3709 §4.1; not in `const_oid`'s database).
 pub(crate) const ID_PE_LOGOTYPE: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.1.12");
 
+/// The media types a certificate holds its SVG logo under: plain, and gzipped (`.svgz`), which is
+/// how the BIMI guidelines have it.
+const SVG_MEDIA_TYPES: [&str; 2] = ["image/svg+xml", "image/svg+xml+gzip"];
+
+/// Whether `media` names an SVG logo, compared whole and without regard to case.
+fn is_svg_media(media: &str) -> bool {
+    SVG_MEDIA_TYPES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(media.trim()))
+}
+
 /// The largest SVG this reads, compressed or not. The draft asks for logos of at most 32 KiB.
 pub const MAX_SVG: usize = 32 * 1024;
 
@@ -61,6 +88,9 @@ pub enum MarkProblem {
     Expired,
     /// It, or an issuer, was not yet valid at the time checked.
     NotYetValid,
+    /// It has an extension marked critical that this crate does not process (RFC 5280 section
+    /// 4.2).
+    CriticalExtension,
     /// Its extended key usage does not name marks.
     NotForMarks,
     /// No subject alternative name is the domain.
@@ -79,6 +109,9 @@ impl fmt::Display for MarkProblem {
             MarkProblem::Unreadable => "not a readable mark certificate",
             MarkProblem::Expired => "the certificate has expired",
             MarkProblem::NotYetValid => "the certificate is not yet valid",
+            MarkProblem::CriticalExtension => {
+                "the certificate has a critical extension that is not processed"
+            }
             MarkProblem::NotForMarks => "the certificate is not for marks",
             MarkProblem::NotForDomain => "the certificate is not for the domain",
             MarkProblem::Untrusted => "the certificate does not chain to a trust anchor",
@@ -114,12 +147,15 @@ fn dating(cert: &Certificate, at: SystemTime) -> Result<()> {
 /// The checks run in this order, and the first to fail names the [`MarkProblem`]: the PEM reads
 /// ([`MarkProblem::Unreadable`]); the mark certificate's dates at `at`
 /// ([`Expired`](MarkProblem::Expired), [`NotYetValid`](MarkProblem::NotYetValid)); its extended
-/// key usage names marks ([`NotForMarks`](MarkProblem::NotForMarks)); a `dNSName` of its subject
+/// key usage names marks ([`NotForMarks`](MarkProblem::NotForMarks)); no critical extension
+/// besides the logotype that the chain check does not process
+/// ([`CriticalExtension`](MarkProblem::CriticalExtension)); a `dNSName` of its subject
 /// alternative name equals `domain` whole, ignoring case and a trailing dot
 /// ([`NotForDomain`](MarkProblem::NotForDomain), so a parent domain does not match); a chain of
 /// at most 8 reaches one of `anchors` ([`Untrusted`](MarkProblem::Untrusted)) with every issuer in
-/// its dates ([`Expired`](MarkProblem::Expired)); the logotype extension holds an
-/// `image/svg+xml` `data:` URL ([`NoLogo`](MarkProblem::NoLogo)); and a SHA-256, SHA-384 or
+/// its dates ([`Expired`](MarkProblem::Expired)) and an extended key usage, where it states one,
+/// that allows marks; the logotype extension holds an `image/svg+xml` or `image/svg+xml+gzip`
+/// `data:` URL ([`NoLogo`](MarkProblem::NoLogo)); and a SHA-256, SHA-384 or
 /// SHA-512 hash the certificate states matches the bytes ([`LogoHash`](MarkProblem::LogoHash)).
 /// The SVG is returned gunzipped when the certificate holds it gzipped.
 ///
@@ -167,10 +203,19 @@ pub fn verify(
     if !for_marks(leaf) {
         return Err(MarkProblem::NotForMarks.into());
     }
+    if leaf.unknown_critical_extension(&[ID_PE_LOGOTYPE]).is_some() {
+        return Err(MarkProblem::CriticalExtension.into());
+    }
     if !names(leaf, domain) {
         return Err(MarkProblem::NotForDomain.into());
     }
-    let issuers = chain_to_anchor(leaf, pool, anchors).ok_or(MarkProblem::Untrusted)?;
+    let issuers = chain_to_anchor(
+        leaf,
+        pool,
+        anchors,
+        ID_KP_BRAND_INDICATOR_FOR_MESSAGE_IDENTIFICATION,
+    )
+    .ok_or(MarkProblem::Untrusted)?;
     issuers
         .into_iter()
         .try_for_each(|issuer| dating(issuer, at))?;
@@ -247,13 +292,14 @@ fn names(cert: &Certificate, domain: &str) -> bool {
     }
 }
 
-/// The bytes of a `data:image/svg+xml;base64,…` URL. Any other URL is not followed: a
+/// The bytes of a `data:image/svg+xml;base64,…` or `data:image/svg+xml+gzip;base64,…` URL (the
+/// gzip stream, as carried: [`svg_bytes`] unzips it). Any other URL is not followed: a
 /// certificate pointing elsewhere for its logo is not carrying it.
 fn svg_data_url(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (head, body) = rest.split_once(',')?;
     let (media, params) = head.split_once(';')?;
-    if !media.trim().eq_ignore_ascii_case("image/svg+xml")
+    if !is_svg_media(media)
         || !params
             .split(';')
             .any(|p| p.trim().eq_ignore_ascii_case("base64"))
@@ -318,10 +364,7 @@ fn subject_logo(value: &[u8]) -> Option<Logo> {
     let [(IA5, media), (SEQUENCE, hashes), (SEQUENCE, uris)] = parts.as_slice() else {
         return None;
     };
-    if !std::str::from_utf8(media)
-        .ok()?
-        .eq_ignore_ascii_case("image/svg+xml")
-    {
+    if !is_svg_media(std::str::from_utf8(media).ok()?) {
         return None;
     }
     let hashes = children(hashes)?
@@ -411,6 +454,12 @@ mod tests {
             (format!("data:image/png;base64,{b64}"), None),
             ("data:image/svg+xml,<svg/>".to_owned(), None),
             ("https://brand.example/logo.svg".to_owned(), None),
+            // The gzipped spelling the BIMI guidelines use: the stream as carried comes back.
+            (
+                format!("data:image/svg+xml+gzip;base64,{b64}"),
+                Some(svg.to_vec()),
+            ),
+            (format!("data:image/svg+gzip;base64,{b64}"), None),
         ];
         for (uri, want) in cases {
             assert_eq!(svg_data_url(&uri), want, "{uri}");

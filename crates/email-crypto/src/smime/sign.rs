@@ -8,7 +8,7 @@ use sha2::Digest;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 
 /// A digest algorithm this module computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DigestAlg {
     Sha1,
     Sha256,
@@ -107,6 +107,11 @@ pub(crate) fn signature_digest(
 }
 
 /// Whether `signature` is `key`'s over the digest `hash`, made as `algorithm` says.
+///
+/// A key of the kind the algorithm names that cannot be read (an RSA modulus the implementation
+/// refuses, a curve it has no code for) is [`BadSignature::Unsupported`], not a forgery: nobody
+/// forged anything, this crate cannot check it. A key of another kind than the algorithm names
+/// verifies nothing.
 pub(crate) fn verifies(
     key: &SubjectPublicKeyInfoOwned,
     algorithm: &AlgorithmIdentifierOwned,
@@ -121,8 +126,13 @@ pub(crate) fn verifies(
     })?;
     match scheme(algorithm)? {
         Scheme::Rsa(_) => {
-            let Ok(public) = rsa::RsaPublicKey::from_public_key_der(&key_der) else {
+            if key.algorithm.oid != asn1::RSA_ENCRYPTION {
                 return Ok(false);
+            }
+            let Ok(public) = rsa::RsaPublicKey::from_public_key_der(&key_der) else {
+                return Err(BadSignature::Unsupported {
+                    algorithm: ObjectIdentifier::of(&asn1::RSA_ENCRYPTION),
+                });
             };
             let padding = match digest {
                 DigestAlg::Sha1 => rsa::Pkcs1v15Sign::new::<sha1::Sha1>(),
@@ -133,6 +143,9 @@ pub(crate) fn verifies(
             Ok(public.verify(padding, hash, signature).is_ok())
         }
         Scheme::Ecdsa(_) => {
+            if key.algorithm.oid != asn1::EC_PUBLIC_KEY {
+                return Ok(false);
+            }
             if let Ok(public) = p256::ecdsa::VerifyingKey::from_public_key_der(&key_der) {
                 let Ok(sig) = p256::ecdsa::Signature::from_der(signature) else {
                     return Ok(false);
@@ -145,15 +158,22 @@ pub(crate) fn verifies(
                 };
                 return Ok(public.verify_prehash(hash, &sig).is_ok());
             }
-            Ok(false)
+            Err(BadSignature::Unsupported {
+                algorithm: ObjectIdentifier::of(&asn1::EC_PUBLIC_KEY),
+            })
         }
     }
 }
 
 /// Whether `issuer` signed `subject`: the certificate's signature, checked with the issuer's
-/// key. A certificate signed with MD5 or SHA-1 is not believed, whenever it was made.
+/// key. A certificate signed with MD5 or SHA-1 is not believed, whenever it was made, and neither
+/// is one whose two statements of its signature algorithm (the signed `signature` field and the
+/// outer `signatureAlgorithm`, RFC 5280 section 4.1.1.2) differ.
 pub(crate) fn issued(subject: &super::Certificate, issuer: &super::Certificate) -> bool {
     let certificate = &subject.inner;
+    if certificate.signature_algorithm != certificate.tbs_certificate.signature {
+        return false;
+    }
     let Ok(tbs) = certificate.tbs_certificate.to_der() else {
         return false;
     };

@@ -11,6 +11,7 @@ use super::keys::{PublicKey, Transferable, read_keys};
 use crate::{Error, Limits};
 use sha1::{Digest, Sha1};
 use std::str::FromStr;
+use std::time::SystemTime;
 
 /// The two URLs to try for one address, advanced method first.
 ///
@@ -132,11 +133,17 @@ fn is_domain(name: &str) -> bool {
             .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The key a Web Key Directory answered with, for `address`.
+/// The key a Web Key Directory answered with, for `address`, at `now`.
 ///
 /// The answer is binary and may hold several keys; only one with a user id for `address` is
-/// the address's (the draft's §3.1 says the reader must check). `None` when none is. Within
-/// `limits`: the answer comes from a stranger's web server.
+/// the address's (the draft's §3.1 says the reader must check). `None` when none is. A user id
+/// the key's own newest certification no longer stands for does not count: one that was revoked
+/// (a certification revocation as new as the certification), or whose certification expired
+/// by `now`. Within `limits`: the answer comes from a stranger's web server.
+///
+/// The address is compared as it is written: a domain in an internationalized form
+/// (non-ASCII) is not matched, nor looked up by [`Urls`], which takes only plain DNS labels. The
+/// caller converts it to its ASCII form (RFC 5891) first, if it wants one looked up.
 ///
 /// The answer is read with [`read_keys`], so a key whose self-signatures do not bind it, an answer
 /// past `limits`, and bytes that hold no key all give `None`, as does a key none of whose user
@@ -154,16 +161,22 @@ fn is_domain(name: &str) -> bool {
 ///
 /// let key = openpgp::generate("Ada <ada@example.org>", SystemTime::now(), &mut OsRng)?;
 /// let body = key.public().to_bytes()?;
-/// let found = wkd::key_for_address(&body, "ADA@example.org", &Limits::default());
+/// let now = SystemTime::now();
+/// let found = wkd::key_for_address(&body, "ADA@example.org", now, &Limits::default());
 /// assert_eq!(found.map(|key| key.fingerprint()), Some(key.fingerprint()));
-/// assert!(wkd::key_for_address(&body, "eve@example.org", &Limits::default()).is_none());
+/// assert!(wkd::key_for_address(&body, "eve@example.org", now, &Limits::default()).is_none());
 /// # Ok(())
 /// # }
 /// # #[cfg(not(feature = "openpgp"))]
 /// # fn main() {}
 /// ```
 #[must_use]
-pub fn key_for_address(body: &[u8], address: &str, limits: &Limits) -> Option<PublicKey> {
+pub fn key_for_address(
+    body: &[u8],
+    address: &str,
+    now: SystemTime,
+    limits: &Limits,
+) -> Option<PublicKey> {
     let address = address.trim().to_ascii_lowercase();
     read_keys(body, limits)
         .ok()?
@@ -174,7 +187,7 @@ pub fn key_for_address(body: &[u8], address: &str, limits: &Limits) -> Option<Pu
             // taken from it.
             Transferable::Secret(secret) => secret.public(),
         })
-        .find(|key| key.emails().contains(&address))
+        .find(|key| key.emails_at(now).contains(&address))
 }
 
 /// z-base-32 (Zooko's human-oriented base-32), as the draft uses it: no padding.
