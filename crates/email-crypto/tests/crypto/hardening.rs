@@ -1,6 +1,7 @@
 //! What a stranger's message cannot make this crate do: read without bound, trust its own clock,
 //! or put words in a sender's mouth. One regression test for each.
 
+use crate::read;
 use email_crypto::openpgp::{self, SecretKey, Unlocking, Verification};
 use email_crypto::smime::{self, Identity};
 use email_crypto::testing::smime::{DATE, Person, at, identity, message, now, pki, rng};
@@ -53,12 +54,12 @@ fn openpgp_decrypted_content_past_max_output_is_refused() {
     .unwrap();
     let keys = openpgp::Keys::new(Vec::new(), vec![Unlocking::new(key, "")], now());
     assert!(
-        openpgp::open_with(&sealed, &keys, &Limits::default())
+        read::open_pgp_with(&sealed, &keys, &Limits::default())
             .unwrap()
             .is_some()
     );
     let small = Limits::default().with_max_output(16 * 1024);
-    let refused = openpgp::open_with(&sealed, &keys, &small).unwrap_err();
+    let refused = read::open_pgp_with(&sealed, &keys, &small).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Output));
 }
 
@@ -75,12 +76,12 @@ fn smime_decrypted_content_past_max_output_is_refused() {
     let identities = [bob()];
     let keys = smime::Keys::new(&identities, &[], &[], now());
     assert!(
-        smime::open_with(&sealed, &keys, &Limits::default())
+        read::open_smime_with(&sealed, &keys, &Limits::default())
             .unwrap()
             .is_some()
     );
     let small = Limits::default().with_max_output(16 * 1024);
-    let refused = smime::open_with(&sealed, &keys, &small).unwrap_err();
+    let refused = read::open_smime_with(&sealed, &keys, &small).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Output));
 }
 
@@ -96,10 +97,10 @@ fn an_openpgp_signature_is_not_good_at_a_clock_before_it_was_made() {
     )
     .unwrap();
     let on_time = openpgp::Keys::new(vec![key.public()], Vec::new(), now());
-    let opened = openpgp::open(&signed, &on_time).unwrap();
+    let opened = read::open_pgp(&signed, &on_time).unwrap();
     assert!(matches!(opened.verification, Verification::Good { .. }));
     let early = openpgp::Keys::new(vec![key.public()], Vec::new(), year_before(now()));
-    let opened = openpgp::open(&signed, &early).unwrap();
+    let opened = read::open_pgp(&signed, &early).unwrap();
     assert!(
         matches!(opened.verification, Verification::Invalid { .. }),
         "{:?}",
@@ -141,7 +142,7 @@ fn an_unsigned_inner_from_does_not_replace_the_outer_one() {
         .replacen(&format!("<{ALICE}>"), "<mallory@example.test>", 1)
         .into_bytes();
     let keys = openpgp::Keys::new(Vec::new(), vec![Unlocking::new(key, "")], now());
-    let opened = openpgp::open(&forged, &keys).unwrap();
+    let opened = read::open_pgp(&forged, &keys).unwrap();
     let shown = String::from_utf8_lossy(&opened.message);
     assert!(shown.contains("mallory@example.test"), "{shown}");
     assert!(
@@ -226,11 +227,11 @@ fn recipients_are_read_within_the_callers_limits_in_both_formats() {
     .unwrap();
     let small = Limits::default().with_max_input(pgp.len() - 1);
     assert_eq!(
-        openpgp::recipients_with(&pgp, &small).unwrap_err().kind(),
+        read::pgp_recipients_with(&pgp, &small).unwrap_err().kind(),
         ErrorKind::LimitExceeded(Limit::Input)
     );
     assert!(
-        openpgp::recipients_with(&pgp, &Limits::default())
+        read::pgp_recipients_with(&pgp, &Limits::default())
             .unwrap()
             .is_some()
     );
@@ -245,13 +246,13 @@ fn recipients_are_read_within_the_callers_limits_in_both_formats() {
     .unwrap();
     let small = Limits::default().with_max_input(smime_sealed.len() - 1);
     assert_eq!(
-        smime::recipients_with(&smime_sealed, &small)
+        read::smime_recipients_with(&smime_sealed, &small)
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded(Limit::Input)
     );
     assert!(
-        smime::recipients_with(&smime_sealed, &Limits::default())
+        read::smime_recipients_with(&smime_sealed, &Limits::default())
             .unwrap()
             .is_some()
     );

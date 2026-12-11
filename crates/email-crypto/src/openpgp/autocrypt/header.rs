@@ -1,12 +1,12 @@
 //! The header itself: read from a message, written into one.
 
 use super::PreferEncrypt;
-use crate::entity::Entity;
+use crate::entity::unfolded;
 use crate::openpgp::keys::{PublicKey, Transferable, read_keys_with};
 use crate::{Limits, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use email_headers::header::{field_value, fields, is_named};
+use mail_parser::{HeaderName, Headers};
 
 /// One usable Autocrypt or Autocrypt-Gossip header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,31 +31,35 @@ impl Header {
         }
     }
 
-    /// The one usable `Autocrypt:` header of a message from `from`, if it has exactly one.
+    /// The one usable `Autocrypt:` header among a message's `headers`, if the message from `from`
+    /// has exactly one.
     ///
-    /// Ignored, as the spec says, when there are several, when its `addr` is not the `From`
-    /// address, and on a `multipart/report` — a bounce or a receipt carries the original's
-    /// headers and speaks for nobody. Within [`Limits::default`]; see
-    /// [`Header::from_message_with`].
+    /// `headers` are those of the message the caller parsed (`MessageRef::headers`); each field
+    /// is read from the bytes it was written in, so the forms the caller's parser gave the
+    /// header names do not matter. Ignored, as the spec says, when there are several, when its
+    /// `addr` is not the `From` address, and on a `multipart/report` — a bounce or a receipt
+    /// carries the original's headers and speaks for nobody.
+    ///
+    /// Each header is read within `limits`: [`Limits::max_input`] bytes of key in it, and
+    /// [`Limits::max_items`] keys in it. A header past them is not usable. The size of the
+    /// message is the caller's to check.
     #[must_use]
-    pub fn from_message(raw: &[u8], from: &str) -> Option<Header> {
-        Header::from_message_with(raw, from, &Limits::default())
-    }
-
-    /// As [`Header::from_message`], within `limits`: [`Limits::max_input`] bytes of message,
-    /// and of key in each header, and [`Limits::max_items`] keys in it. A message past them has
-    /// no usable header.
-    #[must_use]
-    pub fn from_message_with(raw: &[u8], from: &str, limits: &Limits) -> Option<Header> {
-        limits.check_input(raw.len()).ok()?;
-        let entity = Entity::bounded(raw, limits.max_parts);
-        if entity.content_type().mime == "multipart/report" {
+    pub fn from_message(headers: Headers<'_>, from: &str, limits: &Limits) -> Option<Header> {
+        let report = headers
+            .value(HeaderName::ContentType)
+            .and_then(|value| value.as_content_type())
+            .is_some_and(|kind| {
+                kind.ctype().eq_ignore_ascii_case("multipart")
+                    && kind
+                        .subtype()
+                        .is_some_and(|subtype| subtype.eq_ignore_ascii_case("report"))
+            });
+        if report {
             return None;
         }
-        let found: Vec<Header> = fields(entity.head)
-            .into_iter()
-            .filter(|field| is_named(field, "Autocrypt"))
-            .filter_map(|field| attributes(&field_value(field), limits))
+        let found: Vec<Header> = headers
+            .all("Autocrypt")
+            .filter_map(|header| attributes(&unfolded(header.raw_value()), limits))
             .collect();
         let [only] = <[Header; 1]>::try_from(found).ok()?;
         only.addr.eq_ignore_ascii_case(from.trim()).then_some(only)
@@ -91,12 +95,11 @@ impl Header {
     }
 }
 
-/// Every usable `Autocrypt-Gossip:` header in a header block — the decrypted part's.
-pub(crate) fn gossip_of(head: &[u8], limits: &Limits) -> Vec<Header> {
-    fields(head)
-        .into_iter()
-        .filter(|field| is_named(field, "Autocrypt-Gossip"))
-        .filter_map(|field| attributes(&field_value(field), limits))
+/// Every usable `Autocrypt-Gossip:` header among `headers` — the decrypted part's.
+pub(crate) fn gossip_of(headers: Headers<'_>, limits: &Limits) -> Vec<Header> {
+    headers
+        .all("Autocrypt-Gossip")
+        .filter_map(|header| attributes(&unfolded(header.raw_value()), limits))
         .collect()
 }
 

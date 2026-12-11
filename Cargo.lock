@@ -805,7 +805,6 @@ dependencies = [
  "der",
  "des",
  "email-crypto",
- "email-headers",
  "flate2",
  "hex",
  "hmac",

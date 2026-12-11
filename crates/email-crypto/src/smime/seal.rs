@@ -17,9 +17,9 @@ use super::cert::Certificate;
 use super::keys::Identity;
 use super::sign::DigestAlg;
 use super::smime_error;
-use crate::entity::{Entity, crlf, is_content_field};
+use crate::entity::{Field, concat, crlf, entity};
 use crate::time::unix_secs;
-use crate::{Error, ErrorKind, Recipient, Result, Rng};
+use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
 use cms::builder::{
     ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyEncryptionInfo,
     KeyTransRecipientInfoBuilder,
@@ -32,7 +32,6 @@ use cms::signed_data::{
 };
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
-use email_headers::header::{field_name, fields};
 use std::time::SystemTime;
 use x509_cert::attr::Attribute;
 
@@ -58,17 +57,21 @@ impl<'a> Options<'a> {
 
 /// A message split for sealing: the fields that stay outside, and the content entity (its
 /// `Content-*` fields and body, line ends CRLF) that is signed or encrypted.
-fn split(message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let parsed = Entity::of(message);
-    let (outer, content): (Vec<&[u8]>, Vec<&[u8]>) = fields(parsed.head)
+fn split(message: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let parsed = entity(message, &Limits::default());
+    if parsed.unread {
+        return Err(Error::smime(
+            "the message has a header line that is not a header field",
+        ));
+    }
+    let (content, outer): (Vec<Field<'_>>, Vec<Field<'_>>) =
+        parsed.fields.into_iter().partition(Field::is_content);
+    let content: Vec<Field<'_>> = content
         .into_iter()
-        .partition(|field| !is_content_field(field));
-    let content: Vec<&[u8]> = content
-        .into_iter()
-        .filter(|field| !field_name(field).eq_ignore_ascii_case(b"MIME-Version"))
+        .filter(|field| !field.is_named("MIME-Version"))
         .collect();
-    let entity = crlf(&[content.concat(), b"\r\n".to_vec(), parsed.body.to_vec()].concat());
-    (outer.concat(), entity)
+    let entity = crlf(&[concat(&content), b"\r\n".to_vec(), parsed.body.to_vec()].concat());
+    Ok((concat(&outer), entity))
 }
 
 /// The outer fields, `MIME-Version`, then the finished entity.
@@ -88,7 +91,7 @@ pub fn sign(
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
-    let (outer, entity) = split(message);
+    let (outer, entity) = split(message)?;
     let entity = signed(&entity, signer, now, options.boundary_prefix, rng)?;
     Ok(finish(&outer, &entity))
 }
@@ -109,7 +112,7 @@ pub fn encrypt(
     _options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
-    let (outer, entity) = split(message);
+    let (outer, entity) = split(message)?;
     let entity = enveloped(&entity, recipients, now, rng)?;
     Ok(finish(&outer, &entity))
 }
@@ -124,7 +127,7 @@ pub fn sign_and_encrypt(
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
-    let (outer, entity) = split(message);
+    let (outer, entity) = split(message)?;
     let entity = signed(&entity, signer, now, options.boundary_prefix, rng)?;
     let entity = enveloped(&entity, recipients, now, rng)?;
     Ok(finish(&outer, &entity))

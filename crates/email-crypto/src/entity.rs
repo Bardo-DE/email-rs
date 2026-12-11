@@ -1,260 +1,251 @@
-//! MIME entities as bytes: where the header ends, what a field says, how a multipart splits.
+//! MIME entities as the caller's parser read them: what a part says it is, which bytes a signature
+//! covers, and the header fields of a message as they were written.
 //!
-//! A signature covers exact bytes, so this works on the bytes themselves rather than on a
-//! parsed tree that has already decoded, re-folded or normalized them away.
+//! A signature covers exact bytes, so everything that is signed, verified or put back together
+//! is a slice of the message as it came, never a re-folded or normalized copy. The structure
+//! comes from `mail-parser`: the caller parses a message once and hands over a
+//! [`MessageRef`](mail_parser::MessageRef), and the bytes a `multipart/signed` covers are
+//! [`MessagePart::raw`]: the part's headers and body without the line break before the next
+//! delimiter (RFC 1847 section 2.1, RFC 3156 section 5). New bytes, the decrypted plaintext and
+//! the content of a signed part, are read with the one [`parser`] this crate configures.
 
-use crate::{Error, Limit, Result};
-use email_headers::header::{field_name, field_value, fields, is_named, split_head};
+use crate::{Error, Format, Limit, Limits, Result};
+use mail_parser::{HeaderName, Headers, MessageParser, MessagePart, MessageRef, PartFlags};
 
 /// Deepest nesting walked when looking for a signed or encrypted part. Real mail nests a few
 /// levels; a message nested thousands deep is an attack on the stack, not a message.
 pub(crate) const MAX_DEPTH: usize = 16;
 
-/// How many parts a multipart is split into when the caller names no limit.
-const DEFAULT_MAX_PARTS: usize = 1000;
+/// How deep the [`parser`] opens containers: a few levels past [`MAX_DEPTH`], so that what is
+/// walked is never what the parser stopped at.
+const PARSE_DEPTH: usize = MAX_DEPTH + 4;
 
-/// One entity: its header block, and its body after the blank line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Entity<'a> {
-    /// The whole entity, header and body: the bytes a signature over it covers.
-    pub raw: &'a [u8],
-    pub head: &'a [u8],
-    pub body: &'a [u8],
-    /// The most children `children` gives, and the most it scans for: one more than this is how
-    /// a caller learns there were too many.
-    max_parts: usize,
-}
-
-impl<'a> Entity<'a> {
-    pub fn of(raw: &'a [u8]) -> Entity<'a> {
-        Entity::bounded(raw, DEFAULT_MAX_PARTS)
-    }
-
-    /// As [`Entity::of`], with at most `max_parts` children to any multipart.
-    pub fn bounded(raw: &'a [u8], max_parts: usize) -> Entity<'a> {
-        let (head, rest) = split_head(raw);
-        let body = rest
-            .strip_prefix(b"\r\n")
-            .or_else(|| rest.strip_prefix(b"\n"))
-            .unwrap_or(rest);
-        Entity {
-            raw,
-            head,
-            body,
-            max_parts,
-        }
-    }
-
-    /// The first field named `name`, unfolded and trimmed.
-    pub fn header(&self, name: &str) -> Option<String> {
-        fields(self.head)
-            .into_iter()
-            .find(|field| is_named(field, name))
-            .map(field_value)
-    }
-
-    pub fn content_type(&self) -> ContentType {
-        self.header("Content-Type")
-            .map(|text| ContentType::parse(&text))
-            .unwrap_or_else(ContentType::default_text)
-    }
-
-    /// The child entities, when this is a multipart with a boundary. Empty otherwise.
-    pub fn children(&self) -> Vec<Entity<'a>> {
-        let kind = self.content_type();
-        if !kind.mime.starts_with("multipart/") {
-            return Vec::new();
-        }
-        let Some(boundary) = kind.param("boundary") else {
-            return Vec::new();
-        };
-        parts(self.body, boundary, self.max_parts)
-            .into_iter()
-            .map(|part| Entity::bounded(part, self.max_parts))
-            .collect()
-    }
-
-    /// Refuse a message with more than `max_parts` parts in all, counting every multipart in it
-    /// down to [`MAX_DEPTH`].
-    pub fn check_parts(&self) -> Result<()> {
-        fn walk(entity: Entity<'_>, depth: usize, remaining: &mut usize) -> Result<()> {
-            if depth > MAX_DEPTH {
-                return Ok(());
-            }
-            for child in entity.children() {
-                if *remaining == 0 {
-                    return Err(Error::limit(Limit::Parts));
-                }
-                *remaining -= 1;
-                walk(child, depth + 1, remaining)?;
-            }
-            Ok(())
-        }
-        let mut remaining = self.max_parts;
-        walk(*self, 0, &mut remaining)
-    }
-}
-
-/// Whether a field describes the content rather than the message: `Content-*` and
-/// `MIME-Version`. These are what move into the signed or encrypted part.
-pub(crate) fn is_content_field(field: &[u8]) -> bool {
-    let name = field_name(field);
-    name.len() > 8
-        && name
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"content-"))
-        || name.eq_ignore_ascii_case(b"MIME-Version")
-}
-
-/// `Content-Type`, parsed: the media type lower-cased, and its parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ContentType {
-    pub mime: String,
-    params: Vec<(String, String)>,
-}
-
-impl ContentType {
-    /// RFC 2045 §5.2: no `Content-Type` means plain text.
-    fn default_text() -> ContentType {
-        ContentType {
-            mime: "text/plain".to_owned(),
-            params: Vec::new(),
-        }
-    }
-
-    pub fn parse(text: &str) -> ContentType {
-        let mut pieces = split_params(text).into_iter();
-        let mime = pieces
-            .next()
-            .map(|m| m.trim().to_ascii_lowercase())
-            .filter(|m| m.contains('/'))
-            .unwrap_or_else(|| "text/plain".to_owned());
-        let params = pieces
-            .filter_map(|piece| {
-                let (name, value) = piece.split_once('=')?;
-                Some((name.trim().to_ascii_lowercase(), unquote(value.trim())))
-            })
-            .collect();
-        ContentType { mime, params }
-    }
-
-    /// A parameter's value, by name without regard to case.
-    pub fn param(&self, name: &str) -> Option<&str> {
-        self.params
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// Whether this is `mime` with `protocol` naming `protocol`, both compared whole.
-    #[cfg(feature = "openpgp")]
-    pub fn is(&self, mime: &str, protocol: &str) -> bool {
-        self.mime == mime
-            && self
-                .param("protocol")
-                .is_some_and(|p| p.eq_ignore_ascii_case(protocol))
-    }
-}
-
-/// `a; b="c;d"; e` into `a`, `b="c;d"`, `e`: semicolons inside quotes do not split.
-fn split_params(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    for ch in text.chars() {
-        match ch {
-            _ if escaped => {
-                current.push(ch);
-                escaped = false;
-            }
-            '\\' if quoted => {
-                current.push(ch);
-                escaped = true;
-            }
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            ';' if !quoted => out.push(std::mem::take(&mut current)),
-            _ => current.push(ch),
-        }
-    }
-    out.push(current);
-    out
-}
-
-fn unquote(value: &str) -> String {
-    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-        return value.to_owned();
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped || ch != '\\' {
-            out.push(ch);
-            escaped = false;
-        } else {
-            escaped = true;
-        }
-    }
-    out
-}
-
-/// A multipart body's parts, exactly as they lie between its boundary lines (RFC 2046 §5.1.1),
-/// at most `max + 1` of them: scanning stops there, so a body of a million boundary lines costs
-/// no more than one of a thousand.
+/// The parser for bytes this crate reads itself: the decrypted plaintext, the content of a signed
+/// part, a message it was handed to seal. Bounded by `limits`: at most [`Limits::max_parts`]
+/// parts and a fixed depth, past which a part is flagged as cut short and refused by
+/// [`check_parts`].
 ///
-/// The line break before a boundary line belongs to the boundary, not to the part before it —
-/// which is what makes the bytes a signature covers well defined.
-pub(crate) fn parts<'a>(body: &'a [u8], boundary: &str, max: usize) -> Vec<&'a [u8]> {
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
-    let mut out = Vec::new();
-    // The start of the line after the last boundary line, while a part is open.
-    let mut open: Option<usize> = None;
-    let mut line_start = 0;
-    while line_start < body.len() {
-        let rest_of_body = body.get(line_start..).unwrap_or_default();
-        let line_end = rest_of_body
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(body.len(), |at| line_start + at + 1);
-        let line = body.get(line_start..line_end).unwrap_or_default();
-        if let Some(rest) = line.strip_prefix(delimiter) {
-            let rest = rest.trim_ascii_end();
-            let closing = rest == b"--";
-            // Transport padding is allowed after a boundary; anything else is a longer line
-            // that only begins like one.
-            if closing || rest.is_empty() {
-                if let Some(from) = open {
-                    let mut to = line_start;
-                    if to > from && body.get(to - 1) == Some(&b'\n') {
-                        to -= 1;
-                        if to > from && body.get(to - 1) == Some(&b'\r') {
-                            to -= 1;
-                        }
-                    }
-                    if let Some(part) = body.get(from..to.max(from)) {
-                        out.push(part);
-                    }
-                    if out.len() > max {
-                        return out;
-                    }
-                }
-                if closing {
-                    return out;
-                }
-                open = Some(line_end);
-            }
+/// The header forms are the parser's defaults and do not matter: this crate reads header fields
+/// as the bytes they were written in, and the fields it needs as text it parses itself.
+pub(crate) fn parser(limits: &Limits) -> MessageParser {
+    MessageParser::new()
+        .max_depth(PARSE_DEPTH)
+        .max_parts(limits.max_parts.saturating_add(2))
+}
+
+/// Refuse a message with more than [`Limits::max_parts`] parts in all, counting every multipart
+/// in it down to [`MAX_DEPTH`], or that its parser cut short at its own part or depth limit
+/// ([`PartFlags::LIMIT_REACHED`]): what was not parsed cannot be said not to hold a signature.
+///
+/// Parts below [`MAX_DEPTH`] are not looked into, here or by any reader in this crate.
+pub(crate) fn check_parts(message: MessageRef<'_>, limits: &Limits) -> Result<()> {
+    fn walk(part: MessagePart<'_>, depth: usize, remaining: &mut usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Ok(());
         }
-        line_start = line_end;
+        if part.flags().contains(PartFlags::LIMIT_REACHED) {
+            return Err(Error::limit(Limit::Parts));
+        }
+        for child in part.children() {
+            if *remaining == 0 {
+                return Err(Error::limit(Limit::Parts));
+            }
+            *remaining -= 1;
+            walk(child, depth + 1, remaining)?;
+        }
+        Ok(())
     }
-    // No closing boundary: a truncated message. The last part runs to the end.
-    if let Some(part) = open.and_then(|from| body.get(from..)) {
-        out.push(part);
+    let mut remaining = limits.max_parts;
+    walk(message.root_part(), 0, &mut remaining)
+}
+
+/// Whether the part's media type is `kind/subtype`, compared whole and without regard to case. A
+/// part with no usable `Content-Type` is `text/plain` (RFC 2045 section 5.2).
+pub(crate) fn is_type(part: MessagePart<'_>, kind: &str, subtype: &str) -> bool {
+    match part.content_type() {
+        Some(_) => part.is_content_type(kind, subtype),
+        None => kind == "text" && subtype == "plain",
     }
-    out
+}
+
+/// Whether the part's `protocol` parameter names `protocol`, compared whole and without regard
+/// to case.
+pub(crate) fn has_protocol(part: MessagePart<'_>, protocol: &str) -> bool {
+    part.content_type()
+        .and_then(|kind| kind.attribute("protocol"))
+        .is_some_and(|found| found.eq_ignore_ascii_case(protocol))
+}
+
+/// Refuse a part that more than one reader could read differently: `part`, or either of its first
+/// two children (a `multipart/signed`'s content and signature, a `multipart/encrypted`'s version
+/// and payload), with more than one `Content-Type` or more than one `Content-Transfer-Encoding`
+/// field. `mail-parser` takes the last of them, other readers the first, and a forger chooses
+/// which one the signature or the decryption is judged by and which one the reader sees.
+pub(crate) fn check_unambiguous(part: MessagePart<'_>, format: Format) -> Result<()> {
+    let single = |part: MessagePart<'_>| {
+        let headers = part.headers();
+        headers.all(HeaderName::ContentType).count() <= 1
+            && headers.all(HeaderName::ContentTransferEncoding).count() <= 1
+    };
+    if single(part) && part.children().take(2).all(single) {
+        Ok(())
+    } else {
+        Err(Error::malformed(
+            format,
+            "a part with more than one Content-Type or Content-Transfer-Encoding field",
+        ))
+    }
+}
+
+/// The two parts of a `multipart/signed` — what is signed, and the signature — when it has them.
+///
+/// A multipart whose delimiter, or one of those two parts' ends, was only found in the middle of
+/// a line ([`PartFlags::FALLBACK_DELIMITER`]) is not split: a signature is checked over the
+/// parts as a strict reader of RFC 2046 finds them, never over a guess at where they end.
+pub(crate) fn signed_pair(part: MessagePart<'_>) -> Option<(MessagePart<'_>, MessagePart<'_>)> {
+    let strict = |part: &MessagePart<'_>| !part.flags().intersects(PartFlags::FALLBACK_DELIMITER);
+    if !part.is_multipart() || !strict(&part) {
+        return None;
+    }
+    let mut children = part.children();
+    let signed = children.next()?;
+    let signature = children.next()?;
+    (strict(&signed) && strict(&signature)).then_some((signed, signature))
+}
+
+/// One header field as written: its name, and every byte of it with its continuation lines and
+/// line ending, so that the fields of a block put side by side give the block back.
+#[derive(Debug, Clone)]
+pub(crate) struct Field<'a> {
+    /// The whole field.
+    pub bytes: &'a [u8],
+    name: String,
+    /// Where the value starts in `bytes`: the byte after the colon.
+    value_at: usize,
+}
+
+impl Field<'_> {
+    /// Whether the field is named `name`, compared whole and without regard to case.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// The field's name as it was written, without the space some senders put before the colon.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the field describes the content rather than the message: `Content-*` and
+    /// `MIME-Version`. These are what move into the signed or encrypted part.
+    pub fn is_content(&self) -> bool {
+        let name = self.name.as_bytes();
+        name.len() > 8
+            && name
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"content-"))
+            || self.is_named("MIME-Version")
+    }
+
+    /// The value, continuation lines joined and trimmed; bytes that are not UTF-8 are replaced.
+    pub fn value(&self) -> String {
+        unfolded(self.bytes.get(self.value_at..).unwrap_or_default())
+    }
+}
+
+/// A field's raw value (`mail_parser::Header::raw_value`), line breaks taken out, trimmed; bytes
+/// that are not UTF-8 are replaced.
+pub(crate) fn unfolded(raw_value: &[u8]) -> String {
+    let joined: Vec<u8> = raw_value
+        .iter()
+        .copied()
+        .filter(|&b| b != b'\r' && b != b'\n')
+        .collect();
+    String::from_utf8_lossy(&joined).trim().to_owned()
+}
+
+/// The fields of `headers`, each with its bytes cut from `source`, the buffer their offsets refer
+/// to ([`MessageRef::source_bytes`]).
+fn fields<'a>(headers: Headers<'_>, source: &'a [u8]) -> Vec<Field<'a>> {
+    headers
+        .iter()
+        .filter_map(|header| {
+            let start = usize::try_from(header.offset_field()).ok()?;
+            let end = usize::try_from(header.offset_end()).ok()?;
+            let value_at = usize::try_from(header.offset_start()).ok()?;
+            Some(Field {
+                bytes: source.get(start..end)?,
+                name: header.raw_name().to_owned(),
+                value_at: value_at.saturating_sub(start),
+            })
+        })
+        .collect()
+}
+
+/// The header fields of a message the caller parsed, as written.
+pub(crate) fn fields_of(message: MessageRef<'_>) -> Vec<Field<'_>> {
+    fields(message.headers(), message.source_bytes())
+}
+
+/// One entity of new bytes: its header fields, and its body after the blank line.
+#[derive(Debug, Clone)]
+pub(crate) struct Entity<'a> {
+    pub fields: Vec<Field<'a>>,
+    pub body: &'a [u8],
+    /// Whether some bytes of the header block belong to no field: a line the parser does not take
+    /// as a header field, which `fields` and `body` leave out.
+    pub unread: bool,
+}
+
+/// `bytes` split into header fields and body, read with the crate's [`parser`]. Bytes with no
+/// header block at all have no fields and no body, and are [`Entity::unread`] unless empty. A
+/// header block with no blank line after it is all fields, with an empty body.
+pub(crate) fn entity<'a>(bytes: &'a [u8], limits: &Limits) -> Entity<'a> {
+    let Some(parsed) = parser(limits).parse_headers(bytes) else {
+        return Entity {
+            fields: Vec::new(),
+            body: &[],
+            unread: !bytes.is_empty(),
+        };
+    };
+    let root = parsed.root();
+    let part = root.root_part();
+    let body_at = usize::try_from(part.offset_body()).unwrap_or(bytes.len());
+    let fields = fields(root.headers(), bytes);
+    // The block is the fields one after the other, then the blank line, then the body.
+    let mut cursor = 0;
+    let mut contiguous = true;
+    for header in root.headers() {
+        let start = usize::try_from(header.offset_field()).ok();
+        let end = usize::try_from(header.offset_end()).ok();
+        match (start, end) {
+            (Some(start), Some(end)) if start == cursor => cursor = end,
+            _ => contiguous = false,
+        }
+    }
+    let blank = if part.flags().contains(PartFlags::NO_BLANK_LINE) {
+        0
+    } else if bytes
+        .get(..body_at)
+        .is_some_and(|head| head.ends_with(b"\r\n"))
+    {
+        2
+    } else {
+        1
+    };
+    Entity {
+        fields,
+        body: bytes.get(body_at..).unwrap_or_default(),
+        unread: !contiguous || cursor + blank != body_at,
+    }
+}
+
+/// The bytes of `fields`, one after the other.
+pub(crate) fn concat(fields: &[Field<'_>]) -> Vec<u8> {
+    fields
+        .iter()
+        .flat_map(|field| field.bytes)
+        .copied()
+        .collect()
 }
 
 /// The message to show, and the header fields its content carried itself.
@@ -264,54 +255,56 @@ pub(crate) struct Shown {
     pub protected: Vec<(String, String)>,
 }
 
-/// The message to show: the outer header's own fields, then the content `entity` under them.
+/// The message to show: the `outer` message's own header fields, then the `content` entity under
+/// them.
 ///
 /// A field the content entity carries (a protected header) replaces the outer one of the same
-/// name only when `authenticated` — a good signature covers `entity` — or when it is `Subject`,
+/// name only when `authenticated` — a good signature covers `content` — or when it is `Subject`,
 /// which names nobody and is what the outer header hides on purpose. Without a signature the
 /// encryptor could be anyone holding the recipient's public key, so an inner `From`, `To` or
 /// `Reply-To` is only reported in [`Shown::protected`] and the outer ones stay. `Content-*` and
 /// `MIME-Version` always come from the entity: they describe it. `Autocrypt-Gossip` is for the
 /// program, not the reader, and is left out of both.
-pub(crate) fn shown(outer_head: &[u8], entity: &[u8], authenticated: bool) -> Shown {
-    let inner = Entity::of(entity);
-    let inner_fields: Vec<&[u8]> = fields(inner.head)
-        .into_iter()
-        .filter(|field| !is_named(field, "Autocrypt-Gossip"))
+pub(crate) fn shown(
+    outer: MessageRef<'_>,
+    content: &[u8],
+    authenticated: bool,
+    limits: &Limits,
+) -> Shown {
+    let inner = entity(content, limits);
+    let inner_fields: Vec<&Field<'_>> = inner
+        .fields
+        .iter()
+        .filter(|field| !field.is_named("Autocrypt-Gossip"))
         .collect();
     let replaces =
-        |field: &[u8]| is_content_field(field) || authenticated || is_named(field, "Subject");
-    let carried: Vec<&[u8]> = inner_fields
+        |field: &Field<'_>| field.is_content() || authenticated || field.is_named("Subject");
+    let carried: Vec<&str> = inner_fields
         .iter()
         .copied()
         .filter(|&field| replaces(field))
-        .map(field_name)
+        .map(Field::name)
         .collect();
-    let mut out = Vec::with_capacity(outer_head.len() + entity.len() + 32);
-    for field in fields(outer_head) {
-        let name = field_name(field);
-        if is_content_field(field) || carried.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+    let outer_fields = fields_of(outer);
+    let mut out = Vec::with_capacity(outer.raw().len() + content.len() + 32);
+    for field in &outer_fields {
+        if field.is_content() || carried.iter().any(|c| c.eq_ignore_ascii_case(field.name())) {
             continue;
         }
-        out.extend_from_slice(field);
+        out.extend_from_slice(field.bytes);
     }
     out.extend_from_slice(b"MIME-Version: 1.0\r\n");
     for &field in &inner_fields {
         if replaces(field) {
-            out.extend_from_slice(field);
+            out.extend_from_slice(field.bytes);
         }
     }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(inner.body);
     let protected = inner_fields
         .iter()
-        .filter(|&&field| !is_content_field(field))
-        .map(|&field| {
-            (
-                String::from_utf8_lossy(field_name(field)).into_owned(),
-                field_value(field),
-            )
-        })
+        .filter(|field| !field.is_content())
+        .map(|field| (field.name().to_owned(), field.value()))
         .collect();
     Shown {
         message: out,
@@ -337,40 +330,155 @@ pub(crate) fn crlf(bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// A `multipart/signed` message, `boundary=b`, around `body`.
+    fn signed_around(body: &str, eol: &str) -> Vec<u8> {
+        format!(
+            "Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"{eol}{eol}{body}"
+        )
+        .into_bytes()
+    }
+
+    /// The two parts of the signed multipart in `raw`, as the verifier is handed them.
+    fn pair(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let parsed = parser(&Limits::default()).parse(raw).unwrap();
+        let (signed, signature) = signed_pair(parsed.root().root_part()).unwrap();
+        (signed.raw().to_vec(), signature.raw().to_vec())
+    }
+
     #[test]
-    fn a_multipart_splits_at_its_boundaries_and_the_break_before_one_is_the_boundarys() {
-        let body = b"preamble\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b \r\n\r\ntwo\r\n\r\n--b--\r\nepilogue\r\n";
-        let got = parts(body, "b", 100);
+    fn the_bytes_a_signature_covers_stop_before_the_break_that_belongs_to_the_boundary() {
+        // With a preamble before the first boundary and an epilogue after the last, CRLF.
+        let crlf_body = "preamble\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\ntwo\r\n\
+                         --b\r\nContent-Type: application/pgp-signature\r\n\r\nSIG\r\n--b--\r\nepilogue\r\n";
+        let (signed, signature) = pair(&signed_around(crlf_body, "\r\n"));
+        assert_eq!(signed, b"Content-Type: text/plain\r\n\r\none\r\ntwo");
         assert_eq!(
-            got,
-            vec![
-                &b"Content-Type: text/plain\r\n\r\none"[..],
-                &b"\r\ntwo\r\n"[..]
-            ]
+            signature,
+            b"Content-Type: application/pgp-signature\r\n\r\nSIG"
         );
+        // The same with bare line feeds: the break stripped is the one the message used.
+        let lf_body = crlf_body.replace("\r\n", "\n");
+        let (signed, signature) = pair(&signed_around(&lf_body, "\n"));
+        assert_eq!(signed, b"Content-Type: text/plain\n\none\ntwo");
+        assert_eq!(signature, b"Content-Type: application/pgp-signature\n\nSIG");
+    }
+
+    #[test]
+    fn only_one_line_break_before_a_boundary_is_the_boundarys() {
+        // The old splitter's own fixture: a boundary line with transport padding, a part that
+        // starts with the blank line (no header fields), and a blank line before the close.
+        let body = "preamble\r\n--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b \r\n\r\ntwo\r\n\r\n--b--\r\nepilogue\r\n";
+        let (signed, signature) = pair(&signed_around(body, "\r\n"));
+        assert_eq!(signed, b"Content-Type: text/plain\r\n\r\none");
+        assert_eq!(signature, b"\r\ntwo\r\n");
     }
 
     #[test]
     fn a_line_that_only_begins_like_a_boundary_is_content() {
-        let body = b"--b\r\nx\r\n--bb\r\ny\r\n--b--\r\n";
-        assert_eq!(parts(body, "b", 100), vec![&b"x\r\n--bb\r\ny"[..]]);
+        let body = "--b\r\nX: 1\r\n\r\nx\r\n--bb\r\ny\r\n--b\r\nX: 2\r\n\r\nz\r\n--b--\r\n";
+        let (signed, signature) = pair(&signed_around(body, "\r\n"));
+        assert_eq!(signed, b"X: 1\r\n\r\nx\r\n--bb\r\ny");
+        assert_eq!(signature, b"X: 2\r\n\r\nz");
     }
 
     #[test]
-    fn content_type_parameters_are_read_with_quotes_and_case() {
-        let kind = ContentType::parse(
-            "Multipart/Signed; micalg=pgp-sha256;\r\n PROTOCOL=\"application/pgp-signature\"; boundary=\"a;b\"",
+    fn a_media_type_and_its_parameters_are_read_with_quotes_and_case() {
+        let raw = b"Content-Type: Multipart/Signed; micalg=pgp-sha256;\r\n PROTOCOL=\"application/pgp-signature\"; boundary=\"a;b\"\r\n\r\n--a;b--\r\n";
+        let parsed = parser(&Limits::default()).parse(raw).unwrap();
+        let part = parsed.root().root_part();
+        assert!(is_type(part, "multipart", "signed"));
+        assert!(has_protocol(part, "Application/PGP-Signature"));
+        assert!(!has_protocol(part, "application/pkcs7-signature"));
+        assert_eq!(
+            part.content_type()
+                .and_then(|kind| kind.attribute("boundary")),
+            Some("a;b")
         );
-        assert_eq!(kind.mime, "multipart/signed");
-        assert_eq!(kind.param("protocol"), Some("application/pgp-signature"));
-        assert_eq!(kind.param("boundary"), Some("a;b"));
     }
 
     #[test]
-    fn scanning_stops_one_part_past_the_limit() {
-        let body = "--b\r\nx\r\n".repeat(50) + "--b--\r\n";
-        assert_eq!(parts(body.as_bytes(), "b", 3).len(), 4);
-        assert_eq!(parts(body.as_bytes(), "b", 100).len(), 50);
+    fn a_part_with_no_media_type_is_plain_text() {
+        let parsed = parser(&Limits::default())
+            .parse(b"Subject: x\r\n\r\nbody")
+            .unwrap();
+        let part = parsed.root().root_part();
+        assert!(is_type(part, "text", "plain"));
+        assert!(!is_type(part, "text", "html"));
+    }
+
+    #[test]
+    fn counting_stops_one_part_past_the_limit() {
+        let body = "--b\r\nX: 1\r\n\r\nx\r\n".repeat(50) + "--b--\r\n";
+        let raw = signed_around(&body, "\r\n");
+        let parsed = parser(&Limits::default()).parse(&raw).unwrap();
+        let at =
+            |parts: usize| check_parts(parsed.root(), &Limits::default().with_max_parts(parts));
+        assert!(at(50).is_ok());
+        assert_eq!(
+            at(49).unwrap_err().kind(),
+            crate::ErrorKind::LimitExceeded(Limit::Parts)
+        );
+    }
+
+    #[test]
+    fn a_parser_that_stopped_at_its_own_limit_is_refused() {
+        let body = "--b\r\nX: 1\r\n\r\nx\r\n".repeat(50) + "--b--\r\n";
+        let raw = signed_around(&body, "\r\n");
+        let cut = MessageParser::new().max_parts(10).parse(&raw).unwrap();
+        assert!(check_parts(cut.root(), &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn fields_are_cut_whole_from_the_message() {
+        let raw = b"A: 1\r\nSubject : two\r\n  folded\r\n\tand more\r\nX-Last: end\r\n\r\nbody\r\n";
+        let split = entity(raw, &Limits::default());
+        let names: Vec<&str> = split.fields.iter().map(Field::name).collect();
+        assert_eq!(names, ["A", "Subject", "X-Last"]);
+        assert_eq!(
+            concat(&split.fields),
+            b"A: 1\r\nSubject : two\r\n  folded\r\n\tand more\r\nX-Last: end\r\n"
+        );
+        assert_eq!(split.fields[1].value(), "two  folded\tand more");
+        assert_eq!(split.body, b"body\r\n");
+    }
+
+    #[test]
+    fn content_fields_are_the_content_and_mime_version() {
+        let raw = b"Content-Type: text/plain\r\nmime-version: 1.0\r\nContent-Language: en\r\nSubject: s\r\n\r\n";
+        let split = entity(raw, &Limits::default());
+        let content: Vec<bool> = split.fields.iter().map(Field::is_content).collect();
+        assert_eq!(content, [true, true, true, false]);
+    }
+
+    fn decoded_body(raw: &[u8]) -> Vec<u8> {
+        parser(&Limits::default())
+            .parse(raw)
+            .unwrap()
+            .root()
+            .root_part()
+            .decoded()
+            .into_owned()
+    }
+
+    #[test]
+    fn a_latin_1_text_part_keeps_its_bytes() {
+        // "café" in Latin-1 is 63 61 66 E9; neither encoding may turn the E9 into UTF-8.
+        let qp = b"Content-Type: text/plain; charset=iso-8859-1\r\n\
+                   Content-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =\r\nau lait\r\n";
+        assert_eq!(decoded_body(qp), b"caf\xE9 au lait\r\n");
+        let b64 = b"Content-Type: text/plain; charset=iso-8859-1\r\n\
+                    Content-Transfer-Encoding: Base64 (a comment)\r\n\r\nY2Fm6Q==\r\n";
+        assert_eq!(decoded_body(b64), b"caf\xE9");
+        let raw = b"Content-Type: text/plain; charset=iso-8859-1\r\n\
+                    Content-Transfer-Encoding: 8bit\r\n\r\ncaf\xE9\r\n";
+        assert_eq!(decoded_body(raw), b"caf\xE9\r\n");
+    }
+
+    #[test]
+    fn no_encoding_and_an_unknown_one_leave_the_body_alone() {
+        assert_eq!(decoded_body(b"Subject: x\r\n\r\na=3Db\r\n"), b"a=3Db\r\n");
+        let unknown = b"Content-Transfer-Encoding: x-uuencode\r\n\r\nabc\r\n";
+        assert_eq!(decoded_body(unknown), b"abc\r\n");
     }
 
     #[test]

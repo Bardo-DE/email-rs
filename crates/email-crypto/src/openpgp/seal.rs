@@ -16,10 +16,9 @@ use super::autocrypt::Header;
 use super::keys::{PublicKey, timestamp};
 use super::rpgp::pgp_error;
 use super::standing;
-use crate::entity::{Entity, crlf, is_content_field};
+use crate::entity::{Field, concat, crlf, entity};
 use crate::time::unix_secs;
-use crate::{Error, ErrorKind, Recipient, Result, Rng};
-use email_headers::header::{field_name, fields};
+use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
 use pgp::composed::{
     ArmorOptions, DetachedSignature, MessageBuilder, SignedPublicKey, SignedPublicSubKey,
     SignedSecretKey, SubpacketConfig,
@@ -97,25 +96,34 @@ impl<'a> Options<'a> {
 
 /// A whole message split for sealing: the fields that stay outside, the content fields, the body.
 struct Split<'a> {
-    outer: Vec<&'a [u8]>,
-    content: Vec<&'a [u8]>,
+    outer: Vec<Field<'a>>,
+    content: Vec<Field<'a>>,
     body: &'a [u8],
 }
 
-fn split(frozen: &[u8]) -> Split<'_> {
-    let message = Entity::of(frozen);
-    let (outer, content): (Vec<&[u8]>, Vec<&[u8]>) = fields(message.head)
-        .into_iter()
-        .partition(|field| !is_content_field(field));
+/// `frozen` read with the crate's parser, which finds where each header field starts and ends;
+/// the fields themselves are cut from `frozen` as they were written.
+///
+/// Fails when a line of the header block is not a header field the parser reads: sealing would
+/// leave it out of the message, and it is the caller's own message.
+fn split(frozen: &[u8]) -> Result<Split<'_>> {
+    let message = entity(frozen, &Limits::default());
+    if message.unread {
+        return Err(Error::openpgp(
+            "the message has a header line that is not a header field",
+        ));
+    }
+    let (content, outer): (Vec<Field<'_>>, Vec<Field<'_>>) =
+        message.fields.into_iter().partition(Field::is_content);
     let content = content
         .into_iter()
-        .filter(|field| !field_name(field).eq_ignore_ascii_case(b"MIME-Version"))
+        .filter(|field| !field.is_named("MIME-Version"))
         .collect();
-    Split {
+    Ok(Split {
         outer,
         content,
         body: message.body,
-    }
+    })
 }
 
 /// `message` — a whole message as a message builder writes it — as PGP/MIME `multipart/signed`
@@ -127,11 +135,11 @@ pub fn sign(
     options: &Options<'_>,
     rng: &mut impl Rng,
 ) -> Result<Vec<u8>> {
-    let parts = split(message);
+    let parts = split(message)?;
     let boundary = boundary(options.boundary_prefix, rng);
     let entity = crlf(
         &[
-            parts.content.concat(),
+            concat(&parts.content),
             b"\r\n".to_vec(),
             parts.body.to_vec(),
         ]
@@ -181,7 +189,7 @@ fn seal(
     if recipients.is_empty() {
         return Err(Error::new(ErrorKind::NoRecipients));
     }
-    let parts = split(message);
+    let parts = split(message)?;
     let boundary = boundary(options.boundary_prefix, rng);
     let inner = protected(
         &parts.outer,
@@ -211,8 +219,8 @@ fn boundary(prefix: &str, rng: &mut impl Rng) -> String {
 }
 
 /// The multipart/signed message: the outer fields, the entity as it was signed, the signature.
-fn signed(outer: &[&[u8]], entity: &[u8], signature: &str, boundary: &str) -> Vec<u8> {
-    let mut out = outer.concat();
+fn signed(outer: &[Field<'_>], entity: &[u8], signature: &str, boundary: &str) -> Vec<u8> {
+    let mut out = concat(outer);
     out.extend_from_slice(
         format!(
             "MIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=pgp-sha256;\r\n \
@@ -237,13 +245,13 @@ fn signed(outer: &[&[u8]], entity: &[u8], signature: &str, boundary: &str) -> Ve
 
 /// The multipart/encrypted message: the outer fields — with the subject hidden when
 /// `hides_subject`, because it travels inside — the version part, the OpenPGP message.
-fn encrypted(outer: &[&[u8]], armored: &str, boundary: &str, hides_subject: bool) -> Vec<u8> {
+fn encrypted(outer: &[Field<'_>], armored: &str, boundary: &str, hides_subject: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for field in outer {
-        if hides_subject && field_name(field).eq_ignore_ascii_case(b"Subject") {
+        if hides_subject && field.is_named("Subject") {
             out.extend_from_slice(b"Subject: ...\r\n");
         } else {
-            out.extend_from_slice(field);
+            out.extend_from_slice(field.bytes);
         }
     }
     out.extend_from_slice(
@@ -267,19 +275,16 @@ fn encrypted(outer: &[&[u8]], armored: &str, boundary: &str, hides_subject: bool
 /// The entity that is encrypted: protected copies of the message's own fields, gossip, then
 /// the content with `protected-headers="v1"` on its type.
 fn protected(
-    outer: &[&[u8]],
-    content: &[&[u8]],
+    outer: &[Field<'_>],
+    content: &[Field<'_>],
     body: &[u8],
     gossip: &[Header],
     protected_headers: &[&str],
 ) -> Result<Vec<u8>> {
     let mut inner = Vec::new();
     for field in outer {
-        if protected_headers
-            .iter()
-            .any(|name| field_name(field).eq_ignore_ascii_case(name.as_bytes()))
-        {
-            inner.extend_from_slice(field);
+        if protected_headers.iter().any(|name| field.is_named(name)) {
+            inner.extend_from_slice(field.bytes);
         }
     }
     for header in gossip {
@@ -287,16 +292,17 @@ fn protected(
     }
     let mut typed = false;
     for field in content {
-        if field_name(field).eq_ignore_ascii_case(b"Content-Type") {
+        if field.is_named("Content-Type") {
             let bare = field
+                .bytes
                 .strip_suffix(b"\r\n")
-                .or_else(|| field.strip_suffix(b"\n"))
-                .unwrap_or(field);
+                .or_else(|| field.bytes.strip_suffix(b"\n"))
+                .unwrap_or(field.bytes);
             inner.extend_from_slice(bare);
             inner.extend_from_slice(b"; protected-headers=\"v1\"\r\n");
             typed = true;
         } else {
-            inner.extend_from_slice(field);
+            inner.extend_from_slice(field.bytes);
         }
     }
     if !typed {

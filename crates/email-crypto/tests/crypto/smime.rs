@@ -2,6 +2,7 @@
 //! hand the way other programs write them — BER, opaque signed-data, triple DES, AES-GCM, SHA-1 —
 //! against a throwaway certificate authority made in `email_crypto::testing::smime`.
 
+use crate::read;
 use cms::content_info::{CmsVersion, ContentInfo};
 use cms::enveloped_data::{
     EncryptedContentInfo, EnvelopedData, KeyTransRecipientInfo, RecipientIdentifier, RecipientInfo,
@@ -38,7 +39,7 @@ fn anchors() -> Vec<Certificate> {
 
 /// Keys for opening as `me`, trusting the test root and holding no other certificates.
 fn opened_by(raw: &[u8], me: &[Identity], anchors: &[Certificate]) -> smime::Opened {
-    smime::open(raw, &Keys::new(me, &[], anchors, now())).expect("an S/MIME message")
+    read::open_smime(raw, &Keys::new(me, &[], anchors, now())).expect("an S/MIME message")
 }
 
 /// What a test asks of the three sending functions.
@@ -246,7 +247,7 @@ fn an_encrypted_message_opens_for_each_recipient_and_for_the_sender() {
         assert_eq!(opened.verification, Verification::NoSignature);
         assert_eq!(text_of(&opened), "Meet at noon.  \nBring the map. \n");
     }
-    let named = smime::recipients(&raw).unwrap();
+    let named = read::smime_recipients(&raw).unwrap();
     assert_eq!(named.len(), 2);
     assert!(named.iter().any(|id| id.identifies(&bob().cert().clone())));
     assert!(
@@ -254,7 +255,7 @@ fn an_encrypted_message_opens_for_each_recipient_and_for_the_sender() {
             .iter()
             .any(|id| id.identifies(&alice().cert().clone()))
     );
-    assert!(smime::recipients(&message(ALICE, BOB, DATE)).is_none());
+    assert!(read::smime_recipients(&message(ALICE, BOB, DATE)).is_none());
 }
 
 #[test]
@@ -321,7 +322,7 @@ fn an_enveloped_message_written_as_streaming_ber_opens() {
         "{:?}",
         opened.verification
     );
-    assert_eq!(smime::recipients(&raw).unwrap().len(), 1);
+    assert_eq!(read::smime_recipients(&raw).unwrap().len(), 1);
 }
 
 /// SignedData over `content` by `signer`, encapsulating the content when `encapsulate` says, with
@@ -466,7 +467,7 @@ fn weak_sha1(opened: &smime::Opened) -> bool {
 fn sha1_is_refused_by_the_callers_clock_not_the_signing_time_the_signer_states() {
     let anchors = anchors();
     let open = |der: &[u8], allow: bool| {
-        smime::open(
+        read::open_smime(
             &pkcs7_message(&head(), "signed-data", der),
             &Keys::new(&[], &[], &anchors, now()).with_allow_deprecated(allow),
         )
@@ -537,7 +538,7 @@ fn a_signer_neither_carried_nor_held_is_unknown() {
         }
     );
     // Held from an earlier message, it is found.
-    let held = smime::open(
+    let held = read::open_smime(
         &raw,
         &Keys::new(
             &[],
@@ -672,7 +673,7 @@ fn triple_des_is_refused_by_the_callers_clock_not_the_date_the_sender_writes() {
 
     // A caller opening an archive says so.
     let identities = [bob()];
-    let opened = smime::open(
+    let opened = read::open_smime(
         &raw,
         &Keys::new(&identities, &[], &[], now()).with_allow_deprecated(true),
     )
@@ -756,7 +757,7 @@ fn auth_enveloped_aes_gcm_opens_and_a_tampered_one_does_not() {
     let opened = opened_by(&raw, &[bob()], &[]);
     assert_eq!(opened.encryption, Encryption::DecryptedAuthenticated);
     assert_eq!(text_of(&opened), "Inside the envelope.\n");
-    assert_eq!(smime::recipients(&raw).unwrap().len(), 1);
+    assert_eq!(read::smime_recipients(&raw).unwrap().len(), 1);
 
     let raw = pkcs7_message(
         &head(),
@@ -817,5 +818,7 @@ fn certificates_read_from_pem_and_der_alike() {
 
 #[test]
 fn a_plain_message_carries_no_smime() {
-    assert!(smime::open(&message(ALICE, BOB, DATE), &Keys::new(&[], &[], &[], now())).is_none());
+    assert!(
+        read::open_smime(&message(ALICE, BOB, DATE), &Keys::new(&[], &[], &[], now())).is_none()
+    );
 }

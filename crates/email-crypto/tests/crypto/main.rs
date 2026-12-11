@@ -9,4 +9,5 @@ mod openpgp;
 mod read;
 mod smime;
 mod smime_openssl;
+mod structure;
 mod vmc;

@@ -3,9 +3,11 @@ use crate::{Error, Limit, Result};
 /// How much of an untrusted input this crate reads before refusing it.
 ///
 /// The defaults are generous for real mail and cheap to hold against a hostile sender. The
-/// functions that take no `Limits` use [`Limits::default`]; those named `*_with` take one. The
-/// type is `#[non_exhaustive]`, so a program builds one from [`Limits::default`] with the
-/// `with_*` methods.
+/// functions that read a message, [`openpgp::open`](crate::openpgp::open) and
+/// [`smime::open`](crate::smime::open) among them, take one; the key and certificate readers that
+/// take none use [`Limits::default`], and those named `*_with` take one. The type is
+/// `#[non_exhaustive]`, so a program builds one from [`Limits::default`] with the `with_*`
+/// methods.
 ///
 /// Nesting depth is not here: it is fixed (MIME 16 levels, BER 48, certificate chains 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

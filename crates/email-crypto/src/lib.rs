@@ -39,15 +39,17 @@ pub mod testing;
 mod text;
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 mod time;
-#[cfg(any(feature = "openpgp", feature = "smime"))]
-mod transfer;
 #[cfg(feature = "vmc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vmc")))]
 pub mod vmc;
 
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 pub use common::Rng;
+// The messages [`openpgp::open`], [`smime::open`] and the Autocrypt reader take are `mail-parser`
+// views, so a program names the version this crate was built against through here.
 pub use coverage::Coverage;
 pub use error::{Error, ErrorKind, Format, Limit, Recipient, Result};
 pub use limits::Limits;
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+pub use mail_parser;
 pub use passphrase::Passphrase;

@@ -5,17 +5,20 @@ Certificate check behind BIMI logos, for email. Sans-I/O: bytes in, values out. 
 opens a socket, reads a file or asks the clock; the random number generator and every instant
 (a `std::time::SystemTime`) are arguments.
 
-A message is built and parsed with the mail library of your choice (it reads and writes the
-header block through [`email-headers`](https://crates.io/crates/email-headers)); this
-crate signs, encrypts, verifies and opens the bytes it made, as PGP/MIME or as S/MIME. It reports
-facts (a good signature names its signer; every verdict and reason is a typed value that also
-prints as plain words); whom to trust, where a key came from and what to do
-about a failure are the caller's.
+A message is built with the mail library of your choice, and this crate signs and encrypts the
+bytes it built, as PGP/MIME or as S/MIME. A message that arrived is parsed once, by you, with
+[`mail-parser`](https://crates.io/crates/mail-parser) (re-exported as `email_crypto::mail_parser`),
+and `open` and `recipients` read the `MessageRef` of that parse: its parts, and the exact bytes a
+signature covers, are the ones your own view of the message shows. It reports facts (a good
+signature names its signer; every verdict and reason is a typed value that also prints as plain
+words); whom to trust, where a key came from and what to do about a failure are the caller's.
 
 ```rust
 # #[cfg(feature = "openpgp")]
 # fn main() -> email_crypto::Result<()> {
+use email_crypto::mail_parser::MessageParser;
 use email_crypto::openpgp::{self, Keys, Options, Unlocking, Verification};
+use email_crypto::Limits;
 use rand::rngs::OsRng;
 use std::time::SystemTime;
 
@@ -29,7 +32,8 @@ let signer = Unlocking::new(key.clone(), "");
 let signed = openpgp::sign(message, &signer, now, &Options::default(), &mut OsRng)?;
 
 let keys = Keys::new(vec![key.public()], vec![], now);
-let opened = openpgp::open(&signed, &keys).expect("a PGP/MIME message");
+let parsed = MessageParser::new().parse(&signed).expect("a message");
+let opened = openpgp::open(parsed.root(), &keys, &Limits::default())?.expect("a PGP/MIME message");
 assert!(matches!(opened.verification, Verification::Good { .. }));
 assert!(opened.verification.to_string().starts_with("good signature from key"));
 # Ok(())
@@ -58,7 +62,7 @@ uses. With none on, the plain types a program keeps are still there: `openpgp::F
 
 Every parser takes bytes a stranger may have sent. Sizes, part counts, key and certificate
 counts, RSA modulus sizes and PKCS#12 key-derivation work are bounded by [`Limits`], whose
-defaults suit real mail; the `*_with` functions take another. That includes the size of what a
+defaults suit real mail, and `open` and `recipients` take the ones to use. That includes the size of what a
 message decrypts to (`max_output`, so a small ciphertext of compressible content cannot fill
 memory) and the number of elements in BER (`max_nodes`). PKCS#12 key-derivation work is counted
 over the whole file. Nesting depth is fixed. No parser panics: a failure is an [`Error`] whose

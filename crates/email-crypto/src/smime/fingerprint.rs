@@ -29,15 +29,24 @@ impl AsRef<[u8]> for Fingerprint {
     }
 }
 
+impl TryFrom<&[u8]> for Fingerprint {
+    type Error = Error;
+
+    /// From raw bytes: exactly 32.
+    fn try_from(bytes: &[u8]) -> Result<Fingerprint> {
+        <[u8; 32]>::try_from(bytes)
+            .map(Fingerprint)
+            .map_err(|_| Error::smime("a certificate fingerprint is 32 bytes"))
+    }
+}
+
 impl FromStr for Fingerprint {
     type Err = Error;
 
     /// From 64 hex digits, in either case.
     fn from_str(text: &str) -> Result<Fingerprint> {
         let bytes = hex::decode(text).map_err(|e| Error::smime(e.to_string()))?;
-        <[u8; 32]>::try_from(bytes.as_slice())
-            .map(Fingerprint)
-            .map_err(|_| Error::smime("a certificate fingerprint is 32 bytes"))
+        Fingerprint::try_from(bytes.as_slice())
     }
 }
 
@@ -72,6 +81,16 @@ mod tests {
         let fp: Fingerprint = text.to_ascii_lowercase().parse().unwrap();
         assert_eq!(fp.to_string(), text);
         assert!("0011".parse::<Fingerprint>().is_err());
+    }
+
+    #[test]
+    fn a_fingerprint_is_made_from_exactly_32_raw_bytes() {
+        assert_eq!(
+            Fingerprint::try_from(&[9u8; 32][..]).unwrap(),
+            Fingerprint::from([9; 32])
+        );
+        assert!(Fingerprint::try_from(&[9u8; 31][..]).is_err());
+        assert!(Fingerprint::try_from(&[9u8; 33][..]).is_err());
     }
 
     #[cfg(feature = "serde")]

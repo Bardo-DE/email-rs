@@ -126,15 +126,24 @@ impl AsRef<[u8]> for KeyId {
     }
 }
 
+impl TryFrom<&[u8]> for KeyId {
+    type Error = Error;
+
+    /// From raw bytes: exactly 8.
+    fn try_from(bytes: &[u8]) -> Result<KeyId, Error> {
+        <[u8; 8]>::try_from(bytes)
+            .map(KeyId)
+            .map_err(|_| Error::openpgp("a key id is 8 bytes"))
+    }
+}
+
 impl FromStr for KeyId {
     type Err = Error;
 
     /// From 16 hex digits, in either case.
     fn from_str(text: &str) -> Result<KeyId, Error> {
         let bytes = hex::decode(text).map_err(|e| Error::openpgp(e.to_string()))?;
-        <[u8; 8]>::try_from(bytes.as_slice())
-            .map(KeyId)
-            .map_err(|_| Error::openpgp("a key id is 8 bytes"))
+        KeyId::try_from(bytes.as_slice())
     }
 }
 
@@ -192,6 +201,22 @@ mod tests {
         let id: KeyId = "89abcdef01234567".parse().unwrap();
         assert_eq!(id, fp.key_id());
         assert!("zz".parse::<KeyId>().is_err());
+    }
+
+    #[test]
+    fn ids_are_made_from_raw_bytes_of_exactly_their_length() {
+        assert_eq!(KeyId::try_from(&[7u8; 8][..]).unwrap(), KeyId::from([7; 8]));
+        assert!(KeyId::try_from(&[7u8; 7][..]).is_err());
+        assert!(KeyId::try_from(&[7u8; 9][..]).is_err());
+        assert_eq!(
+            Fingerprint::try_from(&[1u8; 20][..]).unwrap(),
+            Fingerprint::V4([1; 20])
+        );
+        assert_eq!(
+            Fingerprint::try_from(&[1u8; 32][..]).unwrap(),
+            Fingerprint::V6([1; 32])
+        );
+        assert!(Fingerprint::try_from(&[1u8; 21][..]).is_err());
     }
 
     #[cfg(feature = "serde")]

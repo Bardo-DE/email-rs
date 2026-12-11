@@ -4,7 +4,7 @@
 //! No fixture keys are checked in: each test makes its own with a seeded generator, so the keys
 //! are the same on every run and nothing secret sits in the repository pretending to be test data.
 
-use crate::read::parse;
+use crate::read::{self, parse};
 use email_crypto::openpgp::autocrypt::{Header, PreferEncrypt};
 use email_crypto::openpgp::{
     self, Encryption, Keys, Options, PublicKey, SecretKey, Transferable, Unlocking, Verification,
@@ -98,7 +98,11 @@ fn seal(frozen: &[u8], how: &Sealing<'_>, rng: &mut impl Rng) -> Result<Vec<u8>>
 
 /// `raw` with `field` added as the last field of its header block.
 fn with_field(raw: &[u8], field: &[u8]) -> Vec<u8> {
-    let (head, rest) = email_headers::header::split_head(raw);
+    let at = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(raw.len(), |at| at + 2);
+    let (head, rest) = raw.split_at(at);
     [head, field, rest].concat()
 }
 
@@ -210,7 +214,7 @@ fn a_signed_message_is_pgp_mime_with_the_content_as_its_first_part() {
     assert!(parts[1].contains("Content-Type: application/pgp-signature"));
     assert!(parts[1].contains("-----BEGIN PGP SIGNATURE-----"));
 
-    let opened = openpgp::open(&sealed, &verifying(&me)).unwrap();
+    let opened = read::open_pgp(&sealed, &verifying(&me)).unwrap();
     assert_eq!(opened.encryption, Encryption::NotEncrypted);
     assert_eq!(
         opened.verification,
@@ -247,7 +251,7 @@ fn changing_the_date_after_signing_leaves_the_signature_good() {
         .into_bytes();
     assert_ne!(stamped, sealed, "the restamp changed the bytes");
     assert_eq!(parse(&stamped).unwrap().date, Some(leaving));
-    let opened = openpgp::open(&stamped, &verifying(&me)).unwrap();
+    let opened = read::open_pgp(&stamped, &verifying(&me)).unwrap();
     assert!(
         matches!(opened.verification, Verification::Good { signer, .. } if signer == me.fingerprint()),
         "{:?}",
@@ -269,7 +273,7 @@ fn a_changed_signed_body_is_a_bad_signature() {
         .unwrap()
         .replace("send 10 to account 1", "send 99 to account 7")
         .into_bytes();
-    let opened = openpgp::open(&tampered, &verifying(&me)).unwrap();
+    let opened = read::open_pgp(&tampered, &verifying(&me)).unwrap();
     assert_eq!(
         opened.verification,
         Verification::Bad {
@@ -288,7 +292,7 @@ fn a_signature_by_a_key_not_held_names_the_key() {
         &mut rng(13),
     )
     .unwrap();
-    let opened = openpgp::open(&sealed, &verifying(&key("someone-else", 14))).unwrap();
+    let opened = read::open_pgp(&sealed, &verifying(&key("someone-else", 14))).unwrap();
     assert_eq!(
         opened.verification,
         Verification::UnknownKey {
@@ -322,7 +326,7 @@ fn an_encrypted_message_round_trips_through_build_and_parse_with_its_subject_pro
     // Both the recipient and the sender (the Sent copy) can read it.
     for reader in [&bea, &me] {
         let keys = Keys::new(vec![me.public()], vec![open_key(reader)], at());
-        let recipients = openpgp::recipients(&sealed).unwrap();
+        let recipients = read::pgp_recipients(&sealed).unwrap();
         assert!(
             reader
                 .public()
@@ -331,7 +335,7 @@ fn an_encrypted_message_round_trips_through_build_and_parse_with_its_subject_pro
                 .any(|id| recipients.contains(id)),
             "encrypted to each key's subkey"
         );
-        let opened = openpgp::open(&sealed, &keys).unwrap();
+        let opened = read::open_pgp(&sealed, &keys).unwrap();
         assert_eq!(opened.encryption, Encryption::Decrypted);
         assert!(
             matches!(opened.verification, Verification::Good { signer, coverage: Coverage::Whole, .. } if signer == me.fingerprint()),
@@ -359,7 +363,7 @@ fn encrypted_only_to_someone_else_says_so_and_names_their_keys() {
         &mut rng(20),
     )
     .unwrap();
-    let opened = openpgp::open(&sealed, &decrypting(&me)).unwrap();
+    let opened = read::open_pgp(&sealed, &decrypting(&me)).unwrap();
     let Encryption::CannotDecrypt { to } = &opened.encryption else {
         panic!("{:?}", opened.encryption);
     };
@@ -379,7 +383,7 @@ fn a_locked_key_needs_its_passphrase_to_decrypt() {
     )
     .unwrap();
     let with = |passphrase: &str| {
-        openpgp::open(
+        read::open_pgp(
             &sealed,
             &Keys::new(
                 Vec::new(),
@@ -450,7 +454,7 @@ fn a_signed_part_beside_an_unsigned_footer_covers_only_part() {
          --list\r\n{signed_type}\r\n\r\n{body}\r\n--list\r\nContent-Type: text/plain\r\n\r\n\
          To unsubscribe, write to the list.\r\n--list--\r\n"
     );
-    let opened = openpgp::open(wrapped.as_bytes(), &verifying(&me)).unwrap();
+    let opened = read::open_pgp(wrapped.as_bytes(), &verifying(&me)).unwrap();
     assert!(
         matches!(
             opened.verification,
@@ -467,13 +471,13 @@ fn a_signed_part_beside_an_unsigned_footer_covers_only_part() {
 #[test]
 fn a_plain_message_carries_no_openpgp() {
     assert_eq!(
-        openpgp::open(
+        read::open_pgp(
             &built("Hi", "plain"),
             &Keys::new(Vec::new(), Vec::new(), at())
         ),
         None
     );
-    assert_eq!(openpgp::recipients(&built("Hi", "plain")), None);
+    assert_eq!(read::pgp_recipients(&built("Hi", "plain")), None);
 }
 
 #[test]
@@ -496,11 +500,11 @@ fn inline_pgp_in_a_plain_text_body_is_read() {
         "From: me@example.test\r\nTo: me@example.test\r\nSubject: inline\r\n\
          Content-Type: text/plain; charset=us-ascii\r\n\r\n{armor}\r\n"
     );
-    let opened = openpgp::open(inline.as_bytes(), &decrypting(&me)).unwrap();
+    let opened = read::open_pgp(inline.as_bytes(), &decrypting(&me)).unwrap();
     assert_eq!(opened.encryption, Encryption::Decrypted);
     assert!(text_of(&opened.message).contains("hidden words"));
     assert_eq!(
-        openpgp::recipients(inline.as_bytes()).map(|ids| ids.is_empty()),
+        read::pgp_recipients(inline.as_bytes()).map(|ids| ids.is_empty()),
         Some(false)
     );
 }
@@ -517,7 +521,7 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
     assert!(text.lines().all(|line| line.len() <= 78), "folded: {text}");
 
     let with = with_field(&built("Hi", "hello"), &field);
-    let found = Header::from_message(&with, "Me@Example.TEST").unwrap();
+    let found = read::autocrypt(&with, "Me@Example.TEST").unwrap();
     assert_eq!(found.key.fingerprint(), me.fingerprint());
     assert_eq!(found.prefer_encrypt, PreferEncrypt::Mutual);
     assert_eq!(found.addr, "me@example.test");
@@ -528,16 +532,16 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
     );
 
     // From someone else: a header for another address speaks for nobody.
-    assert_eq!(Header::from_message(&with, "mallory@example.test"), None);
+    assert_eq!(read::autocrypt(&with, "mallory@example.test"), None);
     // Two headers: ambiguous, so neither.
     let twice = with_field(&with, &field);
-    assert_eq!(Header::from_message(&twice, "me@example.test"), None);
+    assert_eq!(read::autocrypt(&twice, "me@example.test"), None);
     // An unknown critical attribute makes it unusable; an underscore one is ignored.
     let critical = String::from_utf8(field.clone())
         .unwrap()
         .replace("prefer-encrypt=mutual", "future=1");
     assert_eq!(
-        Header::from_message(
+        read::autocrypt(
             &with_field(&built("Hi", "x"), critical.as_bytes()),
             "me@example.test"
         ),
@@ -546,7 +550,7 @@ fn an_autocrypt_header_is_written_and_read_back_under_the_specs_rules() {
     let optional = String::from_utf8(field)
         .unwrap()
         .replace("prefer-encrypt=mutual", "_future=1");
-    let read = Header::from_message(
+    let read = read::autocrypt(
         &with_field(&built("Hi", "x"), optional.as_bytes()),
         "me@example.test",
     )
@@ -586,7 +590,7 @@ fn gossip_travels_inside_the_encryption_and_is_taken_off_what_is_shown() {
         !String::from_utf8_lossy(&sealed).contains("Autocrypt-Gossip"),
         "never outside"
     );
-    let opened = openpgp::open(&sealed, &decrypting(&bea)).unwrap();
+    let opened = read::open_pgp(&sealed, &decrypting(&bea)).unwrap();
     let gossiped: Vec<(&str, _)> = opened
         .gossip
         .iter()

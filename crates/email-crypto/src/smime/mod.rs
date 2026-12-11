@@ -54,7 +54,7 @@ pub use fingerprint::Fingerprint;
 #[cfg(feature = "smime")]
 pub use keys::{Identity, KeyAlgorithm, PrivateKey};
 #[cfg(feature = "smime")]
-pub use open::{Keys, Opened, RecipientId, Signer, open, open_with, recipients, recipients_with};
+pub use open::{Keys, Opened, RecipientId, Signer, open, recipients};
 #[cfg(feature = "smime")]
 pub use seal::{Options, encrypt, sign, sign_and_encrypt};
 #[cfg(feature = "smime")]
