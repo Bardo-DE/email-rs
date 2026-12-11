@@ -53,7 +53,7 @@ fn validity(from: SystemTime, to: SystemTime) -> Validity {
     }
 }
 
-fn cert_of(built: x509_cert::Certificate) -> Certificate {
+fn cert_of(built: &x509_cert::Certificate) -> Certificate {
     Certificate::try_from(built.to_der().unwrap().as_slice()).unwrap()
 }
 
@@ -124,12 +124,12 @@ fn authorities(label: &str, seed: u64) -> Pki {
 
     Pki {
         root: Authority {
-            cert: cert_of(root),
+            cert: cert_of(&root),
             key: root_key,
             name: root_name,
         },
         intermediate: Authority {
-            cert: cert_of(intermediate),
+            cert: cert_of(&intermediate),
             key: inter_key,
             name: inter_name,
         },
@@ -209,7 +209,7 @@ pub fn identity(pki: &Pki, person: &Person<'_>) -> Identity {
             .add_extension(&ExtendedKeyUsage(purposes.clone()))
             .unwrap();
     }
-    let cert = cert_of(builder.build::<p256::ecdsa::DerSignature>().unwrap());
+    let cert = cert_of(&builder.build::<p256::ecdsa::DerSignature>().unwrap());
     Identity::new(
         PrivateKey::from_rsa(key).unwrap(),
         cert,

@@ -297,12 +297,12 @@ impl Walk {
     fn step(
         self,
         parser: &mut Parser<'_>,
-        token: Token<'_>,
+        token: &Token<'_>,
         out: &mut Out,
         cx: &Settings<'_>,
     ) -> Walk {
         let Walk { mode, mark } = self;
-        match &token {
+        match token {
             Token::WhiteSpace(space) => {
                 out.token(token.serialization_type(), space);
                 return Walk { mode, mark };
@@ -368,7 +368,7 @@ impl Walk {
             }
             Mode::Value => Mode::Value,
         };
-        write(parser, &token, out, cx);
+        write(parser, token, out, cx);
         let in_value = matches!(mode, Mode::Value);
         if out.overflow && !in_value {
             // A bracket in this declaration or rule's own words nested too deep: the rest of it
@@ -407,7 +407,7 @@ fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<
             // Nested past the limit below here: whoever holds the declaration drops it all.
             break;
         }
-        walking = walking.step(parser, token, out, cx);
+        walking = walking.step(parser, &token, out, cx);
     }
 }
 

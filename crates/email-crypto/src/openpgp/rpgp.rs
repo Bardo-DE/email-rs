@@ -3,6 +3,10 @@
 use super::{Fingerprint, KeyId};
 use crate::Error;
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the shape `map_err` hands an error to; the error is consumed into its text"
+)]
 pub(super) fn pgp_error(e: pgp::errors::Error) -> Error {
     Error::openpgp(e.to_string())
 }

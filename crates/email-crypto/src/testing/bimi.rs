@@ -62,7 +62,7 @@ fn key(seed: u64) -> p256::ecdsa::SigningKey {
     p256::ecdsa::SigningKey::random(&mut StdRng::seed_from_u64(seed))
 }
 
-fn cert_of(built: x509_cert::Certificate) -> Certificate {
+fn cert_of(built: &x509_cert::Certificate) -> Certificate {
     Certificate::try_from(built.to_der().unwrap().as_slice()).unwrap()
 }
 
@@ -109,8 +109,8 @@ pub fn authority(label: &str, seed: u64) -> Authority {
     .build::<p256::ecdsa::DerSignature>()
     .unwrap();
     Authority {
-        root: cert_of(root),
-        intermediate: cert_of(intermediate),
+        root: cert_of(&root),
+        intermediate: cert_of(&intermediate),
         intermediate_key: inter_key,
         intermediate_name: inter_name,
     }
@@ -175,7 +175,7 @@ pub fn pem(by: &Authority, mark: &Mark<'_>) -> Vec<u8> {
     builder
         .add_extension(&Logotype(logotype(mark.logo, &hash)))
         .unwrap();
-    let leaf = cert_of(builder.build::<p256::ecdsa::DerSignature>().unwrap());
+    let leaf = cert_of(&builder.build::<p256::ecdsa::DerSignature>().unwrap());
     format!(
         "{}{}",
         leaf.to_pem().unwrap(),
