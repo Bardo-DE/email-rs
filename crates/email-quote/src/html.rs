@@ -6,7 +6,7 @@
 //! left open ends where the markup does, a stray end tag closes nothing.
 
 use crate::{Limits, attribution};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 /// One node of markup: where it is, and for an element its name, its opening tag and its
 /// children.
@@ -102,102 +102,205 @@ pub(crate) fn tail(html: &str, limits: &Limits) -> Option<Range<usize>> {
 
 /// The nodes of `html`, and the top level's; `None` when it nests past `max_depth`.
 fn parse(html: &str, max_depth: usize) -> Option<(Tree<'_>, Vec<usize>)> {
-    let mut tree = Tree {
+    let built = tokens(html).try_fold(Builder::default(), |builder, token| {
+        builder.step(token?, max_depth)
+    })?;
+    let Builder { nodes, top, .. } = built.finish(html.len());
+    let tree = Tree {
         html,
-        nodes: Vec::new(),
+        nodes,
         blank: Vec::new(),
     };
-    let mut top: Vec<usize> = Vec::new();
-    let mut open: Vec<usize> = Vec::new();
+    let blank = blanks(&tree);
+    Some((Tree { blank, ..tree }, top))
+}
+
+/// One piece of markup, as the tokenizer reads it. Comments and declarations are `Skipped`: they
+/// are not nodes.
+#[derive(Debug)]
+enum Token {
+    Text(Range<usize>),
+    Skipped,
+    Close {
+        name: String,
+        end: usize,
+    },
+    Open {
+        name: String,
+        tag: Range<usize>,
+        content: Content,
+    },
+}
+
+/// What follows an opening tag.
+#[derive(Debug)]
+enum Content {
+    /// Nothing: a void element, or a tag that closes itself.
+    Empty,
+    /// Text up to the closing tag, which ends at `end`.
+    Raw { end: usize },
+    /// Markup: the element is open until a closing tag or the end.
+    Markup,
+}
+
+/// The tokens of `html`, in order. An item is `None` when the markup cannot be read at that
+/// point, and the tokens end there.
+fn tokens(html: &str) -> impl Iterator<Item = Option<Token>> + '_ {
     let mut at = 0;
-    while at < html.len() {
-        let rest = html.get(at..)?;
-        if !rest.starts_with('<') {
-            let end = rest.find('<').map_or(html.len(), |next| at + next);
-            push(&mut tree, &mut top, &open, text_node(at, end));
-            at = end;
-            continue;
+    std::iter::from_fn(move || {
+        if at >= html.len() {
+            return None;
         }
-        if rest.starts_with("<!--") {
-            at = rest.find("-->").map_or(html.len(), |end| at + end + 3);
-            continue;
-        }
-        if rest.starts_with("<!") || rest.starts_with("<?") {
-            at = rest.find('>').map_or(html.len(), |end| at + end + 1);
-            continue;
-        }
-        if let Some(closing) = rest.strip_prefix("</") {
-            let name = tag_name(closing);
-            let end = rest.find('>').map_or(html.len(), |end| at + end + 1);
-            if let Some(depth) = open.iter().rposition(|index| tree.name_is(*index, &name)) {
-                for index in open.drain(depth..) {
-                    if let Some(node) = tree.nodes.get_mut(index) {
-                        node.end = end;
-                    }
+        let read = token_at(html, at);
+        at = read.as_ref().map_or(html.len(), |(_, next)| *next);
+        Some(read.map(|(token, _)| token))
+    })
+}
+
+/// The token that starts at `at` (a character boundary short of the end), and where the next
+/// starts.
+fn token_at(html: &str, at: usize) -> Option<(Token, usize)> {
+    let rest = html.get(at..)?;
+    if !rest.starts_with('<') {
+        let end = rest.find('<').map_or(html.len(), |next| at + next);
+        return Some((Token::Text(at..end), end));
+    }
+    if rest.starts_with("<!--") {
+        let end = rest.find("-->").map_or(html.len(), |end| at + end + 3);
+        return Some((Token::Skipped, end));
+    }
+    if rest.starts_with("<!") || rest.starts_with("<?") {
+        let end = rest.find('>').map_or(html.len(), |end| at + end + 1);
+        return Some((Token::Skipped, end));
+    }
+    if let Some(closing) = rest.strip_prefix("</") {
+        let name = tag_name(closing);
+        let end = rest.find('>').map_or(html.len(), |end| at + end + 1);
+        return Some((Token::Close { name, end }, end));
+    }
+    let after = rest.get(1..)?;
+    if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        // A `<` that opens nothing is text.
+        let end = after.find('<').map_or(html.len(), |next| at + 1 + next);
+        return Some((Token::Text(at..end), end));
+    }
+    let name = tag_name(after);
+    let tag_end = at + tag_length(rest);
+    let closed_by_itself = html
+        .get(at..tag_end)
+        .is_some_and(|written| written.ends_with("/>"));
+    let content = if VOID.contains(&name.as_str()) || closed_by_itself {
+        Content::Empty
+    } else if RAW.contains(&name.as_str()) {
+        let body = html.get(tag_end..)?;
+        let close = format!("</{name}");
+        // One pass that stops at the first closing tag: a document of many raw elements is
+        // read once in all.
+        let end = find_ci(body, &close).map_or(html.len(), |found| {
+            let from = tag_end + found;
+            html.get(from..)
+                .and_then(|tail| tail.find('>'))
+                .map_or(html.len(), |gt| from + gt + 1)
+        });
+        Content::Raw { end }
+    } else {
+        Content::Markup
+    };
+    let next = match content {
+        Content::Raw { end } => end,
+        Content::Empty | Content::Markup => tag_end,
+    };
+    let tag = at..tag_end;
+    Some((Token::Open { name, tag, content }, next))
+}
+
+/// The tree being built from tokens: the nodes so far, the top level's, and the elements still
+/// open, outermost first.
+#[derive(Debug, Default)]
+struct Builder {
+    nodes: Vec<Node>,
+    top: Vec<usize>,
+    open: Vec<usize>,
+}
+
+impl Builder {
+    /// The builder after `token`; `None` when it opens an element past `max_depth`.
+    fn step(self, token: Token, max_depth: usize) -> Option<Builder> {
+        match token {
+            Token::Skipped => Some(self),
+            Token::Text(range) => Some(self.add(text_node(range.start, range.end)).0),
+            Token::Close { name, end } => Some(self.close(&name, end)),
+            Token::Open { name, tag, content } => {
+                let node = Node {
+                    start: tag.start,
+                    end: tag.end,
+                    element: Some(Element { name, tag }),
+                    children: Vec::new(),
+                };
+                let (builder, index) = self.add(node);
+                match content {
+                    Content::Empty => Some(builder),
+                    Content::Raw { end } => Some(builder.end_at(index, end)),
+                    Content::Markup if builder.open.len() >= max_depth => None,
+                    Content::Markup => Some(builder.opened(index)),
                 }
             }
-            at = end;
-            continue;
-        }
-        let after = rest.get(1..)?;
-        if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            // A `<` that opens nothing is text.
-            let end = after.find('<').map_or(html.len(), |next| at + 1 + next);
-            push(&mut tree, &mut top, &open, text_node(at, end));
-            at = end;
-            continue;
-        }
-        let name = tag_name(after);
-        let tag_end = at + tag_length(rest);
-        let index = push(
-            &mut tree,
-            &mut top,
-            &open,
-            Node {
-                start: at,
-                end: tag_end,
-                element: Some(Element {
-                    name: name.clone(),
-                    tag: at..tag_end,
-                }),
-                children: Vec::new(),
-            },
-        );
-        let closed_by_itself = html
-            .get(at..tag_end)
-            .is_some_and(|written| written.ends_with("/>"));
-        if VOID.contains(&name.as_str()) || closed_by_itself {
-            at = tag_end;
-        } else if RAW.contains(&name.as_str()) {
-            let body = html.get(tag_end..)?;
-            let close = format!("</{name}");
-            // One pass that stops at the first closing tag: a document of many raw elements is
-            // read once in all.
-            let end = find_ci(body, &close).map_or(html.len(), |found| {
-                let from = tag_end + found;
-                html.get(from..)
-                    .and_then(|tail| tail.find('>'))
-                    .map_or(html.len(), |gt| from + gt + 1)
-            });
-            if let Some(node) = tree.nodes.get_mut(index) {
-                node.end = end;
-            }
-            at = end;
-        } else {
-            if open.len() >= max_depth {
-                return None;
-            }
-            open.push(index);
-            at = tag_end;
         }
     }
-    for index in open {
-        if let Some(node) = tree.nodes.get_mut(index) {
-            node.end = html.len();
+
+    /// Add `node` as the last child of the innermost open element, or at the top level.
+    fn add(mut self, node: Node) -> (Builder, usize) {
+        let index = self.nodes.len();
+        self.nodes.push(node);
+        match self
+            .open
+            .last()
+            .and_then(|parent| self.nodes.get_mut(*parent))
+        {
+            Some(parent) => parent.children.push(index),
+            None => self.top.push(index),
+        }
+        (self, index)
+    }
+
+    fn opened(mut self, index: usize) -> Builder {
+        self.open.push(index);
+        self
+    }
+
+    fn end_at(mut self, index: usize, end: usize) -> Builder {
+        if let Some(node) = self.nodes.get_mut(index) {
+            node.end = end;
+        }
+        self
+    }
+
+    /// A closing tag ends the innermost open element of its name, and everything open inside
+    /// it; a stray one closes nothing.
+    fn close(mut self, name: &str, end: usize) -> Builder {
+        let depth = self.open.iter().rposition(|index| {
+            self.nodes
+                .get(*index)
+                .and_then(|node| node.element.as_ref())
+                .is_some_and(|element| element.name == name)
+        });
+        match depth {
+            Some(depth) => {
+                let closed = self.open.split_off(depth);
+                closed
+                    .into_iter()
+                    .fold(self, |builder, index| builder.end_at(index, end))
+            }
+            None => self,
         }
     }
-    tree.blank = blanks(&tree);
-    Some((tree, top))
+
+    /// An element left open ends where the markup does, at `end`.
+    fn finish(mut self, end: usize) -> Builder {
+        let open = std::mem::take(&mut self.open);
+        open.into_iter()
+            .fold(self, |builder, index| builder.end_at(index, end))
+    }
 }
 
 fn text_node(start: usize, end: usize) -> Node {
@@ -207,17 +310,6 @@ fn text_node(start: usize, end: usize) -> Node {
         element: None,
         children: Vec::new(),
     }
-}
-
-/// Add `node` as the last child of the innermost open element, or at the top level.
-fn push(tree: &mut Tree<'_>, top: &mut Vec<usize>, open: &[usize], node: Node) -> usize {
-    let index = tree.nodes.len();
-    tree.nodes.push(node);
-    match open.last().and_then(|parent| tree.nodes.get_mut(*parent)) {
-        Some(parent) => parent.children.push(index),
-        None => top.push(index),
-    }
-    index
 }
 
 /// Where `needle` (ASCII) first occurs in `hay`, ignoring ASCII case.
@@ -239,16 +331,18 @@ fn tag_name(after_bracket: &str) -> String {
 
 /// How long the tag `rest` starts with is, through its `>`, past any `>` inside a quoted value.
 fn tag_length(rest: &str) -> usize {
-    let mut quote = None;
-    for (at, c) in rest.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(open), c) if c == open => quote = None,
-            (None, '>') => return at + 1,
-            _ => {}
-        }
+    let scanned = rest
+        .char_indices()
+        .try_fold(None, |quote, (at, c)| match (quote, c) {
+            (None, '"' | '\'') => ControlFlow::Continue(Some(c)),
+            (Some(open), c) if c == open => ControlFlow::Continue(None),
+            (None, '>') => ControlFlow::Break(at + 1),
+            _ => ControlFlow::Continue(quote),
+        });
+    match scanned {
+        ControlFlow::Break(length) => length,
+        ControlFlow::Continue(_) => rest.len(),
     }
-    rest.len()
 }
 
 /// The value of attribute `name` in `tag`, as the serializer writes it (`name="value"`).
@@ -271,11 +365,11 @@ fn decoded(raw: &str) -> String {
 
 /// `text` cut to at most `len` bytes, at a character boundary.
 fn prefix(text: &str, len: usize) -> &str {
-    let mut len = len.min(text.len());
-    while len > 0 && !text.is_char_boundary(len) {
-        len -= 1;
-    }
-    text.get(..len).unwrap_or("")
+    let cut = (0..=len.min(text.len()))
+        .rev()
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0);
+    text.get(..cut).unwrap_or("")
 }
 
 /// The most text of a node worth reading as an introduction, in bytes: a line past
@@ -289,57 +383,56 @@ const ENTITY: usize = 6;
 /// The text a node holds, up to the length an introduction can have and a little over: reading
 /// more would only say it is too long.
 fn text_of(tree: &Tree<'_>, index: usize) -> String {
-    let mut text = String::new();
-    text_into(tree, index, &mut text);
-    text
-}
-
-fn text_into(tree: &Tree<'_>, index: usize, out: &mut String) {
-    if out.len() > INTRODUCTION {
-        return;
-    }
-    let Some(node) = tree.node(index) else {
-        return;
-    };
-    match &node.element {
-        None => {
-            let raw = tree.html.get(node.start..node.end).unwrap_or("");
-            out.push_str(&decoded(prefix(raw, ENTITY * (INTRODUCTION + 1))));
-        }
-        Some(element) if element.name == "br" => out.push('\n'),
-        Some(_) => {
-            for child in &node.children {
-                text_into(tree, *child, out);
-                if out.len() > INTRODUCTION {
-                    break;
-                }
+    let mut stack = vec![index];
+    // The node and what it holds, in order, one at a time.
+    let walk = std::iter::from_fn(move || {
+        let node = tree.node(stack.pop()?);
+        stack.extend(node.into_iter().flat_map(|node| node.children.iter().rev()));
+        Some(node)
+    });
+    walk.flatten()
+        .filter_map(|node| match &node.element {
+            None => {
+                let raw = tree.html.get(node.start..node.end).unwrap_or("");
+                Some(decoded(prefix(raw, ENTITY * (INTRODUCTION + 1))))
             }
-        }
-    }
+            Some(element) if element.name == "br" => Some("\n".to_owned()),
+            Some(_) => None,
+        })
+        // Nothing is read once the text is past what an introduction can be.
+        .scan(0, |len: &mut usize, piece| {
+            (*len <= INTRODUCTION).then(|| {
+                *len += piece.len();
+                piece
+            })
+        })
+        .collect()
 }
 
 /// Whether each node says nothing: blank text, a line break, or a spacer holding only such. A
 /// node's children come after it, so the last node is worked out first and each is read from its
 /// children's answers: once for the whole document, however deep it nests.
 fn blanks(tree: &Tree<'_>) -> Vec<bool> {
-    let mut blank = vec![false; tree.nodes.len()];
-    for (index, node) in tree.nodes.iter().enumerate().rev() {
-        let says_nothing = match &node.element {
-            None => decoded(tree.html.get(node.start..node.end).unwrap_or(""))
-                .trim()
-                .is_empty(),
-            Some(element) if matches!(element.name.as_str(), "br" | "wbr") => true,
-            Some(element) if SPACERS.contains(&element.name.as_str()) => node
-                .children
-                .iter()
-                .all(|child| blank.get(*child).copied().unwrap_or(false)),
-            Some(_) => false,
-        };
-        if let Some(slot) = blank.get_mut(index) {
-            *slot = says_nothing;
-        }
-    }
-    blank
+    tree.nodes.iter().enumerate().rev().fold(
+        vec![false; tree.nodes.len()],
+        |mut blank, (index, node)| {
+            let says_nothing = match &node.element {
+                None => decoded(tree.html.get(node.start..node.end).unwrap_or(""))
+                    .trim()
+                    .is_empty(),
+                Some(element) if matches!(element.name.as_str(), "br" | "wbr") => true,
+                Some(element) if SPACERS.contains(&element.name.as_str()) => node
+                    .children
+                    .iter()
+                    .all(|child| blank.get(*child).copied().unwrap_or(false)),
+                Some(_) => false,
+            };
+            if let Some(slot) = blank.get_mut(index) {
+                *slot = says_nothing;
+            }
+            blank
+        },
+    )
 }
 
 /// Whether a node says nothing.
@@ -388,14 +481,13 @@ fn tail_in(tree: &Tree<'_>, children: &[usize], before: bool) -> Option<(usize, 
         .iter()
         .position(|child| is_outlook_header(tree, *child))
     {
-        let mut first = at;
-        if let Some(previous) = at.checked_sub(1)
-            && said
-                .get(previous)
-                .is_some_and(|node| tree.name_is(*node, "hr"))
-        {
-            first = previous;
-        }
+        let first = at
+            .checked_sub(1)
+            .filter(|previous| {
+                said.get(*previous)
+                    .is_some_and(|node| tree.name_is(*node, "hr"))
+            })
+            .unwrap_or(at);
         if before || first > 0 {
             return Some((tree.node(*said.get(first)?)?.start, end));
         }

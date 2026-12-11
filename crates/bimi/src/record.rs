@@ -56,21 +56,17 @@ impl std::str::FromStr for BimiRecord {
         if !opens_with(txt, "BIMI1") {
             return Err(Error::new(ErrorKind::NotBimi));
         }
-        let tags = tag_list(txt)?;
-        let mut location = None;
-        let mut evidence = None;
-        for (name, value) in tags.iter().skip(1) {
-            let slot = match name.as_str() {
-                "l" => &mut location,
-                "a" => &mut evidence,
-                "v" => return Err(Error::new(ErrorKind::Repeated(name.clone()))),
-                _ => continue,
-            };
-            if slot.is_some() {
-                return Err(Error::new(ErrorKind::Repeated(name.clone())));
-            }
-            *slot = Some(https_or_empty(value)?);
-        }
+        let (location, evidence) = tag_list(txt)?.into_iter().skip(1).try_fold(
+            (None, None),
+            |(location, evidence): (Option<Option<Uri>>, Option<Option<Uri>>), (name, value)| {
+                match name.as_str() {
+                    "l" if location.is_none() => Ok((Some(https_or_empty(&value)?), evidence)),
+                    "a" if evidence.is_none() => Ok((location, Some(https_or_empty(&value)?))),
+                    "l" | "a" | "v" => Err(Error::new(ErrorKind::Repeated(name))),
+                    _ => Ok((location, evidence)),
+                }
+            },
+        )?;
         Ok(BimiRecord {
             location: location.flatten(),
             evidence: evidence.flatten(),
@@ -117,19 +113,21 @@ fn opens_with(txt: &str, version: &str) -> bool {
 /// The one string that opens with `v=<version>`, or `None` when there is none, several, or more
 /// than [`MAX_RECORDS`] strings.
 fn sole_candidate<S: AsRef<str>>(txts: impl IntoIterator<Item = S>, version: &str) -> Option<S> {
-    let mut found = None;
-    for (index, txt) in txts.into_iter().enumerate() {
-        if index >= MAX_RECORDS {
-            return None;
-        }
-        if opens_with(txt.as_ref(), version) {
-            if found.is_some() {
-                return None;
+    txts.into_iter()
+        .enumerate()
+        .try_fold(None, |found, (index, txt)| {
+            if index >= MAX_RECORDS {
+                Err(())
+            } else if !opens_with(txt.as_ref(), version) {
+                Ok(found)
+            } else if found.is_some() {
+                Err(())
+            } else {
+                Ok(Some(txt))
             }
-            found = Some(txt);
-        }
-    }
-    found
+        })
+        .ok()
+        .flatten()
 }
 
 /// `value` as `Some(url)`, `None` when empty, or an error when it is anything but one `https:`

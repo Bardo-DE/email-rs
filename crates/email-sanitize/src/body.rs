@@ -85,31 +85,23 @@ pub(crate) fn body_style(html: &str, cx: &Settings<'_>) -> Option<String> {
         tokenizer.end();
     }
     let tag = tokenizer.sink.body.borrow_mut().take()?;
-    let mut declarations = Vec::new();
-    for attribute in &tag.attrs {
+    let attributes = tag.attrs.iter().filter_map(|attribute| {
         let value = attribute.value.as_ref();
         match &*attribute.name.local {
-            "bgcolor" => {
-                if let Some(colour) = colour(value) {
-                    declarations.push(format!("background-color:{colour}"));
-                }
-            }
-            "text" => {
-                if let Some(colour) = colour(value) {
-                    declarations.push(format!("color:{colour}"));
-                }
-            }
-            _ => {}
+            "bgcolor" => colour(value).map(|colour| format!("background-color:{colour}")),
+            "text" => colour(value).map(|colour| format!("color:{colour}")),
+            _ => None,
         }
-    }
+    });
     // The inline style last, so it wins over the attributes as it does in a browser.
-    if let Some(style) = tag.attrs.iter().find(|a| &*a.name.local == "style") {
-        let scrubbed = css::scrub(style.value.as_ref(), Context::Declarations, cx);
-        let trimmed = scrubbed.trim().trim_end_matches(';');
-        if !trimmed.is_empty() {
-            declarations.push(trimmed.to_owned());
-        }
-    }
+    let style = tag
+        .attrs
+        .iter()
+        .find(|a| &*a.name.local == "style")
+        .map(|style| css::scrub(style.value.as_ref(), Context::Declarations, cx))
+        .map(|scrubbed| scrubbed.trim().trim_end_matches(';').to_owned())
+        .filter(|trimmed| !trimmed.is_empty());
+    let declarations: Vec<String> = attributes.chain(style).collect();
     (!declarations.is_empty()).then(|| attribute_text(&declarations.join(";")))
 }
 
@@ -117,18 +109,11 @@ pub(crate) fn body_style(html: &str, cx: &Settings<'_>) -> Option<String> {
 /// character references. A scrubbed declaration list can hold all of them (in a string, or as
 /// the `&` and `>` of a nested selector), and `"` ends a double-quoted attribute.
 fn attribute_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[cfg(test)]

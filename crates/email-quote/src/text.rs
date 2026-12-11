@@ -9,11 +9,12 @@ use std::ops::Range;
 
 /// The lines of `text` with where each starts, last first.
 fn lines_rev(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut at = text.len();
-    text.split_inclusive('\n').rev().map(move |line| {
-        at = at.saturating_sub(line.len());
-        (at, line)
-    })
+    text.split_inclusive('\n')
+        .rev()
+        .scan(text.len(), |at, line| {
+            *at = at.saturating_sub(line.len());
+            Some((*at, line))
+        })
 }
 
 fn blank(line: &str) -> bool {
@@ -53,14 +54,11 @@ pub(crate) fn tail(text: &str, limits: &Limits) -> Option<Range<usize>> {
         return None;
     }
     // A run of `>` lines at the end, blank lines among and after them.
-    let mut first = None;
-    for (at, line) in lines_rev(text) {
-        if quoted(line) {
-            first = Some(at);
-        } else if !blank(line) {
-            break;
-        }
-    }
+    let first = lines_rev(text)
+        .take_while(|(_, line)| quoted(line) || blank(line))
+        .filter(|(_, line)| quoted(line))
+        .map(|(at, _)| at)
+        .last();
     let marked = first.map(|first| introduction(text, first).unwrap_or(first));
     // Outlook's divider, wherever the first one is.
     let divider = text

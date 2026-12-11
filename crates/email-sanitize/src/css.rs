@@ -38,6 +38,7 @@ use cssparser::{
     serialize_string,
 };
 use std::borrow::Cow;
+use std::fmt;
 
 /// Functions whose arguments name something to fetch or run. Each call becomes `none`.
 ///
@@ -230,60 +231,102 @@ impl Out {
         self.last = TokenSerializationType::Nothing;
         self.overflow = false;
     }
+
+    /// The mark after a nested block was written: where the writing ends now, or, when the block
+    /// nested past the limit, `mark` again with what was written since taken back.
+    fn settle(&mut self, mark: usize) -> usize {
+        if self.overflow {
+            self.rewind(mark);
+            mark
+        } else {
+            self.css.len()
+        }
+    }
 }
 
-/// Write `parser`'s tokens, read as `context`, into `out`.
-fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<'_>) {
-    // A declaration starts at the head of a block and after each `;`.
-    let mut declaration_start = true;
-    // The at-keyword the rule being read began with, until its block or `;`.
-    let mut at_rule: Option<String> = None;
-    // Where the declaration or rule being written began in `out`, to take it back whole.
-    let mut mark = out.css.len();
-    while let Ok(token) = parser.next_including_whitespace_and_comments().cloned() {
-        if out.overflow && context == Context::Value {
-            // Nested past the limit below here: whoever holds the declaration drops it all.
-            break;
+/// What the walk is reading, and what it has to remember of it.
+#[derive(Debug)]
+enum Mode {
+    /// A sheet's rules, with the at-keyword the rule being read began with, until its block or
+    /// `;`.
+    Rules { at_rule: Option<String> },
+    /// A block's declarations, with whether the next token starts one: at the head of a block
+    /// and after each `;`.
+    Declarations { at_start: bool },
+    /// The inside of a function or a bracket.
+    Value,
+}
+
+impl Mode {
+    fn of(context: Context) -> Mode {
+        match context {
+            Context::Rules => Mode::Rules { at_rule: None },
+            Context::Declarations => Mode::Declarations { at_start: true },
+            Context::Value => Mode::Value,
         }
+    }
+}
+
+/// The walk's state between tokens: the mode, and where the declaration or rule being written
+/// began in `out`, to take it back whole.
+#[derive(Debug)]
+struct Walk {
+    mode: Mode,
+    mark: usize,
+}
+
+impl Walk {
+    /// The state after `token`, which has been read from `parser`; what it writes goes to `out`.
+    /// The parser is the tokenizer's cursor: a step reads ahead in it (to skip a declaration, to
+    /// look at a value) or enters the block the token opened.
+    fn step(
+        self,
+        parser: &mut Parser<'_>,
+        token: Token<'_>,
+        out: &mut Out,
+        cx: &Settings<'_>,
+    ) -> Walk {
+        let Walk { mode, mark } = self;
         match &token {
             Token::WhiteSpace(space) => {
                 out.token(token.serialization_type(), space);
-                continue;
+                return Walk { mode, mark };
             }
             Token::Comment(_)
             | Token::CDO
             | Token::CDC
             | Token::BadString(_)
-            | Token::Delim('<') => {
-                continue;
-            }
+            | Token::Delim('<') => return Walk { mode, mark },
             _ => {}
         }
-        match context {
-            Context::Rules => match &token {
+        let mode = match mode {
+            Mode::Rules { at_rule } => match &token {
                 Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => {
                     skip_declaration(parser);
-                    continue;
+                    return Walk {
+                        mode: Mode::Rules { at_rule },
+                        mark,
+                    };
                 }
-                Token::AtKeyword(name) => at_rule = Some(name.to_ascii_lowercase()),
-                Token::Semicolon => at_rule = None,
+                Token::AtKeyword(name) => Mode::Rules {
+                    at_rule: Some(name.to_ascii_lowercase()),
+                },
+                Token::Semicolon => Mode::Rules { at_rule: None },
                 Token::CurlyBracketBlock => {
-                    let inner = match at_rule.take() {
-                        Some(name) if GROUPING.contains(&name.as_str()) => Context::Rules,
+                    let inner = match at_rule.as_deref() {
+                        Some(name) if GROUPING.contains(&name) => Context::Rules,
                         _ => Context::Declarations,
                     };
                     block(parser, '{', '}', inner, out, cx);
-                    if out.overflow {
-                        out.rewind(mark);
-                    } else {
-                        mark = out.css.len();
-                    }
-                    continue;
+                    return Walk {
+                        mode: Mode::Rules { at_rule: None },
+                        mark: out.settle(mark),
+                    };
                 }
-                _ => {}
+                _ => Mode::Rules { at_rule },
             },
-            Context::Declarations => {
-                if declaration_start
+            Mode::Declarations { at_start } => {
+                if at_start
                     && let Token::Ident(name) = &token
                     && (RUNNING
                         .iter()
@@ -291,43 +334,65 @@ fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<
                         || (name.eq_ignore_ascii_case("position") && !position_kept(parser)))
                 {
                     skip_declaration(parser);
-                    continue;
+                    return Walk {
+                        mode: Mode::Declarations { at_start },
+                        mark,
+                    };
                 }
-                declaration_start = matches!(token, Token::Semicolon);
                 if matches!(token, Token::CurlyBracketBlock) {
                     // A nested rule's block (`&:hover { ... }`).
                     block(parser, '{', '}', Context::Declarations, out, cx);
-                    if out.overflow {
-                        out.rewind(mark);
-                    } else {
-                        mark = out.css.len();
-                    }
-                    declaration_start = true;
-                    continue;
+                    return Walk {
+                        mode: Mode::Declarations { at_start: true },
+                        mark: out.settle(mark),
+                    };
+                }
+                Mode::Declarations {
+                    at_start: matches!(token, Token::Semicolon),
                 }
             }
-            Context::Value => {}
-        }
+            Mode::Value => Mode::Value,
+        };
         write(parser, &token, out, cx);
-        if out.overflow && context != Context::Value {
+        let in_value = matches!(mode, Mode::Value);
+        if out.overflow && !in_value {
             // A bracket in this declaration or rule's own words nested too deep: the rest of it
             // is passed over with it.
             out.rewind(mark);
-            match context {
-                Context::Declarations => {
+            let mode = match mode {
+                Mode::Declarations { .. } => {
                     skip_declaration(parser);
-                    declaration_start = true;
+                    Mode::Declarations { at_start: true }
                 }
-                _ => {
+                Mode::Rules { .. } | Mode::Value => {
                     skip_rule(parser);
-                    at_rule = None;
+                    Mode::Rules { at_rule: None }
                 }
-            }
-            continue;
+            };
+            return Walk { mode, mark };
         }
-        if matches!(token, Token::Semicolon) && context != Context::Value {
-            mark = out.css.len();
+        let mark = if matches!(token, Token::Semicolon) && !in_value {
+            out.css.len()
+        } else {
+            mark
+        };
+        Walk { mode, mark }
+    }
+}
+
+/// Write `parser`'s tokens, read as `context`, into `out`: each token is a step of the [`Walk`].
+/// The loop is the parser's own, since a step may read ahead in it.
+fn walk(parser: &mut Parser<'_>, context: Context, out: &mut Out, cx: &Settings<'_>) {
+    let mut walking = Walk {
+        mode: Mode::of(context),
+        mark: out.css.len(),
+    };
+    while let Ok(token) = parser.next_including_whitespace_and_comments().cloned() {
+        if out.overflow && context == Context::Value {
+            // Nested past the limit below here: whoever holds the declaration drops it all.
+            break;
         }
+        walking = walking.step(parser, token, out, cx);
     }
 }
 
@@ -369,28 +434,39 @@ fn placed(parser: &mut Parser<'_>) -> bool {
 /// their rules inline. A block nested past the limit counts as naming one.
 fn names_own(parser: &mut Parser<'_>, prefix: &Prefix, max_depth: usize, depth: usize) -> bool {
     fn read(inner: &mut Parser<'_>, prefix: &Prefix, max_depth: usize, depth: usize) -> bool {
-        let mut named = false;
-        while let Ok(token) = inner.next_including_whitespace_and_comments().cloned() {
-            match &token {
-                Token::Ident(text) | Token::QuotedString(text) => named |= prefix.says(text),
+        // What each token says: whether it names one of the program's own, or `Err` for a block
+        // past the limit, which is not entered (the parser steps over it on the next read).
+        let mut says = std::iter::from_fn(|| {
+            let token = inner
+                .next_including_whitespace_and_comments()
+                .ok()
+                .cloned()?;
+            Some(match &token {
+                Token::Ident(text) | Token::QuotedString(text) => Ok(prefix.says(text)),
                 Token::ParenthesisBlock
                 | Token::SquareBracketBlock
                 | Token::CurlyBracketBlock
                 | Token::Function(_) => {
                     if depth >= max_depth {
-                        // Not entered: the parser steps over the block on the next read.
-                        return true;
+                        Err(())
+                    } else {
+                        Ok(inner
+                            .parse_nested_block(|nested| {
+                                Ok::<bool, ParseError<()>>(read(
+                                    nested,
+                                    prefix,
+                                    max_depth,
+                                    depth + 1,
+                                ))
+                            })
+                            .unwrap_or(false))
                     }
-                    named |= inner
-                        .parse_nested_block(|nested| {
-                            Ok::<bool, ParseError<()>>(read(nested, prefix, max_depth, depth + 1))
-                        })
-                        .unwrap_or(false);
                 }
-                _ => {}
-            }
-        }
-        named
+                _ => Ok(false),
+            })
+        });
+        says.try_fold(false, |named, says| says.map(|says| named | says))
+            .unwrap_or(true)
     }
     let state = parser.state();
     let named = parser
@@ -408,16 +484,12 @@ fn write(parser: &mut Parser<'_>, token: &Token<'_>, out: &mut Out, cx: &Setting
         Token::Ident(name) | Token::IDHash(name) | Token::Hash(name)
             if cx.prefix.is_some_and(|prefix| prefix.owns(name)) =>
         {
-            let mut ident = String::with_capacity(name.len() + 3);
-            if !matches!(token, Token::Ident(_)) {
-                ident.push('#');
-            }
-            ident.push_str("x-");
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "writing to a `String` cannot fail"
-            )]
-            let _ = serialize_identifier(name, &mut ident);
+            let hash = if matches!(token, Token::Ident(_)) {
+                ""
+            } else {
+                "#"
+            };
+            let ident = format!("{hash}x-{}", Identifier(name));
             out.token(token.serialization_type(), &unmarked(&ident));
         }
         Token::Function(name) if FETCHING.iter().any(|f| name.eq_ignore_ascii_case(f)) => {
@@ -432,21 +504,11 @@ fn write(parser: &mut Parser<'_>, token: &Token<'_>, out: &mut Out, cx: &Setting
             out.token(TokenSerializationType::Ident, "none")
         }
         Token::QuotedString(text) => {
-            let mut quoted = String::with_capacity(text.len() + 2);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "writing to a `String` cannot fail"
-            )]
-            let _ = serialize_string(text, &mut quoted);
+            let quoted = Quoted(text).to_string();
             out.token(token.serialization_type(), &quoted.replace('<', "\\3c "));
         }
         Token::Function(name) => {
-            let mut ident = String::with_capacity(name.len());
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "writing to a `String` cannot fail"
-            )]
-            let _ = serialize_identifier(name, &mut ident);
+            let ident = Identifier(name).to_string();
             out.token(token.serialization_type(), &unmarked(&ident));
             block(parser, '(', ')', Context::Value, out, cx);
         }
@@ -469,6 +531,24 @@ fn write(parser: &mut Parser<'_>, token: &Token<'_>, out: &mut Out, cx: &Setting
             other.serialization_type(),
             &unmarked(&other.to_css_string()),
         ),
+    }
+}
+
+/// An identifier, written as `cssparser`'s serializer has it.
+struct Identifier<'a>(&'a str);
+
+impl fmt::Display for Identifier<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        serialize_identifier(self.0, f)
+    }
+}
+
+/// A string, written as `cssparser`'s serializer has it, in double quotes.
+struct Quoted<'a>(&'a str);
+
+impl fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        serialize_string(self.0, f)
     }
 }
 
@@ -520,21 +600,25 @@ fn block(
 /// Pass over the rest of a declaration or an at-rule's prelude, through its `;` or to the end of
 /// the block it is in (the parser steps over nested blocks whole).
 fn skip_declaration(parser: &mut Parser<'_>) {
-    while let Ok(token) = parser.next() {
-        if matches!(token, Token::Semicolon) {
-            break;
-        }
-    }
+    std::iter::from_fn(|| {
+        parser
+            .next()
+            .ok()
+            .map(|token| matches!(token, Token::Semicolon))
+    })
+    .any(|ends| ends);
 }
 
 /// Pass over the rest of a rule: through its `;`, or to its block, which the parser steps over
 /// whole on the next read.
 fn skip_rule(parser: &mut Parser<'_>) {
-    while let Ok(token) = parser.next() {
-        if matches!(token, Token::Semicolon | Token::CurlyBracketBlock) {
-            break;
-        }
-    }
+    std::iter::from_fn(|| {
+        parser
+            .next()
+            .ok()
+            .map(|token| matches!(token, Token::Semicolon | Token::CurlyBracketBlock))
+    })
+    .any(|ends| ends);
 }
 
 /// Every `<style>` element's text in markup the sanitizer serialized, scrubbed as a sheet. The
@@ -542,24 +626,48 @@ fn skip_rule(parser: &mut Parser<'_>) {
 /// parser ended the element at the first `</style`, so the text between an opening tag and the
 /// next `</style>` is the whole sheet.
 pub(crate) fn scrub_style_elements(html: &str, cx: &Settings<'_>) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(open) = find_ci(rest, "<style") {
-        let Some(tag_end) = rest
+    std::iter::successors(Some(cut_style(html, cx)), |cut| {
+        cut.rest.map(|rest| cut_style(rest, cx))
+    })
+    .fold(String::with_capacity(html.len()), |out, cut| {
+        out + cut.head + &cut.sheet
+    })
+}
+
+/// A piece of markup cut at its first `<style>` element.
+struct StyleCut<'a> {
+    /// The markup up to and with the element's opening tag; all of it when there is no element.
+    head: &'a str,
+    /// The element's sheet, scrubbed.
+    sheet: Cow<'a, str>,
+    /// What follows the sheet; `None` when there was no element to cut at.
+    rest: Option<&'a str>,
+}
+
+/// `markup` cut at its first `<style>` element's opening tag and the next `</style>`.
+fn cut_style<'a>(markup: &'a str, cx: &Settings<'_>) -> StyleCut<'a> {
+    let tag_end = find_ci(markup, "<style").and_then(|open| {
+        markup
             .get(open..)
             .and_then(|tail| tail.find('>'))
             .map(|end| open + end + 1)
-        else {
-            break;
-        };
-        out.push_str(rest.get(..tag_end).unwrap_or(""));
-        let body = rest.get(tag_end..).unwrap_or("");
-        let close = find_ci(body, "</style").unwrap_or(body.len());
-        out.push_str(&scrub(body.get(..close).unwrap_or(""), Context::Rules, cx));
-        rest = body.get(close..).unwrap_or("");
+    });
+    match tag_end {
+        None => StyleCut {
+            head: markup,
+            sheet: Cow::Borrowed(""),
+            rest: None,
+        },
+        Some(tag_end) => {
+            let body = markup.get(tag_end..).unwrap_or("");
+            let close = find_ci(body, "</style").unwrap_or(body.len());
+            StyleCut {
+                head: markup.get(..tag_end).unwrap_or(""),
+                sheet: scrub(body.get(..close).unwrap_or(""), Context::Rules, cx),
+                rest: Some(body.get(close..).unwrap_or("")),
+            }
+        }
     }
-    out.push_str(rest);
-    out
 }
 
 /// Where `needle` (ASCII) first occurs in `hay`, ignoring ASCII case. One pass over the bytes,

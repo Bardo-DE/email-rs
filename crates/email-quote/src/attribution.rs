@@ -71,30 +71,23 @@ pub fn is_attribution(line: &str) -> bool {
 /// Whether the lower-case `line` holds `phrase` on word boundaries, outside a URL, followed by at
 /// most a short name and a colon.
 fn ends_with_phrase(line: &str, phrase: &str) -> bool {
-    let mut from = 0;
-    while let Some(rel) = line.get(from..).and_then(|rest| rest.find(phrase)) {
-        let at = from + rel;
+    let first = phrase.chars().next();
+    let last = phrase.chars().next_back();
+    line.match_indices(phrase).any(|(at, _)| {
         let end = at + phrase.len();
         let before = line.get(..at).and_then(|head| head.chars().next_back());
         let after = line.get(end..).and_then(|rest| rest.chars().next());
-        let first = phrase.chars().next();
-        let last = phrase.chars().next_back();
         // A script written without spaces has no word to be a part of.
         let bounded = !joins(before, first) && !joins(after, last);
-        if bounded
+        bounded
             && !inside_url(line, at)
-            && let Some(name) = line
+            && line
                 .get(end..)
                 .unwrap_or("")
                 .trim()
                 .strip_suffix([':', '：'])
-            && name.split_whitespace().count() <= NAME_WORDS
-        {
-            return true;
-        }
-        from = end.max(from + 1);
-    }
-    false
+                .is_some_and(|name| name.split_whitespace().count() <= NAME_WORDS)
+    })
 }
 
 /// Whether `neighbour` and the `edge` of a phrase are letters of one word.

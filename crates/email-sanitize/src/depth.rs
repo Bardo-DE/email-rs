@@ -34,9 +34,9 @@ use html5ever::TokenizerResult;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
-    TagKind, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    Tag, TagKind, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 /// Elements with no content and no end tag.
 const VOID: [&str; 16] = [
@@ -72,34 +72,110 @@ pub(crate) fn check(html: &str, limits: &Limits, reading: Reading) -> Result<()>
     queue.push_back(tendril);
     let tokenizer = Tokenizer::new(
         Sink {
-            open: RefCell::new(Vec::new()),
-            depth: Cell::new(0),
-            max,
-            table: if reading == Reading::Sender { 2 } else { 1 },
-            adoption: reading == Reading::Sender,
-            exceeded: Cell::new(false),
+            rules: Rules {
+                max,
+                table: if reading == Reading::Sender { 2 } else { 1 },
+                adoption: reading == Reading::Sender,
+            },
+            progress: Cell::default(),
         },
         TokenizerOpts::default(),
     );
     if let TokenizerResult::Done = tokenizer.feed(&queue) {
         tokenizer.end();
     }
-    if tokenizer.sink.exceeded.get() {
-        return Err(Error::limit(Limit::Depth));
+    match tokenizer.sink.progress.take() {
+        Progress::Exceeded => Err(Error::limit(Limit::Depth)),
+        Progress::Within(_) => Ok(()),
     }
-    Ok(())
 }
 
-struct Sink {
-    /// The open elements, each with how much depth it adds.
-    open: RefCell<Vec<(String, usize)>>,
-    depth: Cell<usize>,
+/// What the model reads the markup by.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
     max: usize,
     /// How much depth a `<table>` adds.
     table: usize,
     /// Whether an end tag out of order is modelled as the adoption agency repairs it.
     adoption: bool,
-    exceeded: Cell<bool>,
+}
+
+/// The open elements so far, each with how much depth it adds, and their total.
+#[derive(Debug, Default)]
+struct Stack {
+    open: Vec<(String, usize)>,
+    depth: usize,
+}
+
+/// Where the model stands after the tags read so far.
+#[derive(Debug)]
+enum Progress {
+    Within(Stack),
+    /// A start tag passed the limit; nothing after it counts.
+    Exceeded,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Progress::Within(Stack::default())
+    }
+}
+
+impl Rules {
+    /// The state after `tag`: a start tag pushes, an end tag closes the nearest open element of
+    /// its name and what is inside it, and one with no match closes nothing.
+    fn step(self, stack: Stack, tag: &Tag) -> Progress {
+        let name: &str = &tag.name;
+        match tag.kind {
+            TagKind::StartTag if VOID.contains(&name) => Progress::Within(stack),
+            TagKind::StartTag => {
+                // A table implies a body for its rows, in what a sender wrote.
+                let weight = if name == "table" { self.table } else { 1 };
+                let depth = stack.depth + weight;
+                if depth > self.max {
+                    return Progress::Exceeded;
+                }
+                let mut open = stack.open;
+                open.push((name.to_owned(), weight));
+                Progress::Within(Stack { open, depth })
+            }
+            TagKind::EndTag => {
+                let Some(at) = stack.open.iter().rposition(|(open, _)| open == name) else {
+                    return Progress::Within(stack);
+                };
+                let Stack { mut open, depth } = stack;
+                let blocked = self.adoption
+                    && FORMATTING.contains(&name)
+                    && open
+                        .iter()
+                        .skip(at + 1)
+                        .any(|(above, _)| !FORMATTING.contains(&above.as_str()));
+                if blocked {
+                    // The element goes, and a clone of it is opened where the block's
+                    // contents are: nothing inside it closes, and the depth does not fall.
+                    let (_, weight) = open.remove(at);
+                    open.push((name.to_owned(), 1));
+                    Progress::Within(Stack {
+                        open,
+                        depth: depth.saturating_sub(weight) + 1,
+                    })
+                } else {
+                    let freed: usize = open.drain(at..).map(|(_, weight)| weight).sum();
+                    Progress::Within(Stack {
+                        open,
+                        depth: depth.saturating_sub(freed),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// The edge to html5ever's tokenizer, whose sink is given tokens by shared reference: it holds
+/// the model's state between them.
+struct Sink {
+    rules: Rules,
+    progress: Cell<Progress>,
 }
 
 impl TokenSink for Sink {
@@ -109,44 +185,17 @@ impl TokenSink for Sink {
         let TagToken(tag) = token else {
             return TokenSinkResult::Continue;
         };
-        let name: &str = &tag.name;
-        let mut open = self.open.borrow_mut();
-        match tag.kind {
-            TagKind::StartTag => {
-                if VOID.contains(&name) {
-                    return TokenSinkResult::Continue;
-                }
-                // A table implies a body for its rows, in what a sender wrote.
-                let weight = if name == "table" { self.table } else { 1 };
-                let depth = self.depth.get() + weight;
-                if depth > self.max {
-                    self.exceeded.set(true);
+        match self.progress.take() {
+            Progress::Within(stack) => {
+                let progress = self.rules.step(stack, &tag);
+                let exceeded = matches!(progress, Progress::Exceeded);
+                self.progress.set(progress);
+                if exceeded {
                     // Nothing after this is read: pause the tokenizer, which hands `feed` back.
                     return TokenSinkResult::Script(());
                 }
-                self.depth.set(depth);
-                open.push((name.to_owned(), weight));
             }
-            TagKind::EndTag => {
-                if let Some(at) = open.iter().rposition(|(open, _)| open == name) {
-                    let blocked = self.adoption
-                        && FORMATTING.contains(&name)
-                        && open
-                            .iter()
-                            .skip(at + 1)
-                            .any(|(above, _)| !FORMATTING.contains(&above.as_str()));
-                    if blocked {
-                        // The element goes, and a clone of it is opened where the block's
-                        // contents are: nothing inside it closes, and the depth does not fall.
-                        let (_, weight) = open.remove(at);
-                        self.depth.set(self.depth.get().saturating_sub(weight) + 1);
-                        open.push((name.to_owned(), 1));
-                        return TokenSinkResult::Continue;
-                    }
-                    let freed: usize = open.drain(at..).map(|(_, weight)| weight).sum();
-                    self.depth.set(self.depth.get().saturating_sub(freed));
-                }
-            }
+            Progress::Exceeded => self.progress.set(Progress::Exceeded),
         }
         TokenSinkResult::Continue
     }
