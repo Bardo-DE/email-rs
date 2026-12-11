@@ -1,3 +1,4 @@
+use crate::wire::HTTPS;
 use crate::{Error, ErrorKind, Limit, Limits};
 use http::Uri;
 use std::fmt;
@@ -63,7 +64,7 @@ impl HttpsUrl {
     fn checked(uri: Uri, text: String) -> Result<HttpsUrl, Error> {
         let usable = uri
             .scheme_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            .is_some_and(|s| s.eq_ignore_ascii_case(HTTPS))
             && uri.host().is_some_and(|host| !host.is_empty())
             && uri
                 .authority()

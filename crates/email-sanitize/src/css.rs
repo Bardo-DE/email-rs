@@ -40,6 +40,20 @@ use cssparser::{
 use std::borrow::Cow;
 use std::fmt;
 
+/// The at-rule that loads another sheet, dropped whole (without its `@`).
+const IMPORT_RULE: &str = "import";
+
+/// The property whose value is held to [`PLACED`]. Every declaration of it is read by the walk,
+/// and a text that names it never takes the plain path.
+const POSITION: &str = "position";
+
+/// The `!important` flag's word (after its `!`), which a kept `position` may carry.
+const IMPORTANT: &str = "important";
+
+/// What a function that fetches, and a url token, is written as: a keyword every property that
+/// took the function can still parse.
+const NONE: &str = "none";
+
 /// Functions whose arguments name something to fetch or run. Each call becomes `none`.
 ///
 /// `attr()` is here because CSS Values 5 lets it build a `<url>` from an attribute the sender
@@ -83,7 +97,8 @@ const PLACED: &[&str] = &[
     "revert-layer",
 ];
 
-/// At-rules whose block holds rules rather than declarations.
+/// At-rules whose block holds rules rather than declarations, so the walk goes into it as into
+/// a sheet. The block of any other at-rule is read as declarations.
 const GROUPING: &[&str] = &[
     "media",
     "supports",
@@ -163,7 +178,7 @@ fn plainly_safe(css: &str, cx: &Settings<'_>) -> bool {
     !css.bytes()
         .any(|b| matches!(b, b'\\' | b'<' | b'@' | b'(' | b'/'))
         && !RUNNING.iter().any(|name| contains_ci(css, name))
-        && !contains_ci(css, "position")
+        && !contains_ci(css, POSITION)
         && !cx
             .prefix
             .is_some_and(|prefix| contains_ci(css, &prefix.stem))
@@ -301,7 +316,7 @@ impl Walk {
         }
         let mode = match mode {
             Mode::Rules { at_rule } => match &token {
-                Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => {
+                Token::AtKeyword(name) if name.eq_ignore_ascii_case(IMPORT_RULE) => {
                     skip_declaration(parser);
                     return Walk {
                         mode: Mode::Rules { at_rule },
@@ -331,7 +346,7 @@ impl Walk {
                     && (RUNNING
                         .iter()
                         .any(|running| name.eq_ignore_ascii_case(running))
-                        || (name.eq_ignore_ascii_case("position") && !position_kept(parser)))
+                        || (name.eq_ignore_ascii_case(POSITION) && !position_kept(parser)))
                 {
                     skip_declaration(parser);
                     return Walk {
@@ -418,7 +433,7 @@ fn placed(parser: &mut Parser<'_>) -> bool {
     match parser.next() {
         Err(_) | Ok(Token::Semicolon) => true,
         Ok(Token::Delim('!')) => {
-            matches!(parser.next(), Ok(Token::Ident(word)) if word.eq_ignore_ascii_case("important"))
+            matches!(parser.next(), Ok(Token::Ident(word)) if word.eq_ignore_ascii_case(IMPORTANT))
                 && matches!(parser.next(), Err(_) | Ok(Token::Semicolon))
         }
         Ok(_) => false,
@@ -493,16 +508,14 @@ fn write(parser: &mut Parser<'_>, token: &Token<'_>, out: &mut Out, cx: &Setting
             out.token(token.serialization_type(), &unmarked(&ident));
         }
         Token::Function(name) if FETCHING.iter().any(|f| name.eq_ignore_ascii_case(f)) => {
-            out.token(TokenSerializationType::Ident, "none");
+            out.token(TokenSerializationType::Ident, NONE);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a fetching function is dropped whole: its arguments are skipped and not read"
             )]
             let _ = parser.parse_nested_block(|_| Ok::<(), ParseError<()>>(()));
         }
-        Token::UnquotedUrl(_) | Token::BadUrl(_) => {
-            out.token(TokenSerializationType::Ident, "none")
-        }
+        Token::UnquotedUrl(_) | Token::BadUrl(_) => out.token(TokenSerializationType::Ident, NONE),
         Token::QuotedString(text) => {
             let quoted = Quoted(text).to_string();
             out.token(token.serialization_type(), &quoted.replace('<', "\\3c "));

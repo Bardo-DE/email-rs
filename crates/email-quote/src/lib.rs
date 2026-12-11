@@ -31,21 +31,17 @@ use std::ops::Range;
 /// The range starts and ends at a tag boundary (or at the start or end of a text), so wrapping
 /// it keeps the markup well formed.
 ///
-/// Read with [`Limits::default`]; markup past it has no tail.
+/// Markup past [`Limits::max_input`], or nested past [`Limits::max_depth`], has no tail.
 ///
 /// ```
+/// use email_quote::Limits;
+///
 /// let html = "<p>Yes.</p><blockquote>Ten?</blockquote>";
-/// let tail = email_quote::html_tail(html).expect("a quoted tail");
+/// let tail = email_quote::html_tail(html, &Limits::default()).expect("a quoted tail");
 /// assert_eq!(&html[tail], "<blockquote>Ten?</blockquote>");
 /// ```
 #[must_use]
-pub fn html_tail(html: &str) -> Option<Range<usize>> {
-    html_tail_with(html, &Limits::default())
-}
-
-/// [`html_tail`] with `limits`.
-#[must_use]
-pub fn html_tail_with(html: &str, limits: &Limits) -> Option<Range<usize>> {
+pub fn html_tail(html: &str, limits: &Limits) -> Option<Range<usize>> {
     html::tail(html, limits)
 }
 
@@ -54,27 +50,28 @@ pub fn html_tail_with(html: &str, limits: &Limits) -> Option<Range<usize>> {
 /// two before it that introduce it, or Outlook's divider and everything under it. `None` when
 /// there is no such tail or nothing above it.
 ///
-/// Read with [`Limits::default`]; text past it has no tail.
+/// Text past [`Limits::max_input`] has no tail.
 ///
 /// ```
+/// use email_quote::Limits;
+///
 /// let text = "Sounds good.\n\nOn Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n";
-/// let tail = email_quote::text_tail(text).expect("a quoted tail");
+/// let tail = email_quote::text_tail(text, &Limits::default()).expect("a quoted tail");
 /// assert_eq!(&text[tail], "On Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n");
 /// ```
 #[must_use]
-pub fn text_tail(text: &str) -> Option<Range<usize>> {
-    text_tail_with(text, &Limits::default())
-}
-
-/// [`text_tail`] with `limits`.
-#[must_use]
-pub fn text_tail_with(text: &str, limits: &Limits) -> Option<Range<usize>> {
+pub fn text_tail(text: &str, limits: &Limits) -> Option<Range<usize>> {
     text::tail(text, limits)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, text_tail, text_tail_with};
+    use super::Limits;
+
+    /// [`super::text_tail`] with the default limits.
+    fn text_tail(text: &str) -> Option<std::ops::Range<usize>> {
+        super::text_tail(text, &Limits::default())
+    }
 
     /// Where each plain text's fold starts, as the text from there.
     #[test]
@@ -129,7 +126,7 @@ mod tests {
     #[test]
     fn text_past_the_input_limit_has_no_tail() {
         let limits = Limits::default().with_max_input(8);
-        assert_eq!(text_tail_with("Yes.\n> Ten?\n", &limits), None);
+        assert_eq!(super::text_tail("Yes.\n> Ten?\n", &limits), None);
     }
 
     /// An introduction ends in a colon: a line that only mentions what someone wrote is text.
@@ -172,9 +169,9 @@ mod tests {
     fn many_lines_are_read_without_collecting_them() {
         let limits = Limits::default().with_max_input(usize::MAX);
         let newlines = "\n".repeat(16 * 1024 * 1024);
-        assert_eq!(text_tail_with(&newlines, &limits), None);
+        assert_eq!(super::text_tail(&newlines, &limits), None);
         let quoted = format!("Yes.\n{}", ">\n".repeat(2 * 1024 * 1024));
-        assert_eq!(text_tail_with(&quoted, &limits), Some(5..quoted.len()));
+        assert_eq!(super::text_tail(&quoted, &limits), Some(5..quoted.len()));
         assert_eq!(text_tail(&quoted), None);
     }
 

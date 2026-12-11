@@ -12,10 +12,11 @@
 #![warn(missing_docs)]
 
 mod error;
+mod limits;
 mod record;
 
 pub use error::{Error, ErrorKind, Result};
-pub use record::{
-    AuthorDomain, BimiRecord, DmarcPolicy, DmarcRecord, MAX_RECORD_LEN, MAX_RECORDS, MAX_URL_LEN,
-    enforced,
-};
+/// The URL type of [`BimiRecord`]'s `location` and `evidence`.
+pub use http;
+pub use limits::Limits;
+pub use record::{AuthorDomain, BimiRecord, DmarcPolicy, DmarcRecord, enforced};

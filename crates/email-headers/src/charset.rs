@@ -111,6 +111,27 @@ fn choose(raw: &[u8], foreign: &[&[u8]], probe: usize) -> &'static Encoding {
     guess(foreign, hints.tld.as_deref(), probe)
 }
 
+/// The labels the Encoding Standard gives US-ASCII (<https://encoding.spec.whatwg.org/#names-and-labels>,
+/// "windows-1252"), lower case. It maps every one of them to windows-1252, so a declaration of one
+/// is not taken as the charset of a field with 8-bit bytes in it: see [`usable`].
+const ASCII_LABELS: [&str; 9] = [
+    "us-ascii",
+    "ascii",
+    "us",
+    "ansi_x3.4-1968",
+    "iso646-us",
+    "iso-ir-6",
+    "csascii",
+    "cp367",
+    "ibm367",
+];
+
+/// The `Content-Type` parameter that names a part's charset (RFC 2045 §5.1, RFC 2046 §4.1.2).
+const CHARSET_PARAMETER: &str = "charset";
+
+/// The `Content-Type` type of a part whose text carries a charset (RFC 2046 §4.1).
+const TEXT_TYPE: &str = "text";
+
 /// A declared charset worth trying.
 ///
 /// Not UTF-8 — the field already failed to be UTF-8, and a sender who declares UTF-8 and writes
@@ -120,19 +141,11 @@ fn choose(raw: &[u8], foreign: &[&[u8]], probe: usize) -> &'static Encoding {
 /// anything that does not keep ASCII as ASCII (UTF-16, ISO-2022-JP), since the field's colon,
 /// brackets and line breaks are ASCII and must survive the decode.
 fn usable(label: &str) -> Option<&'static Encoding> {
-    const ASCII: &[&str] = &[
-        "us-ascii",
-        "ascii",
-        "us",
-        "ansi_x3.4-1968",
-        "iso646-us",
-        "iso-ir-6",
-        "csascii",
-        "cp367",
-        "ibm367",
-    ];
     let label = label.trim().trim_matches('"');
-    if ASCII.iter().any(|ascii| label.eq_ignore_ascii_case(ascii)) {
+    if ASCII_LABELS
+        .iter()
+        .any(|ascii| label.eq_ignore_ascii_case(ascii))
+    {
         return None;
     }
     let encoding = Encoding::for_label_no_replacement(label.as_bytes())?;
@@ -182,12 +195,12 @@ fn hints(raw: &[u8]) -> Hints {
     };
     let charset = |part: mail_parser::MessagePart<'_>| {
         part.content_type()
-            .and_then(|ct| ct.attribute("charset"))
+            .and_then(|ct| ct.attribute(CHARSET_PARAMETER))
             .map(str::to_owned)
     };
     let is_text = |part: &mail_parser::MessagePart<'_>| {
         part.content_type()
-            .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text"))
+            .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case(TEXT_TYPE))
     };
     let declared = message
         .parts()

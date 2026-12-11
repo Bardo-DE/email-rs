@@ -10,6 +10,7 @@
 //! a way a browser would not have read; nothing that fetches or runs gets through.
 
 use crate::css::{self, Context, Settings};
+use crate::vocabulary::{BGCOLOR, BODY, STYLE};
 use html5ever::TokenizerResult;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
@@ -17,6 +18,9 @@ use html5ever::tokenizer::{
     Tag, TagKind, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use std::cell::{Cell, RefCell};
+
+/// The `text` attribute of a `<body>`: the legacy colour of its text.
+const TEXT: &str = "text";
 
 struct Sink {
     body: RefCell<Option<Tag>>,
@@ -30,7 +34,7 @@ impl TokenSink for Sink {
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
         if let TagToken(tag) = token
             && tag.kind == TagKind::StartTag
-            && &*tag.name == "body"
+            && &*tag.name == BODY
             && self.body.borrow().is_none()
         {
             *self.body.borrow_mut() = Some(tag);
@@ -88,8 +92,8 @@ pub(crate) fn body_style(html: &str, cx: &Settings<'_>) -> Option<String> {
     let attributes = tag.attrs.iter().filter_map(|attribute| {
         let value = attribute.value.as_ref();
         match &*attribute.name.local {
-            "bgcolor" => colour(value).map(|colour| format!("background-color:{colour}")),
-            "text" => colour(value).map(|colour| format!("color:{colour}")),
+            BGCOLOR => colour(value).map(|colour| format!("background-color:{colour}")),
+            TEXT => colour(value).map(|colour| format!("color:{colour}")),
             _ => None,
         }
     });
@@ -97,7 +101,7 @@ pub(crate) fn body_style(html: &str, cx: &Settings<'_>) -> Option<String> {
     let style = tag
         .attrs
         .iter()
-        .find(|a| &*a.name.local == "style")
+        .find(|a| &*a.name.local == STYLE)
         .map(|style| css::scrub(style.value.as_ref(), Context::Declarations, cx))
         .map(|scrubbed| scrubbed.trim().trim_end_matches(';').to_owned())
         .filter(|trimmed| !trimmed.is_empty());

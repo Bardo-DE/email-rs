@@ -9,11 +9,12 @@ behind a toggle, strip it, count it) is yours.
 let html = "<p>Sounds good.</p>\
             <div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:</div>\
             <blockquote>Ten?</blockquote></div>";
-let tail = email_quote::html_tail(html).expect("a quoted tail");
+let limits = email_quote::Limits::default();
+let tail = email_quote::html_tail(html, &limits).expect("a quoted tail");
 assert!(html[tail].starts_with("<div class=\"gmail_quote\">"));
 
 let text = "Sounds good.\n\nOn Mon, 3 Jun 2026, Ada wrote:\n> Ten?\n";
-assert_eq!(email_quote::text_tail(text), Some(14..text.len()));
+assert_eq!(email_quote::text_tail(text, &limits), Some(14..text.len()));
 
 assert!(email_quote::is_attribution("Le 3 mars, Bea a écrit :"));
 ```

@@ -6,16 +6,18 @@ message is strict enough to show its sender's logo. The DNS lookups, the fetch o
 the check of its certificate are yours; this reads the TXT strings you give it.
 
 ```rust
-use bimi::{AuthorDomain, BimiRecord, DmarcPolicy, DmarcRecord, enforced};
+use bimi::{AuthorDomain, BimiRecord, DmarcPolicy, DmarcRecord, Limits, enforced};
+
+let limits = Limits::default();
 
 // The TXT strings at `default._bimi.<domain>` and `_dmarc.<domain>`, one string per record
 // (a record DNS split into 255-byte character-strings is concatenated first).
 let bimi_txts = ["v=BIMI1; l=https://brand.example/logo.svg; a=https://brand.example/vmc.pem"];
-let record = BimiRecord::select(bimi_txts).expect("one BIMI record").expect("a usable one");
+let record = BimiRecord::select(bimi_txts, &limits).expect("one BIMI record").expect("a usable one");
 assert_eq!(record.location.unwrap().to_string(), "https://brand.example/logo.svg");
 
 let dmarc_txts = ["v=spf1 -all", "v=DMARC1; p=reject; rua=mailto:d@brand.example"];
-let dmarc = DmarcRecord::select(dmarc_txts).expect("one DMARC record").expect("a policy");
+let dmarc = DmarcRecord::select(dmarc_txts, &limits).expect("one DMARC record").expect("a policy");
 assert_eq!(dmarc.policy, DmarcPolicy::Reject);
 assert!(enforced(AuthorDomain::Organizational(Some(&dmarc))));
 ```
@@ -24,7 +26,7 @@ assert!(enforced(AuthorDomain::Organizational(Some(&dmarc))));
 
 - `v=BIMI1` must come first and be exact; tag names are any case; tags this crate does not know
   are ignored; `l` and `a` appear at most once and are each empty or one `https:` URL with a host,
-  no credentials and at most `MAX_URL_LEN` bytes. A comma-separated list (an older draft) is
+  no credentials and at most `Limits::max_url_len` bytes. A comma-separated list (an older draft) is
   refused rather than guessed at. The URLs are `http::Uri` values: http 1.x is a public
   dependency of this crate.
 - A TXT string is a candidate when it opens with `v=BIMI1` (or `v=DMARC1`), whatever its length;
@@ -40,7 +42,7 @@ assert!(enforced(AuthorDomain::Organizational(Some(&dmarc))));
   `AuthorDomain` naming the records found). That the message passed DMARC for the author domain
   is for the caller to establish from its own authentication results: pass `enforced` only for
   messages that did.
-- A TXT string longer than `MAX_RECORD_LEN` is refused unread, and a name with more than
-  `MAX_RECORDS` strings is read as having no record.
+- A TXT string longer than `Limits::max_record_len` is refused unread, and a name with more than
+  `Limits::max_records` strings is read as having no record.
 
 Licensed under MIT or Apache-2.0, at your option.

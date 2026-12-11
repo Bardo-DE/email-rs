@@ -92,8 +92,8 @@ The CSS is tokenized with `cssparser`, the tokenizer a browser engine uses, so a
   markup;
 - anything nested past `Limits::max_css_depth`: the declaration or rule holding it.
 
-`scrub_declarations` and `scrub_stylesheet` run the scrub on their own, with the default
-`Limits`; `scrub_declarations_with` and `scrub_stylesheet_with` take the caller's.
+`scrub_declarations` and `scrub_stylesheet` run the scrub on their own, with the `Limits` the
+caller gives (only `max_css_depth` applies).
 
 **Residual.** Animations and transitions are kept, so a hostile mail can spend a frame's time;
 and `position: absolute` can cover the rest of its frame. Neither reaches outside the frame. A

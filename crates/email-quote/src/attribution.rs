@@ -18,6 +18,29 @@ pub(crate) const LONGEST: usize = 400;
 /// ("schrieb Ada Lovelace:").
 const NAME_WORDS: usize = 4;
 
+/// What marks a token as a link rather than a word, so that a phrase inside it ("wrote" in
+/// `https://example.test/wrote`) is not an introduction: a scheme's `://`, a bare host written
+/// from `www.`, a `mailto:` address. A heuristic, not URL parsing: a line's tokens are cut at
+/// white space and a link has none.
+const URL_MARKERS: UrlMarkers = UrlMarkers {
+    scheme_separator: "://",
+    www_prefix: "www.",
+    mailto_prefix: "mailto:",
+};
+
+/// The parts of [`URL_MARKERS`].
+struct UrlMarkers {
+    /// Inside the token: it has a scheme.
+    scheme_separator: &'static str,
+    /// Opens the token: a host written without a scheme.
+    www_prefix: &'static str,
+    /// Opens the token: an address with the `mailto:` scheme, which has no `//` after it.
+    mailto_prefix: &'static str,
+}
+
+/// The colons that end an introduction: ASCII, and the full-width one CJK clients write.
+const COLONS: [char; 2] = [':', '：'];
+
 /// One language's way of introducing a quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -85,7 +108,7 @@ fn ends_with_phrase(line: &str, phrase: &str) -> bool {
                 .get(end..)
                 .unwrap_or("")
                 .trim()
-                .strip_suffix([':', '：'])
+                .strip_suffix(COLONS)
                 .is_some_and(|name| name.split_whitespace().count() <= NAME_WORDS)
     })
 }
@@ -112,7 +135,9 @@ fn inside_url(line: &str, index: usize) -> bool {
     let Some(token) = line.get(start..end) else {
         return false;
     };
-    token.contains("://") || token.starts_with("www.") || token.starts_with("mailto:")
+    token.contains(URL_MARKERS.scheme_separator)
+        || token.starts_with(URL_MARKERS.www_prefix)
+        || token.starts_with(URL_MARKERS.mailto_prefix)
 }
 
 /// Whether `line` is Outlook's divider over the message it quotes: a title between dashes, in

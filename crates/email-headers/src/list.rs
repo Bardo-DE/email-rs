@@ -16,6 +16,7 @@
 
 use crate::header::value_text;
 use crate::mailto::MailtoUri;
+use crate::wire::{HTTP, HTTPS, MAILTO};
 use crate::{HttpsUrl, Limits};
 use http::Uri;
 use mail_parser::{Header, HeaderForm, HeaderName, Headers};
@@ -170,7 +171,7 @@ fn posts_to(value: &str, limits: &Limits) -> Vec<String> {
         .iter()
         .find_map(|uri| {
             let (scheme, rest) = uri.split_once(':')?;
-            if !scheme.eq_ignore_ascii_case("mailto") {
+            if !scheme.eq_ignore_ascii_case(MAILTO) {
                 return None;
             }
             let mailto = MailtoUri::after_scheme(rest, limits).ok()?;
@@ -213,12 +214,12 @@ fn method_of(uri: &str, claimed: bool, limits: &Limits) -> (Option<Unsubscribe>,
         return (None, claimed);
     };
     match scheme.to_ascii_lowercase().as_str() {
-        "mailto" => (mailto(rest, limits).map(Unsubscribe::Mailto), claimed),
-        "https" if !claimed => match HttpsUrl::parse(uri, limits) {
+        MAILTO => (mailto(rest, limits).map(Unsubscribe::Mailto), claimed),
+        HTTPS if !claimed => match HttpsUrl::parse(uri, limits) {
             Ok(url) => (Some(Unsubscribe::OneClick { url }), true),
             Err(_) => (web(uri), claimed),
         },
-        "https" | "http" => (web(uri), claimed),
+        HTTPS | HTTP => (web(uri), claimed),
         // `ftp:`, `javascript:`, `data:`, and anything else nobody should act on.
         _ => (None, claimed),
     }
@@ -226,11 +227,9 @@ fn method_of(uri: &str, claimed: bool, limits: &Limits) -> (Option<Unsubscribe>,
 
 fn web(uri: &str) -> Option<Unsubscribe> {
     let parsed = Uri::from_str(uri).ok()?;
-    let http = parsed.scheme_str().is_some_and(|scheme| {
-        ["http", "https"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
-    });
+    let http = parsed
+        .scheme_str()
+        .is_some_and(|scheme| [HTTP, HTTPS].iter().any(|s| scheme.eq_ignore_ascii_case(s)));
     let host = parsed.host().is_some_and(|host| !host.is_empty());
     (http && host).then(|| Unsubscribe::Web {
         url: uri.to_owned(),

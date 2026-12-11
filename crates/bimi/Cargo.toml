@@ -14,7 +14,8 @@ keywords = ["email", "bimi", "dmarc", "brand", "dns"]
 categories = ["email", "parser-implementations"]
 
 [dependencies]
-# The type of the `l=` and `a=` URLs; http 1.x is part of this crate's public API.
+# A public dependency: re-exported as `bimi::http`. The type of the `l=` and `a=` URLs
+# (`BimiRecord::location`, `BimiRecord::evidence`).
 http.workspace = true
 thiserror.workspace = true
 

@@ -11,20 +11,24 @@
 )]
 #![warn(missing_docs)]
 
-pub mod authres;
-pub mod charset;
+mod authres;
+mod charset;
 pub mod date;
 mod error;
 mod header;
 mod https_url;
 mod limits;
-pub mod list;
-pub mod mailto;
-pub mod receipt;
+mod list;
+mod mailto;
+mod receipt;
+mod wire;
 
 pub use authres::{AuthResult, AuthenticationResults, Resinfo, Trusted};
 pub use charset::decode_headers;
 pub use error::{Error, ErrorKind, Limit, Result};
+/// The URL type of [`HttpsUrl`]: [`HttpsUrl::as_uri`] gives an [`http::Uri`], and `HttpsUrl`
+/// converts to and from one.
+pub use http;
 pub use https_url::HttpsUrl;
 pub use limits::Limits;
 pub use list::{ListHeaders, ListId, ONE_CLICK, Unsubscribe};

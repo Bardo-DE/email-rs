@@ -205,12 +205,32 @@ fn the_scrub_functions_take_limits() {
     let deep = "color:red;width:calc(((1px)));margin:0";
     let shallow = Limits::default().with_max_css_depth(2);
     assert_eq!(
-        email_sanitize::scrub_declarations_with(deep, &shallow),
+        email_sanitize::scrub_declarations(deep, &shallow),
         "color:red;margin:0"
     );
-    assert_eq!(email_sanitize::scrub_declarations(deep), deep);
     assert_eq!(
-        email_sanitize::scrub_stylesheet_with("a{b:(((c)))} i{j:k}", &shallow),
+        email_sanitize::scrub_declarations(deep, &Limits::default()),
+        deep
+    );
+    assert_eq!(
+        email_sanitize::scrub_stylesheet("a{b:(((c)))} i{j:k}", &shallow),
         "a{} i{j:k}"
     );
+}
+
+/// What the parser takes as void opens nothing, whether the standard still lists it or not: a
+/// mail of old `<basefont>` and `<bgsound>` tags is as flat to html5ever as one of `<br>`.
+#[test]
+fn void_elements_old_and_new_hold_nothing() {
+    let pad = "<!-- ".to_owned() + &"-".repeat(400) + " -->";
+    let sanitizer = Sanitizer::builder()
+        .limits(Limits::default().with_max_depth(8))
+        .build()
+        .expect("a sanitizer");
+    for tag in [
+        "br", "img", "wbr", "basefont", "bgsound", "param", "keygen", "frame",
+    ] {
+        let html = format!("{pad}<div>{}x</div>", format!("<{tag}>").repeat(50));
+        assert!(sanitizer.sanitize(&html).is_ok(), "{tag}");
+    }
 }

@@ -5,13 +5,18 @@
 //! [`crate::date`] replaces one field of a message nobody has parsed. There is no parse to take
 //! offsets from there; the readers of the other modules take mail-parser's views instead.
 
+use crate::wire::{CR_BYTE, CRLF, FOLDING_WHITE_SPACE, LF, LF_BYTE};
+use mail_parser::HeaderName;
+
 /// The header block, and everything from the blank line that ends it (CRLF or a bare LF).
 ///
 /// A message with no blank line is all header, which is what a reader would make of it too.
 #[must_use]
 pub(crate) fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
     let start = lines(message)
-        .find_map(|(start, line)| matches!(line, b"\r\n" | b"\n").then_some(start))
+        .find_map(|(start, line)| {
+            (line == CRLF.as_bytes() || line == LF.as_bytes()).then_some(start)
+        })
         .unwrap_or(message.len());
     message.split_at(start)
 }
@@ -19,7 +24,7 @@ pub(crate) fn split_head(message: &[u8]) -> (&[u8], &[u8]) {
 /// The lines of `bytes`, each with its terminator and the offset it starts at.
 fn lines(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     bytes
-        .split_inclusive(|&b| b == b'\n')
+        .split_inclusive(|&b| b == LF_BYTE)
         .scan(0, |start, line| {
             let at = *start;
             *start += line.len();
@@ -34,7 +39,12 @@ pub(crate) fn fields(head: &[u8]) -> Vec<&[u8]> {
     // A line that opens with white space continues the field above it (RFC 5322 §2.2.3); any
     // other line but the first starts a field.
     let cuts: Vec<usize> = lines(head)
-        .filter(|&(start, line)| start > 0 && !matches!(line.first(), Some(b' ' | b'\t')))
+        .filter(|&(start, line)| {
+            start > 0
+                && !line
+                    .first()
+                    .is_some_and(|b| FOLDING_WHITE_SPACE.contains(b))
+        })
         .map(|(start, _)| start)
         .collect();
     let starts = std::iter::once(0).chain(cuts.iter().copied());
@@ -49,11 +59,15 @@ pub(crate) fn fields(head: &[u8]) -> Vec<&[u8]> {
 /// A field's name, without the space some senders put before the colon; `None` for a line with
 /// no colon, or whose name is not an RFC 5322 field name (§3.6.8: printable US-ASCII, 33 to 126,
 /// except the colon), such as `Foo Bar`: that line names nothing.
+///
+/// A name this crate knows is one of mail-parser's [`HeaderName`] variants, which compare without
+/// regard to case; any other is [`HeaderName::Other`], as written.
 #[must_use]
-pub(crate) fn name(field: &[u8]) -> Option<&[u8]> {
+pub(crate) fn name(field: &[u8]) -> Option<HeaderName<'_>> {
     let colon = field.iter().position(|&b| b == b':')?;
     let name = field.get(..colon)?.trim_ascii();
-    (!name.is_empty() && name.iter().all(|b| b.is_ascii_graphic())).then_some(name)
+    // Printable US-ASCII is UTF-8, so the conversion refuses nothing the check above let by.
+    HeaderName::parse(std::str::from_utf8(name).ok()?)
 }
 
 /// A field's value as text: the bytes after the colon with the line breaks of its folding taken
@@ -63,7 +77,7 @@ pub(crate) fn value_text(value: &[u8]) -> String {
     let unfolded: Vec<u8> = value
         .iter()
         .copied()
-        .filter(|&b| b != b'\r' && b != b'\n')
+        .filter(|&b| b != CR_BYTE && b != LF_BYTE)
         .collect();
     String::from_utf8_lossy(&unfolded).trim().to_owned()
 }
@@ -90,13 +104,16 @@ mod tests {
 
     #[test]
     fn a_name_is_what_comes_before_the_colon() {
-        assert_eq!(name(b"Date : x\r\n"), Some(&b"Date"[..]));
+        assert_eq!(name(b"Date : x\r\n"), Some(HeaderName::Date));
         assert_eq!(name(b"Date\r\n"), None);
         assert_eq!(name(b"Foo Bar: x\r\n"), None);
         assert_eq!(name(b": x\r\n"), None);
         assert_eq!(name("Fr\u{f6}m: x".as_bytes()), None);
         assert_eq!(name(b"Foo\tBar: v\r\n"), None);
-        assert_eq!(name(b"X-Odd.Name_1: v\r\n"), Some(&b"X-Odd.Name_1"[..]));
+        assert_eq!(
+            name(b"X-Odd.Name_1: v\r\n"),
+            Some(HeaderName::Other("X-Odd.Name_1".into()))
+        );
     }
 
     #[test]

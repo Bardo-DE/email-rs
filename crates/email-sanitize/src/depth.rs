@@ -38,11 +38,25 @@ use html5ever::tokenizer::{
 };
 use std::cell::Cell;
 
-/// Elements with no content and no end tag.
-const VOID: [&str; 16] = [
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr", "keygen", "frame",
+/// Elements with no content and no end tag: the HTML Living Standard's void elements
+/// (<https://html.spec.whatwg.org/#void-elements>).
+const VOID: [&str; 13] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
 ];
+
+/// Void elements the standard no longer lists, which html5ever's tree builder still takes as
+/// void: a start tag of any of these is inserted and popped at once (`basefont` and `bgsound`
+/// by the in-head rules, as `link` and `meta` are), so it never holds what follows.
+const LEGACY_VOID: [&str; 5] = ["basefont", "bgsound", "frame", "keygen", "param"];
+
+/// Whether a start tag named `name` opens nothing: a [`VOID`] or [`LEGACY_VOID`] element.
+fn is_void(name: &str) -> bool {
+    VOID.contains(&name) || LEGACY_VOID.contains(&name)
+}
+
+/// The element that implies a body for its rows in what a sender wrote, and so counts for more.
+const TABLE: &str = "table";
 
 /// Elements the parser's adoption agency algorithm repairs when they are closed out of order.
 const FORMATTING: [&str; 14] = [
@@ -127,10 +141,10 @@ impl Rules {
     fn step(self, stack: Stack, tag: &Tag) -> Progress {
         let name: &str = &tag.name;
         match tag.kind {
-            TagKind::StartTag if VOID.contains(&name) => Progress::Within(stack),
+            TagKind::StartTag if is_void(name) => Progress::Within(stack),
             TagKind::StartTag => {
                 // A table implies a body for its rows, in what a sender wrote.
-                let weight = if name == "table" { self.table } else { 1 };
+                let weight = if name == TABLE { self.table } else { 1 };
                 let depth = stack.depth + weight;
                 if depth > self.max {
                     return Progress::Exceeded;

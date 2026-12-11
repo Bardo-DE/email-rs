@@ -7,7 +7,9 @@
 //! carry is dropped, as RFC 6068 §3 and §7 advise: a link is written by a stranger, and headers
 //! such as `In-Reply-To`, `From` or anything naming a file are not the stranger's to set.
 
+use crate::wire::{CR_BYTE, CRLF, LF, MAILTO};
 use crate::{Error, ErrorKind, Limit, Limits};
+use std::str::FromStr;
 
 /// What a `mailto:` URI asks for.
 ///
@@ -35,7 +37,7 @@ pub struct MailtoUri {
     pub body: String,
 }
 
-impl std::str::FromStr for MailtoUri {
+impl FromStr for MailtoUri {
     type Err = Error;
 
     /// Read `uri` with [`Limits::default`]; see [`MailtoUri::parse`].
@@ -64,7 +66,7 @@ impl MailtoUri {
             .trim()
             .split_once(':')
             .ok_or(Error::new(ErrorKind::NotMailto))?;
-        if !scheme.eq_ignore_ascii_case("mailto") {
+        if !scheme.eq_ignore_ascii_case(MAILTO) {
             return Err(Error::new(ErrorKind::NotMailto));
         }
         Self::after_scheme(rest, limits)
@@ -106,8 +108,8 @@ impl MailtoUri {
                 .next()
                 .map(percent_decode)
                 .unwrap_or_default()
-                .replace("\r\n", "\n")
-                .replace('\r', "\n"),
+                .replace(CRLF, LF)
+                .replace(char::from(CR_BYTE), LF),
         };
         if out.to.len() + out.cc.len() + out.bcc.len() > limits.max_recipients() {
             return Err(Error::limit(Limit::Recipients));
@@ -116,7 +118,8 @@ impl MailtoUri {
     }
 }
 
-/// The fields of a `mailto:` URI this reader keeps.
+/// The fields of a `mailto:` URI this reader keeps (RFC 6068 §2), compared without regard to
+/// case. Any other `hfname` is dropped (module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     To,
@@ -124,6 +127,29 @@ enum Kind {
     Bcc,
     Subject,
     Body,
+}
+
+impl Kind {
+    /// Each kept field's name, lower case: the one place the wire text and the kind meet.
+    const NAMES: [(&'static str, Kind); 5] = [
+        ("to", Kind::To),
+        ("cc", Kind::Cc),
+        ("bcc", Kind::Bcc),
+        ("subject", Kind::Subject),
+        ("body", Kind::Body),
+    ];
+}
+
+impl FromStr for Kind {
+    type Err = ();
+
+    /// The kept field `name` is, without regard to case.
+    fn from_str(name: &str) -> Result<Kind, ()> {
+        Kind::NAMES
+            .iter()
+            .find_map(|&(text, kind)| text.eq_ignore_ascii_case(name).then_some(kind))
+            .ok_or(())
+    }
 }
 
 /// One `name=value` of a URI's query, its value still as written.
@@ -137,21 +163,14 @@ impl<'a> Field<'a> {
     /// The field `text` is, or `None` for a part with no `=` or a name this reader drops.
     fn read(text: &'a str) -> Option<Field<'a>> {
         let (name, value) = text.split_once('=')?;
-        let kind = match percent_decode(name).to_ascii_lowercase().as_str() {
-            "to" => Kind::To,
-            "cc" => Kind::Cc,
-            "bcc" => Kind::Bcc,
-            "subject" => Kind::Subject,
-            "body" => Kind::Body,
-            _ => return None,
-        };
+        let kind = percent_decode(name).parse().ok()?;
         Some(Field { kind, value })
     }
 }
 
 /// A subject's line breaks, and any other control character, as spaces; a CRLF is one space.
 fn one_line(text: &str) -> String {
-    text.replace("\r\n", " ")
+    text.replace(CRLF, " ")
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

@@ -21,7 +21,8 @@ thiserror.workspace = true
 # `full_encoding`: without it every multi-byte charset (Big5, GBK, Shift_JIS, EUC-KR) in an
 # encoded-word is decoded as if it were UTF-8, which is to say lost.
 mail-parser.workspace = true
-# The URL type of `HttpsUrl`, which is what an HTTP client takes; the type only, no I/O.
+# A public dependency: re-exported as `email_headers::http`. The URL type of `HttpsUrl`
+# (`as_uri`, `From<HttpsUrl> for Uri`), which is what an HTTP client takes; the type only, no I/O.
 http.workspace = true
 # `%XX` in `mailto:` (`mailto.rs`).
 percent-encoding.workspace = true

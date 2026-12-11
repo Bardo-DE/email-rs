@@ -17,6 +17,7 @@ mod depth;
 mod error;
 mod limits;
 mod sanitizer;
+mod vocabulary;
 
 pub use error::{Config, Error, ErrorKind, Limit, Result};
 pub use limits::Limits;
@@ -25,51 +26,39 @@ pub use sanitizer::{Builder, Css, RemoteImages, Sanitized, Sanitizer};
 use std::borrow::Cow;
 
 /// A declaration list (the value of a `style` attribute) with everything in it that fetches or
-/// runs taken out: see the README for what is removed. Nothing is
-/// reserved, and nesting past [`Limits::default`]'s `max_css_depth` drops the declaration
-/// holding it.
+/// runs taken out: see the README for what is removed. Nothing is reserved, and nesting past
+/// [`max_css_depth`](Limits::max_css_depth) drops the declaration holding it; no other bound of
+/// `limits` applies.
 ///
 /// Borrows `css` back when there was nothing to change.
 ///
 /// ```
-/// let scrubbed = email_sanitize::scrub_declarations("color:red;background:url(https://t.example/x)");
+/// use email_sanitize::{Limits, scrub_declarations};
+///
+/// let limits = Limits::default();
+/// let scrubbed = scrub_declarations("color:red;background:url(https://t.example/x)", &limits);
 /// assert_eq!(scrubbed, "color:red;background:none");
+///
+/// let limits = limits.with_max_css_depth(1);
+/// assert_eq!(scrub_declarations("color:red;width:calc((1px))", &limits), "color:red;");
 /// ```
 #[must_use]
-pub fn scrub_declarations(css: &str) -> Cow<'_, str> {
-    scrub_declarations_with(css, &Limits::default())
-}
-
-/// [`scrub_declarations`] with `limits` in place of the defaults: only
-/// [`max_css_depth`](Limits::max_css_depth) applies.
-///
-/// ```
-/// use email_sanitize::{Limits, scrub_declarations_with};
-///
-/// let limits = Limits::default().with_max_css_depth(1);
-/// assert_eq!(scrub_declarations_with("color:red;width:calc((1px))", &limits), "color:red;");
-/// ```
-#[must_use]
-pub fn scrub_declarations_with<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
+pub fn scrub_declarations<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
     css::scrub(css, css::Context::Declarations, &settings(limits))
 }
 
 /// A stylesheet (the text of a `<style>` element) with everything in it that fetches or runs
-/// taken out, and `@import` removed. Borrows `css` back when there was nothing to change.
+/// taken out, and `@import` removed. Borrows `css` back when there was nothing to change. Only
+/// [`max_css_depth`](Limits::max_css_depth) of `limits` applies.
 ///
 /// ```
-/// let scrubbed = email_sanitize::scrub_stylesheet("@import url(https://t.example/s.css); p{margin:0}");
-/// assert_eq!(scrubbed, " p{margin:0}");
+/// use email_sanitize::{Limits, scrub_stylesheet};
+///
+/// let css = "@import url(https://t.example/s.css); p{margin:0}";
+/// assert_eq!(scrub_stylesheet(css, &Limits::default()), " p{margin:0}");
 /// ```
 #[must_use]
-pub fn scrub_stylesheet(css: &str) -> Cow<'_, str> {
-    scrub_stylesheet_with(css, &Limits::default())
-}
-
-/// [`scrub_stylesheet`] with `limits` in place of the defaults: only
-/// [`max_css_depth`](Limits::max_css_depth) applies.
-#[must_use]
-pub fn scrub_stylesheet_with<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
+pub fn scrub_stylesheet<'a>(css: &'a str, limits: &Limits) -> Cow<'a, str> {
     css::scrub(css, css::Context::Rules, &settings(limits))
 }
 

@@ -1,5 +1,6 @@
 use crate::css::{self, Context, Prefix, Settings};
 use crate::depth::Reading;
+use crate::vocabulary::{BGCOLOR, CID, CLASS, HTTP, HTTPS, ID, STYLE};
 use crate::{Config, Error, ErrorKind, Limits, Result, body, depth};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -446,34 +447,33 @@ fn compile(
     // when the program opted in". The attribute filter applies that second rule to attributes
     // ammonia has already scheme-checked.
     let mut builder = ammonia::Builder::new();
+    for tag in CITING {
+        builder.rm_tag_attributes(tag, &[CITE]);
+    }
     match css {
         Css::Scrubbed => {
             builder
-                .rm_clean_content_tags(&["style"])
-                .add_tags(&["style", "font", "center"])
+                .rm_clean_content_tags(&[STYLE])
+                .add_tags(&SCRUBBED_TAGS)
                 .add_generic_attributes(&PRESENTATIONAL);
         }
         Css::Removed => {
             for (tag, _) in &styles {
-                builder.add_tag_attributes(*tag, &["style"]);
+                builder.add_tag_attributes(*tag, &[STYLE]);
             }
         }
     }
     let reserved = prefix.clone();
     let max_depth = limits.max_css_depth();
     builder
-        .url_schemes(HashSet::from(["http", "https", "mailto", "cid"]))
+        .url_schemes(HashSet::from(URL_SCHEMES))
         .url_relative(ammonia::UrlRelative::Deny)
         .link_rel(Some("noopener noreferrer"))
         .set_tag_attribute_value("a", "target", "_blank")
         .strip_comments(true)
         .add_clean_content_tags(&UNRENDERED)
-        .rm_tag_attributes("blockquote", &["cite"])
-        .rm_tag_attributes("del", &["cite"])
-        .rm_tag_attributes("ins", &["cite"])
-        .rm_tag_attributes("q", &["cite"])
         .attribute_filter(move |element, attribute, value| {
-            if attribute == "style" {
+            if attribute == STYLE {
                 let cx = Settings {
                     prefix: reserved.as_ref(),
                     max_depth,
@@ -489,7 +489,7 @@ fn compile(
                     }
                 };
             }
-            if attribute == "class" || attribute == "id" {
+            if attribute == CLASS || attribute == ID {
                 return match &reserved {
                     Some(prefix) => not_reserved(value, prefix),
                     None => Some(Cow::Borrowed(value)),
@@ -498,14 +498,14 @@ fn compile(
             if fetches_on_render(attribute) {
                 let url = ammonia::Url::parse(value).ok();
                 let kept = url.as_ref().is_some_and(|url| match url.scheme() {
-                    "cid" => true,
-                    "http" | "https" => remote == RemoteImages::Allowed,
+                    CID => true,
+                    HTTP | HTTPS => remote == RemoteImages::Allowed,
                     _ => false,
                 });
                 // Only `http`/`https` are a fetch a reader could choose to allow: a
                 // `javascript:` or `data:` src is not something to offer, and counting it would
                 // put the button in front of a user whose answer can only make things worse.
-                if let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) {
+                if let Some(url) = url.filter(|url| matches!(url.scheme(), HTTP | HTTPS)) {
                     SEEN.with_borrow_mut(|seen| {
                         if !kept {
                             seen.blocked += 1;
@@ -568,13 +568,32 @@ const UNRENDERED: [&str; 13] = [
     "select", "datalist", "option",
 ];
 
+/// The elements kept beyond ammonia's own with [`Css::Scrubbed`]: `style`, so a sender's sheets
+/// stay (scrubbed), and the legacy layout elements `font` and `center`, which mail written for
+/// old clients is laid out with.
+const SCRUBBED_TAGS: [&str; 3] = [STYLE, "font", "center"];
+
+/// The URL schemes an attribute may have and be kept (an ammonia setting, global to the document):
+/// the two a reader can follow or choose to fetch from, `mailto:` for a link that writes, and
+/// `cid:` for an image that is a part of the message. Everything else (`javascript:`, `data:`,
+/// `file:`) is removed with its attribute. [`HTTP`] and [`HTTPS`] are further held back on
+/// attributes that fetch when drawn, until the program opts in.
+const URL_SCHEMES: [&str; 4] = [HTTP, HTTPS, "mailto", CID];
+
+/// The attribute that names the document a quotation or an edit is from: a URL nothing draws and
+/// a reader can mistake for the sender's own page, removed from [`CITING`].
+const CITE: &str = "cite";
+
+/// The elements that take [`CITE`].
+const CITING: [&str; 4] = ["blockquote", "del", "ins", "q"];
+
 /// The attributes a sender's layout is written in, kept with [`Css::Scrubbed`]. `background` is
-/// not among them: it is a fetch, and `fetches_on_render` drops it.
+/// not among them: it is a fetch, and [`FETCHING_ATTRIBUTES`] drops it.
 const PRESENTATIONAL: [&str; 14] = [
-    "style",
-    "class",
-    "id",
-    "bgcolor",
+    STYLE,
+    CLASS,
+    ID,
+    BGCOLOR,
     "width",
     "height",
     "align",
@@ -590,11 +609,19 @@ const PRESENTATIONAL: [&str; 14] = [
 /// Attributes that cause a fetch when the document is shown.
 ///
 /// `href` on an anchor is a click, not a fetch. `srcset`, `poster` and `background` are not on
-/// the allowlist; matching them here drops them if a later edit allows the attribute without
+/// the allowlist; listing them here drops them if a later edit allows the attribute without
 /// also scheme-checking it. Ammonia does not treat `srcset` as a URL.
+const FETCHING_ATTRIBUTES: [&str; 4] = ["src", "srcset", "poster", "background"];
+
+/// Whether `attribute` is one of [`FETCHING_ATTRIBUTES`].
 fn fetches_on_render(attribute: &str) -> bool {
-    matches!(attribute, "src" | "srcset" | "poster" | "background")
+    FETCHING_ATTRIBUTES.contains(&attribute)
 }
+
+/// The elements whose content ammonia removes with them by default, which [`UNRENDERED`] does not
+/// repeat: `script`, and `style` (kept as a sheet under [`Css::Scrubbed`], but never given a
+/// `style` attribute of its own).
+const AMMONIA_CLEAN_CONTENT: [&str; 2] = ["script", STYLE];
 
 /// Whether `tag` can be given a `style` attribute by [`Builder::style_attribute`]: a lower-case
 /// element name (ASCII letters, digits and `-`, which is how the parser names every element it
@@ -605,7 +632,6 @@ fn can_carry_style(tag: &str) -> bool {
         && tag
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && tag != "script"
-        && tag != "style"
+        && !AMMONIA_CLEAN_CONTENT.contains(&tag)
         && !UNRENDERED.contains(&tag)
 }

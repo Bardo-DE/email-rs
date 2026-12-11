@@ -59,17 +59,38 @@ impl<'a> Tree<'a> {
     /// The classes of an element.
     fn classes(&self, index: usize) -> impl Iterator<Item = &'a str> {
         self.element(index)
-            .and_then(|element| attribute(self.tag(element), "class"))
+            .and_then(|element| attribute(self.tag(element), CLASS))
             .unwrap_or("")
             .split_whitespace()
     }
 }
 
-/// Elements with no content and no closing tag.
+/// Elements with no content and no closing tag: the HTML Living Standard's void elements
+/// (<https://html.spec.whatwg.org/#void-elements>). The markup is read as ammonia's serializer
+/// writes it, which writes no end tag for these.
+///
+/// html5ever's serializer writes none for five more the standard no longer lists (`basefont`,
+/// `bgsound`, `frame`, `keygen`, `param`); this reader does not take them as void, and the
+/// markup a sanitizer's allowlist keeps holds none of them unless it adds one.
 const VOID: [&str; 13] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
     "wbr",
 ];
+
+// The element and attribute names this reader gives a meaning to, apart from the lists below.
+
+/// The element of a quotation (HTML Living Standard §4.4.4).
+const BLOCKQUOTE: &str = "blockquote";
+/// A line break: says nothing, and reads as `\n` in text.
+const BR: &str = "br";
+/// A line break opportunity: says nothing.
+const WBR: &str = "wbr";
+/// The rule Outlook draws above its reply header.
+const HR: &str = "hr";
+/// The attribute clients mark a quote or its introduction with.
+const CLASS: &str = "class";
+/// The attribute Outlook marks its reply header with.
+const ID: &str = "id";
 
 /// Elements whose content is text up to their closing tag, never markup.
 const RAW: [&str; 4] = ["style", "script", "textarea", "title"];
@@ -396,7 +417,7 @@ fn text_of(tree: &Tree<'_>, index: usize) -> String {
                 let raw = tree.html.get(node.start..node.end).unwrap_or("");
                 Some(decoded(prefix(raw, ENTITY * (INTRODUCTION + 1))))
             }
-            Some(element) if element.name == "br" => Some("\n".to_owned()),
+            Some(element) if element.name == BR => Some("\n".to_owned()),
             Some(_) => None,
         })
         // Nothing is read once the text is past what an introduction can be.
@@ -420,7 +441,7 @@ fn blanks(tree: &Tree<'_>) -> Vec<bool> {
                 None => decoded(tree.html.get(node.start..node.end).unwrap_or(""))
                     .trim()
                     .is_empty(),
-                Some(element) if matches!(element.name.as_str(), "br" | "wbr") => true,
+                Some(element) if [BR, WBR].contains(&element.name.as_str()) => true,
                 Some(element) if SPACERS.contains(&element.name.as_str()) => node
                     .children
                     .iter()
@@ -442,7 +463,7 @@ fn blank(tree: &Tree<'_>, index: usize) -> bool {
 
 /// Whether a node is a quote: a `<blockquote>`, or a block a mail client marks as one.
 fn is_quote(tree: &Tree<'_>, index: usize) -> bool {
-    tree.name_is(index, "blockquote")
+    tree.name_is(index, BLOCKQUOTE)
         || tree
             .classes(index)
             .any(|class| QUOTE_CLASSES.contains(&class))
@@ -463,7 +484,7 @@ fn is_attribution(tree: &Tree<'_>, index: usize) -> bool {
 /// Whether a node is Outlook's header over the message it quotes.
 fn is_outlook_header(tree: &Tree<'_>, index: usize) -> bool {
     tree.element(index).is_some_and(|element| {
-        attribute(tree.tag(element), "id").is_some_and(|id| OUTLOOK_IDS.contains(&id))
+        attribute(tree.tag(element), ID).is_some_and(|id| OUTLOOK_IDS.contains(&id))
     })
 }
 
@@ -485,7 +506,7 @@ fn tail_in(tree: &Tree<'_>, children: &[usize], before: bool) -> Option<(usize, 
             .checked_sub(1)
             .filter(|previous| {
                 said.get(*previous)
-                    .is_some_and(|node| tree.name_is(*node, "hr"))
+                    .is_some_and(|node| tree.name_is(*node, HR))
             })
             .unwrap_or(at);
         if before || first > 0 {

@@ -8,7 +8,8 @@
 //! as DKIM, covers `Date`, so sign after this, never before.
 
 use crate::header::{self, fields, split_head};
-use mail_parser::DateTime;
+use crate::wire::{CR_BYTE, CRLF, LF, LF_BYTE};
+use mail_parser::{DateTime, HeaderName};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The last second RFC 5322 can write, 9999-12-31T23:59:59Z: a year has four digits.
@@ -88,25 +89,30 @@ fn rfc5322(at: SystemTime) -> String {
 /// The line ending of the first line of `head`: LF when it has no CR before it, else CRLF, and
 /// CRLF when `head` has no line at all.
 fn line_ending(head: &[u8]) -> &'static str {
-    match head.iter().position(|&b| b == b'\n') {
-        Some(at) if at > 0 && head.get(at - 1) != Some(&b'\r') => "\n",
-        Some(0) => "\n",
-        _ => "\r\n",
+    match head.iter().position(|&b| b == LF_BYTE) {
+        Some(at) if at > 0 && head.get(at - 1) != Some(&CR_BYTE) => LF,
+        Some(0) => LF,
+        _ => CRLF,
     }
 }
 
 /// Whether this field is `Date`, by its name and nothing else.
 fn is_date(field: &[u8]) -> bool {
-    header::name(field).is_some_and(|name| name.eq_ignore_ascii_case(b"Date"))
+    header::name(field) == Some(HeaderName::Date)
 }
+
+/// What every `Resent-` field's name begins with (RFC 5322 §3.6.6). A field is one whatever
+/// follows, so a `Resent-` name no [`HeaderName`] variant knows counts too.
+const RESENT_PREFIX: &str = "Resent-";
 
 /// Whether the field is one of the `Resent-` fields (RFC 5322 §3.6.6).
 fn is_resent_field(field: &[u8]) -> bool {
     header::name(field).is_some_and(|name| {
-        name.len() > 7
+        let name = name.as_str();
+        name.len() > RESENT_PREFIX.len()
             && name
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Resent-"))
+                .get(..RESENT_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESENT_PREFIX))
     })
 }
 
@@ -121,11 +127,11 @@ pub fn is_resent(message: &[u8]) -> bool {
 }
 
 /// The `Resent-` fields a block holds once each, by name.
-const ONCE: [&[u8]; 4] = [
-    b"Resent-Date",
-    b"Resent-From",
-    b"Resent-Sender",
-    b"Resent-Message-ID",
+static ONCE: [HeaderName<'static>; 4] = [
+    HeaderName::ResentDate,
+    HeaderName::ResentFrom,
+    HeaderName::ResentSender,
+    HeaderName::ResentMessageId,
 ];
 
 /// Where a walk down the header is in the newest block of `Resent-` fields.
@@ -146,8 +152,7 @@ impl Block {
         if !is_resent_field(field) {
             return (self, false);
         }
-        let once = header::name(field)
-            .and_then(|n| ONCE.iter().position(|name| n.eq_ignore_ascii_case(name)));
+        let once = header::name(field).and_then(|n| ONCE.iter().position(|name| *name == n));
         let bit = once.map_or(0, |at| 1_u8 << at);
         let over = self.over || (self.seen & bit) != 0;
         let stamp = once == Some(0) && !over && !self.placed;

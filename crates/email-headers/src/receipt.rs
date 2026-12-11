@@ -137,15 +137,26 @@ impl ReceiptRequest {
     }
 }
 
+/// The content type of a disposition notification (RFC 8098 §3.1, RFC 6522): `multipart/report`
+/// whose `report-type` is `disposition-notification`. The type and subtype:
+const REPORT: (&str, &str) = ("multipart", "report");
+
+/// The `Content-Type` parameter of [`REPORT`] that says what it reports (RFC 6522 §3).
+const REPORT_TYPE: &str = "report-type";
+
+/// The [`REPORT_TYPE`] of a disposition notification (RFC 8098 §3.1).
+const DISPOSITION_NOTIFICATION: &str = "disposition-notification";
+
 fn is_disposition_report(message: MessageRef<'_>) -> bool {
+    let (ctype, subtype) = REPORT;
     message.root_part().content_type().is_some_and(|ct| {
-        ct.ctype().eq_ignore_ascii_case("multipart")
+        ct.ctype().eq_ignore_ascii_case(ctype)
             && ct
                 .subtype()
-                .is_some_and(|sub| sub.eq_ignore_ascii_case("report"))
+                .is_some_and(|sub| sub.eq_ignore_ascii_case(subtype))
             && ct
-                .attribute("report-type")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("disposition-notification"))
+                .attribute(REPORT_TYPE)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(DISPOSITION_NOTIFICATION))
     })
 }
 

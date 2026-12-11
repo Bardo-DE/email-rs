@@ -61,7 +61,7 @@ pub enum ErrorKind {
     /// `l=` or `a=` is not a single `https:` URL with a host and without credentials.
     #[error("{0:?} is not a single https URL")]
     NotHttps(String),
-    /// The record is longer than [`MAX_RECORD_LEN`](crate::MAX_RECORD_LEN).
+    /// The record is longer than [`Limits::max_record_len`](crate::Limits::max_record_len).
     #[error("the record is too long")]
     TooLong,
 }

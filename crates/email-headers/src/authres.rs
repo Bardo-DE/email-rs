@@ -24,9 +24,14 @@
 //!
 //! Every other field is ignored whatever it says: a `dkim=pass` further down counts for nothing.
 
+use crate::wire::{CR_BYTE, LF_BYTE};
 use crate::{Error, ErrorKind, Limits};
 use mail_parser::{Header, HeaderForm, HeaderName, Headers};
 use std::str::FromStr;
+
+/// The whole of a field that reports no result at all, after its authserv-id: nothing was
+/// checked (RFC 8601 §2.2, `no-result`).
+const NO_RESULTS: &str = "none";
 
 /// Which server's `Authentication-Results` to believe, by the authserv-id (RFC 8601 §2.5) that
 /// opens each field.
@@ -89,6 +94,23 @@ pub enum AuthResult {
     Unknown,
 }
 
+impl AuthResult {
+    /// Each result word RFC 8601 §2.7 gives, lower case, and what it means: the one table the
+    /// words are read from. `hardfail` is an older spelling of SPF's `fail`. [`AuthResult::Unknown`]
+    /// has no word.
+    const WORDS: [(&'static str, AuthResult); 9] = [
+        ("pass", AuthResult::Pass),
+        ("fail", AuthResult::Fail),
+        ("hardfail", AuthResult::Fail),
+        ("softfail", AuthResult::SoftFail),
+        ("neutral", AuthResult::Neutral),
+        ("none", AuthResult::None),
+        ("temperror", AuthResult::TempError),
+        ("permerror", AuthResult::PermError),
+        ("policy", AuthResult::Policy),
+    ];
+}
+
 impl FromStr for AuthResult {
     type Err = Error;
 
@@ -100,18 +122,10 @@ impl FromStr for AuthResult {
     /// [`ErrorKind::NotAuthResult`] for any other word; [`AuthResult::Unknown`] is what the
     /// readers of a field make of one, and is not a word.
     fn from_str(word: &str) -> Result<AuthResult, Error> {
-        match word.to_ascii_lowercase().as_str() {
-            "pass" => Ok(AuthResult::Pass),
-            // `hardfail` is an older spelling of SPF's `fail`.
-            "fail" | "hardfail" => Ok(AuthResult::Fail),
-            "softfail" => Ok(AuthResult::SoftFail),
-            "neutral" => Ok(AuthResult::Neutral),
-            "none" => Ok(AuthResult::None),
-            "temperror" => Ok(AuthResult::TempError),
-            "permerror" => Ok(AuthResult::PermError),
-            "policy" => Ok(AuthResult::Policy),
-            _ => Err(Error::new(ErrorKind::NotAuthResult)),
-        }
+        AuthResult::WORDS
+            .iter()
+            .find_map(|&(text, result)| text.eq_ignore_ascii_case(word).then_some(result))
+            .ok_or(Error::new(ErrorKind::NotAuthResult))
     }
 }
 
@@ -253,7 +267,7 @@ fn under(host: &str, domain: &str) -> bool {
 
 /// A folded field on one line.
 fn unfold(value: &str) -> String {
-    value.replace(['\r', '\n', '\t'], " ")
+    value.replace([char::from(CR_BYTE), char::from(LF_BYTE), '\t'], " ")
 }
 
 /// The field's authserv-id, lower case, or `None` when it has none: it opens with a result.
@@ -289,8 +303,7 @@ fn results(field: &str) -> Option<AuthenticationResults> {
         .chain(
             rest.iter()
                 .map(|part| part.trim())
-                // `none`: nothing was checked (§2.2).
-                .filter(|part| !part.eq_ignore_ascii_case("none")),
+                .filter(|part| !part.eq_ignore_ascii_case(NO_RESULTS)),
         )
         .filter_map(resinfo)
         .collect();
@@ -310,12 +323,44 @@ fn results(field: &str) -> Option<AuthenticationResults> {
     })
 }
 
-/// The methods this reader keeps.
+/// The methods this reader keeps (RFC 8601 §2.7.1 to §2.7.3 name them, the registry in §6 the
+/// properties each reports).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
     Spf,
     Dkim,
     Dmarc,
+}
+
+impl Method {
+    /// Each kept method's name, lower case: the one place the wire text and the method meet.
+    const NAMES: [(&'static str, Method); 3] = [
+        ("spf", Method::Spf),
+        ("dkim", Method::Dkim),
+        ("dmarc", Method::Dmarc),
+    ];
+
+    /// The properties that name the domain a result of this method was about, by preference: the
+    /// first one the result carries is the domain.
+    fn domain_properties(self) -> &'static [&'static str] {
+        match self {
+            Method::Spf => &["smtp.mailfrom", "smtp.helo"],
+            Method::Dkim => &["header.d", "header.i"],
+            Method::Dmarc => &["header.from"],
+        }
+    }
+}
+
+impl FromStr for Method {
+    type Err = ();
+
+    /// The kept method `name` is, as [`method_spec`] has lower-cased it.
+    fn from_str(name: &str) -> Result<Method, ()> {
+        Method::NAMES
+            .iter()
+            .find_map(|&(text, method)| (text == name).then_some(method))
+            .ok_or(())
+    }
 }
 
 /// What a method has come to once `check`, its next result, is read: a second result for the
@@ -341,15 +386,8 @@ fn resinfo(part: &str) -> Option<(Method, Resinfo)> {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| domain_of(value))
     };
-    let (kind, domain) = match method.as_str() {
-        "spf" => (
-            Method::Spf,
-            prop("smtp.mailfrom").or_else(|| prop("smtp.helo")),
-        ),
-        "dkim" => (Method::Dkim, prop("header.d").or_else(|| prop("header.i"))),
-        "dmarc" => (Method::Dmarc, prop("header.from")),
-        _ => return None,
-    };
+    let kind: Method = method.parse().ok()?;
+    let domain = kind.domain_properties().iter().find_map(|name| prop(name));
     Some((
         kind,
         Resinfo {
