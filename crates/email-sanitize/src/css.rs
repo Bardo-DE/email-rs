@@ -172,16 +172,30 @@ pub(crate) struct Settings<'a> {
 }
 
 /// Whether `css` has nothing the walk would change: no escape, no `<`, no at-rule, no comment, no
-/// function or url token, and neither code-running property. Most inline styles are like this.
-/// `position:` is let through only by the walk, which reads its value.
+/// function or url token, neither code-running property, and no bracket nested past the limit.
+/// Most inline styles are like this. `position:` is let through only by the walk, which reads its
+/// value.
 fn plainly_safe(css: &str, cx: &Settings<'_>) -> bool {
     !css.bytes()
         .any(|b| matches!(b, b'\\' | b'<' | b'@' | b'(' | b'/'))
+        && bracket_depth(css) <= cx.max_depth
         && !RUNNING.iter().any(|name| contains_ci(css, name))
         && !contains_ci(css, POSITION)
         && !cx
             .prefix
             .is_some_and(|prefix| contains_ci(css, &prefix.stem))
+}
+
+/// How deep `{` and `[` nest in `css`, read as bytes: a bracket inside a string counts too, which
+/// only sends such a sheet through the walk.
+fn bracket_depth(css: &str) -> usize {
+    css.bytes()
+        .fold((0_usize, 0_usize), |(now, deepest), b| match b {
+            b'{' | b'[' => (now + 1, deepest.max(now + 1)),
+            b'}' | b']' => (now.saturating_sub(1), deepest),
+            _ => (now, deepest),
+        })
+        .1
 }
 
 fn contains_ci(hay: &str, needle: &str) -> bool {

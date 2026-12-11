@@ -331,7 +331,29 @@ fn what_nests_past_the_limit_is_dropped_whole() {
         "{".repeat(100_000),
         "}".repeat(100_000)
     );
-    assert!(scrub_to(&curly, Context::Rules, 64).ends_with("b{c:d}"));
+    let kept = scrub_to(&curly, Context::Rules, 64);
+    assert!(
+        kept.ends_with("b{c:d}") && super::bracket_depth(&kept) <= 64,
+        "{kept}"
+    );
+    // With nothing else in it to scrub, a sheet or a style attribute is still held to the limit.
+    for (context, css) in [
+        (
+            Context::Rules,
+            format!("a{{{}x{}}}", "{".repeat(100), "}".repeat(100)),
+        ),
+        (
+            Context::Declarations,
+            format!("a:{}x{}", "[".repeat(100), "]".repeat(100)),
+        ),
+        (
+            Context::Rules,
+            format!("a{{b:{}x{}}}", "[".repeat(100), "]".repeat(100)),
+        ),
+    ] {
+        let kept = scrub_to(&css, context, 64);
+        assert!(super::bracket_depth(&kept) <= 64, "{kept}");
+    }
     // Never closed: whatever it swallowed goes with it.
     let unclosed = format!("a{{color:red;width:{open}");
     assert!(!scrub_to(&unclosed, Context::Rules, 64).contains("(("));
