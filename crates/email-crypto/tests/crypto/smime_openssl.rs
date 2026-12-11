@@ -10,7 +10,7 @@ use crate::read;
 use email_crypto::smime::{self, Identity, Keys, Options};
 use email_crypto::smime::{Encryption, Verification};
 use email_crypto::testing::smime::*;
-use email_crypto::{ErrorKind, Format};
+use email_crypto::{ErrorKind, Format, Limits};
 use std::path::Path;
 use std::process::Command;
 
@@ -275,7 +275,7 @@ fn pkcs12_files_go_both_ways() {
         }
         assert!(ok, "{err}");
         let file = std::fs::read(dir.path().join("alice.p12")).unwrap();
-        let read = Identity::from_pkcs12(&file, "secret");
+        let read = Identity::from_pkcs12(&file, "secret", &Limits::default());
         if extra.is_empty() {
             let read = read.unwrap();
             assert_eq!(read.cert(), alice().cert());

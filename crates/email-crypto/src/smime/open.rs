@@ -27,6 +27,7 @@ use crate::entity::{
     MAX_DEPTH, check_parts, check_unambiguous, crlf, has_protocol, is_type, parser, shown,
     signed_pair,
 };
+use crate::wire;
 use crate::{Coverage, Format, Limits, Result};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{EnvelopedData, RecipientIdentifier, RecipientInfo, RecipientInfos};
@@ -176,15 +177,12 @@ impl std::fmt::Display for RecipientId {
 }
 
 /// The `protocol` values of a `multipart/signed` that holds an S/MIME signature.
-const SIGNATURE_TYPES: [&str; 2] = [
-    "application/pkcs7-signature",
-    "application/x-pkcs7-signature",
-];
+const SIGNATURE_TYPES: [&str; 2] = [wire::PKCS7_SIGNATURE, wire::X_PKCS7_SIGNATURE];
 /// The subtypes of `application` that hold a CMS object as a whole message part.
-const MIME_SUBTYPES: [&str; 2] = ["pkcs7-mime", "x-pkcs7-mime"];
+const MIME_SUBTYPES: [&str; 2] = [wire::PKCS7_MIME, wire::X_PKCS7_MIME];
 
 fn is_signed(part: MessagePart<'_>) -> bool {
-    is_type(part, "multipart", "signed")
+    is_type(part, wire::MULTIPART, wire::SIGNED)
         && SIGNATURE_TYPES
             .iter()
             .any(|protocol| has_protocol(part, protocol))
@@ -193,7 +191,7 @@ fn is_signed(part: MessagePart<'_>) -> bool {
 fn is_pkcs7(part: MessagePart<'_>) -> bool {
     MIME_SUBTYPES
         .iter()
-        .any(|subtype| is_type(part, "application", subtype))
+        .any(|subtype| is_type(part, wire::APPLICATION, subtype))
 }
 
 /// The certificates an encrypted message is encrypted to, so the caller can fetch only those

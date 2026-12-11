@@ -205,9 +205,9 @@ fn the_key_derivation_work_of_a_pkcs12_file_is_counted_over_the_whole_file() {
     let file = alice().to_pkcs12("pw", &mut rng(15)).unwrap();
     // Each derivation in the file asks for 100,000 iterations, and the file has several. A limit
     // that allows one of them and not their sum refuses the file, not the single step.
-    assert!(Identity::from_pkcs12(&file, "pw").is_ok());
+    assert!(Identity::from_pkcs12(&file, "pw", &Limits::default()).is_ok());
     let one_step = Limits::default().with_max_kdf_iterations(150_000);
-    let refused = Identity::from_pkcs12_with(&file, "pw", &one_step).unwrap_err();
+    let refused = Identity::from_pkcs12(&file, "pw", &one_step).unwrap_err();
     assert_eq!(
         refused.kind(),
         ErrorKind::LimitExceeded(Limit::KdfIterations)

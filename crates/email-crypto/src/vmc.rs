@@ -22,6 +22,7 @@ use crate::smime::chain_to_anchor;
 use crate::{Error, ErrorKind, Limits, Result};
 use base64::Engine as _;
 use const_oid::ObjectIdentifier as Oid;
+use const_oid::db::rfc5912::{ID_SHA_256, ID_SHA_384, ID_SHA_512};
 use sha2::Digest as _;
 use std::fmt;
 use std::io::Read as _;
@@ -29,14 +30,12 @@ use std::time::SystemTime;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
 
-/// `id-kp-BrandIndicatorforMessageIdentification`.
-const ID_KP_BRAND_INDICATOR_FOR_MESSAGE_IDENTIFICATION: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.31");
-/// `id-pe-logotype` (RFC 3709 §4.1).
-const ID_PE_LOGOTYPE: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.1.12");
-
-const SHA256: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.1");
-const SHA384: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.2");
-const SHA512: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.3");
+/// `id-kp-BrandIndicatorforMessageIdentification` (the BIMI draft, "Mark Verifying Entities"
+/// section; not in `const_oid`'s database).
+pub(crate) const ID_KP_BRAND_INDICATOR_FOR_MESSAGE_IDENTIFICATION: Oid =
+    Oid::new_unwrap("1.3.6.1.5.5.7.3.31");
+/// `id-pe-logotype` (RFC 3709 §4.1; not in `const_oid`'s database).
+pub(crate) const ID_PE_LOGOTYPE: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.1.12");
 
 /// The largest SVG this reads, compressed or not. The draft asks for logos of at most 32 KiB.
 pub const MAX_SVG: usize = 32 * 1024;
@@ -119,7 +118,7 @@ pub fn verify(
     let limits = Limits::default()
         .with_max_input(MAX_PEM)
         .with_max_items(MAX_CERTIFICATES);
-    let certs = crate::smime::read_certs_with(pem, &limits).map_err(|source| {
+    let certs = crate::smime::read_certs(pem, &limits).map_err(|source| {
         Error::with_source(ErrorKind::MarkCertificate(MarkProblem::Unreadable), source)
     })?;
     let (leaf, pool) = certs.split_first().ok_or(MarkProblem::Unreadable)?;
@@ -146,11 +145,11 @@ pub fn verify(
     let logo = subject_logo(extension.extn_value.as_bytes()).ok_or(MarkProblem::NoLogo)?;
     let data = svg_data_url(&logo.uri).ok_or(MarkProblem::NoLogo)?;
     let matched = logo.hashes.iter().any(|(alg, value)| {
-        let computed: Vec<u8> = if *alg == SHA256 {
+        let computed: Vec<u8> = if *alg == ID_SHA_256 {
             sha2::Sha256::digest(&data).to_vec()
-        } else if *alg == SHA384 {
+        } else if *alg == ID_SHA_384 {
             sha2::Sha384::digest(&data).to_vec()
-        } else if *alg == SHA512 {
+        } else if *alg == ID_SHA_512 {
             sha2::Sha512::digest(&data).to_vec()
         } else {
             return false;

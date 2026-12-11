@@ -3,8 +3,8 @@
 //! parameters (RFC 4055), and PKCS#12's safe bags (RFC 7292 §4.2) in a form that encodes and
 //! decodes the same way.
 //!
-//! The identifiers are spelled out here, one per line with its name, rather than looked up in a
-//! database of thousands: the list is what this module understands, and reading it says so.
+//! The identifiers come from `const_oid`'s database, under the short names this crate reads
+//! them by; the few the database lacks are spelled out at the end, with where they are defined.
 
 use cms::content_info::CmsVersion;
 use cms::enveloped_data::{EncryptedContentInfo, OriginatorInfo, RecipientInfos};
@@ -14,75 +14,75 @@ use der::{Any, Sequence};
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::attr::Attributes;
 
-const fn oid(text: &str) -> Oid {
-    Oid::new_unwrap(text)
-}
-
 // CMS content types (RFC 5652 §4, §5.1, §6.1; RFC 5083 §1).
-pub(crate) const DATA: Oid = oid("1.2.840.113549.1.7.1");
-pub(crate) const SIGNED_DATA: Oid = oid("1.2.840.113549.1.7.2");
-pub(crate) const ENVELOPED_DATA: Oid = oid("1.2.840.113549.1.7.3");
-pub(crate) const ENCRYPTED_DATA: Oid = oid("1.2.840.113549.1.7.6");
-pub(crate) const AUTH_ENVELOPED_DATA: Oid = oid("1.2.840.113549.1.9.16.1.23");
+pub(crate) use const_oid::db::rfc5911::{
+    ID_CT_AUTH_ENVELOPED_DATA as AUTH_ENVELOPED_DATA, ID_DATA as DATA,
+    ID_ENCRYPTED_DATA as ENCRYPTED_DATA, ID_ENVELOPED_DATA as ENVELOPED_DATA,
+    ID_SIGNED_DATA as SIGNED_DATA,
+};
 
 // Signed attributes (RFC 5652 §11; RFC 8551 §2.5.2).
-pub(crate) const CONTENT_TYPE: Oid = oid("1.2.840.113549.1.9.3");
-pub(crate) const MESSAGE_DIGEST: Oid = oid("1.2.840.113549.1.9.4");
-pub(crate) const SIGNING_TIME: Oid = oid("1.2.840.113549.1.9.5");
-pub(crate) const SMIME_CAPABILITIES: Oid = oid("1.2.840.113549.1.9.15");
+pub(crate) use const_oid::db::rfc5911::{
+    ID_CONTENT_TYPE as CONTENT_TYPE, ID_MESSAGE_DIGEST as MESSAGE_DIGEST,
+    ID_SIGNING_TIME as SIGNING_TIME, SMIME_CAPABILITIES,
+};
 
-// Digests.
-pub(crate) const MD5: Oid = oid("1.2.840.113549.2.5");
-pub(crate) const SHA1: Oid = oid("1.3.14.3.2.26");
-pub(crate) const SHA256: Oid = oid("2.16.840.1.101.3.4.2.1");
-pub(crate) const SHA384: Oid = oid("2.16.840.1.101.3.4.2.2");
-pub(crate) const SHA512: Oid = oid("2.16.840.1.101.3.4.2.3");
+// Digests (RFC 5912 §2).
+pub(crate) use const_oid::db::rfc5912::{
+    ID_MD_5 as MD5, ID_SHA_1 as SHA1, ID_SHA_256 as SHA256, ID_SHA_384 as SHA384,
+    ID_SHA_512 as SHA512,
+};
 
-// Public keys and signatures.
-pub(crate) const RSA_ENCRYPTION: Oid = oid("1.2.840.113549.1.1.1");
-pub(crate) const MD5_WITH_RSA: Oid = oid("1.2.840.113549.1.1.4");
-pub(crate) const SHA1_WITH_RSA: Oid = oid("1.2.840.113549.1.1.5");
-pub(crate) const RSAES_OAEP: Oid = oid("1.2.840.113549.1.1.7");
-pub(crate) const MGF1: Oid = oid("1.2.840.113549.1.1.8");
-pub(crate) const SHA256_WITH_RSA: Oid = oid("1.2.840.113549.1.1.11");
-pub(crate) const SHA384_WITH_RSA: Oid = oid("1.2.840.113549.1.1.12");
-pub(crate) const SHA512_WITH_RSA: Oid = oid("1.2.840.113549.1.1.13");
-pub(crate) const EC_PUBLIC_KEY: Oid = oid("1.2.840.10045.2.1");
-pub(crate) const ECDSA_WITH_SHA1: Oid = oid("1.2.840.10045.4.1");
-pub(crate) const ECDSA_WITH_SHA256: Oid = oid("1.2.840.10045.4.3.2");
-pub(crate) const ECDSA_WITH_SHA384: Oid = oid("1.2.840.10045.4.3.3");
-pub(crate) const ECDSA_WITH_SHA512: Oid = oid("1.2.840.10045.4.3.4");
-pub(crate) const SECP256R1: Oid = oid("1.2.840.10045.3.1.7");
-pub(crate) const SECP384R1: Oid = oid("1.3.132.0.34");
+// Public keys and signatures (RFC 5912 §3, RFC 4055, RFC 5480, RFC 5758).
+pub(crate) use const_oid::db::rfc5912::{
+    ECDSA_WITH_SHA_256 as ECDSA_WITH_SHA256, ECDSA_WITH_SHA_384 as ECDSA_WITH_SHA384,
+    ECDSA_WITH_SHA_512 as ECDSA_WITH_SHA512, ID_EC_PUBLIC_KEY as EC_PUBLIC_KEY, ID_MGF_1 as MGF1,
+    ID_RSAES_OAEP as RSAES_OAEP, MD_5_WITH_RSA_ENCRYPTION as MD5_WITH_RSA, RSA_ENCRYPTION,
+    SECP_256_R_1 as SECP256R1, SECP_384_R_1 as SECP384R1,
+    SHA_1_WITH_RSA_ENCRYPTION as SHA1_WITH_RSA, SHA_256_WITH_RSA_ENCRYPTION as SHA256_WITH_RSA,
+    SHA_384_WITH_RSA_ENCRYPTION as SHA384_WITH_RSA, SHA_512_WITH_RSA_ENCRYPTION as SHA512_WITH_RSA,
+};
 
-// Content encryption.
-pub(crate) const AES128_CBC: Oid = oid("2.16.840.1.101.3.4.1.2");
-pub(crate) const AES192_CBC: Oid = oid("2.16.840.1.101.3.4.1.22");
-pub(crate) const AES256_CBC: Oid = oid("2.16.840.1.101.3.4.1.42");
-pub(crate) const AES128_GCM: Oid = oid("2.16.840.1.101.3.4.1.6");
-pub(crate) const AES192_GCM: Oid = oid("2.16.840.1.101.3.4.1.26");
-pub(crate) const AES256_GCM: Oid = oid("2.16.840.1.101.3.4.1.46");
-pub(crate) const DES_EDE3_CBC: Oid = oid("1.2.840.113549.3.7");
-pub(crate) const RC2_CBC: Oid = oid("1.2.840.113549.3.2");
-pub(crate) const DES_CBC: Oid = oid("1.3.14.3.2.7");
+// Content encryption (RFC 3565, RFC 5084; RFC 8551 §2.7).
+pub(crate) use const_oid::db::rfc5911::{
+    DES_EDE_3_CBC as DES_EDE3_CBC, ID_AES_128_CBC as AES128_CBC, ID_AES_128_GCM as AES128_GCM,
+    ID_AES_192_CBC as AES192_CBC, ID_AES_192_GCM as AES192_GCM, ID_AES_256_CBC as AES256_CBC,
+    ID_AES_256_GCM as AES256_GCM, RC_2_CBC as RC2_CBC,
+};
 
 // Certificates (RFC 5280 §4.2.1; RFC 8550 §4.4).
-pub(crate) const EMAIL_ADDRESS: Oid = oid("1.2.840.113549.1.9.1");
-pub(crate) const EMAIL_PROTECTION: Oid = oid("1.3.6.1.5.5.7.3.4");
-pub(crate) const ANY_EXTENDED_KEY_USAGE: Oid = oid("2.5.29.37.0");
+pub(crate) use const_oid::db::rfc3280::EMAIL_ADDRESS;
+pub(crate) use const_oid::db::rfc5280::{
+    ANY_EXTENDED_KEY_USAGE, ID_KP_EMAIL_PROTECTION as EMAIL_PROTECTION,
+};
 
-// PKCS#12 (RFC 7292) and PKCS#5 (RFC 8018).
-pub(crate) const PBES2: Oid = oid("1.2.840.113549.1.5.13");
-pub(crate) const PBKDF2: Oid = oid("1.2.840.113549.1.5.12");
-pub(crate) const PBMAC1: Oid = oid("1.2.840.113549.1.5.14");
-pub(crate) const PBE_SHA1_3DES: Oid = oid("1.2.840.113549.1.12.1.3");
-pub(crate) const PBE_SHA1_RC2_128: Oid = oid("1.2.840.113549.1.12.1.5");
-pub(crate) const PBE_SHA1_RC2_40: Oid = oid("1.2.840.113549.1.12.1.6");
-pub(crate) const KEY_BAG: Oid = oid("1.2.840.113549.1.12.10.1.1");
-pub(crate) const SHROUDED_KEY_BAG: Oid = oid("1.2.840.113549.1.12.10.1.2");
-pub(crate) const CERT_BAG: Oid = oid("1.2.840.113549.1.12.10.1.3");
-pub(crate) const X509_CERTIFICATE: Oid = oid("1.2.840.113549.1.9.22.1");
-pub(crate) const LOCAL_KEY_ID: Oid = oid("1.2.840.113549.1.9.21");
+// PKCS#5 (RFC 8018) and PKCS#12 (RFC 7292).
+pub(crate) use const_oid::db::rfc5911::ID_PBKDF_2 as PBKDF2;
+pub(crate) use pkcs5::pbes2::PBES2_OID as PBES2;
+
+// What the database lacks, from the standards that define them.
+/// `ecdsa-with-SHA1` (RFC 3279 §2.2.3).
+pub(crate) const ECDSA_WITH_SHA1: Oid = Oid::new_unwrap("1.2.840.10045.4.1");
+/// `desCBC` (OIW, RFC 8018 appendix B.2.1).
+pub(crate) const DES_CBC: Oid = Oid::new_unwrap("1.3.14.3.2.7");
+/// `id-PBMAC1` (RFC 8018 appendix A.5).
+pub(crate) const PBMAC1: Oid = Oid::new_unwrap("1.2.840.113549.1.5.14");
+/// `pbeWithSHAAnd3-KeyTripleDES-CBC` (RFC 7292 appendix C).
+pub(crate) const PBE_SHA1_3DES: Oid = Oid::new_unwrap("1.2.840.113549.1.12.1.3");
+/// `pbeWithSHAAnd128BitRC2-CBC` (RFC 7292 appendix C).
+pub(crate) const PBE_SHA1_RC2_128: Oid = Oid::new_unwrap("1.2.840.113549.1.12.1.5");
+/// `pbeWithSHAAnd40BitRC2-CBC` (RFC 7292 appendix C).
+pub(crate) const PBE_SHA1_RC2_40: Oid = Oid::new_unwrap("1.2.840.113549.1.12.1.6");
+/// `keyBag` (RFC 7292 §4.2.1).
+pub(crate) const KEY_BAG: Oid = Oid::new_unwrap("1.2.840.113549.1.12.10.1.1");
+/// `pkcs8ShroudedKeyBag` (RFC 7292 §4.2.2).
+pub(crate) const SHROUDED_KEY_BAG: Oid = Oid::new_unwrap("1.2.840.113549.1.12.10.1.2");
+/// `certBag` (RFC 7292 §4.2.3).
+pub(crate) const CERT_BAG: Oid = Oid::new_unwrap("1.2.840.113549.1.12.10.1.3");
+/// `x509Certificate`, the certBag's type (RFC 7292 §4.2.3).
+pub(crate) const X509_CERTIFICATE: Oid = Oid::new_unwrap("1.2.840.113549.1.9.22.1");
+/// `localKeyId` (RFC 7292 appendix B.1; PKCS#9).
+pub(crate) const LOCAL_KEY_ID: Oid = Oid::new_unwrap("1.2.840.113549.1.9.21");
 
 /// The name this module knows an object identifier by, for messages.
 pub(crate) fn known_name(id: &Oid) -> Option<&'static str> {

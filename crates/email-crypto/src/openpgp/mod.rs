@@ -33,7 +33,7 @@ pub mod wkd;
 
 pub use identifier::{Fingerprint, KeyId};
 #[cfg(feature = "openpgp")]
-pub use keys::{PublicKey, SecretKey, Transferable, generate, read_keys, read_keys_with};
+pub use keys::{PublicKey, SecretKey, Transferable, generate, read_keys};
 #[cfg(feature = "openpgp")]
 pub use open::{
     Encryption, Opened, SignatureProblem, UnreadableReason, Verification, open, recipients,

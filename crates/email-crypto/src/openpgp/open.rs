@@ -19,6 +19,7 @@ use crate::entity::{
     signed_pair,
 };
 use crate::time::unix_secs;
+use crate::wire;
 use crate::{Coverage, Error, Format, Limit, Limits, Result};
 use mail_parser::{MessagePart, MessageRef};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, Message, TheRing};
@@ -330,11 +331,6 @@ pub struct Opened {
     pub gossip: Vec<Header>,
 }
 
-const PGP_ENCRYPTED: &str = "application/pgp-encrypted";
-const PGP_SIGNATURE: &str = "application/pgp-signature";
-const BEGIN_MESSAGE: &[u8] = b"-----BEGIN PGP MESSAGE-----";
-const BEGIN_SIGNED: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----";
-
 /// The key ids an encrypted message is encrypted to (its public-key encrypted session key
 /// packets, RFC 9580 section 5.1), so the caller can fetch only those secret keys. `None` when
 /// the message is not encrypted.
@@ -421,7 +417,7 @@ fn open_checked(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result
             gossip: Vec::new(),
         }));
     }
-    if is_type(top, "text", "plain") {
+    if is_type(top, wire::TEXT, wire::PLAIN) {
         return inline(message, keys, limits);
     }
     Ok(None)
@@ -429,12 +425,12 @@ fn open_checked(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result
 
 /// Whether `part` is the `multipart/encrypted` of PGP/MIME (RFC 3156 section 4).
 fn is_encrypted(part: MessagePart<'_>) -> bool {
-    is_type(part, "multipart", "encrypted") && has_protocol(part, PGP_ENCRYPTED)
+    is_type(part, wire::MULTIPART, wire::ENCRYPTED) && has_protocol(part, wire::PGP_ENCRYPTED)
 }
 
 /// Whether `part` is the `multipart/signed` of PGP/MIME (RFC 3156 section 5).
 fn is_signed(part: MessagePart<'_>) -> bool {
-    is_type(part, "multipart", "signed") && has_protocol(part, PGP_SIGNATURE)
+    is_type(part, wire::MULTIPART, wire::SIGNED) && has_protocol(part, wire::PGP_SIGNATURE)
 }
 
 /// The armored OpenPGP message in the second part of a `multipart/encrypted`, or in a plain
@@ -447,9 +443,9 @@ fn encrypted_payload(top: MessagePart<'_>) -> Result<Option<Vec<u8>>> {
             .nth(1)
             .map(|payload| payload.decoded().into_owned()));
     }
-    if is_type(top, "text", "plain") {
+    if is_type(top, wire::TEXT, wire::PLAIN) {
         let text = top.decoded();
-        let Some((_, block, _)) = armored_block(&text, BEGIN_MESSAGE) else {
+        let Some((_, block, _)) = armored_block(&text, wire::PGP_BEGIN_MESSAGE) else {
             return Ok(None);
         };
         check_unambiguous(top, Format::OpenPgp)?;
@@ -459,7 +455,7 @@ fn encrypted_payload(top: MessagePart<'_>) -> Result<Option<Vec<u8>>> {
 }
 
 fn message_from(bytes: &[u8]) -> pgp::errors::Result<Message<'_>> {
-    if find(bytes, b"-----BEGIN PGP").is_some() {
+    if find(bytes, wire::PGP_ARMOR_MARK).is_some() {
         Message::from_armor(bytes).map(|(message, _)| message)
     } else {
         Message::from_bytes(bytes)
@@ -857,7 +853,7 @@ fn judge(
 /// cleartext-signed block checked. Text outside the block makes the coverage partial.
 fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Option<Opened>> {
     let text = message.root_part().decoded();
-    if let Some((before, block, after)) = armored_block(&text, BEGIN_MESSAGE) {
+    if let Some((before, block, after)) = armored_block(&text, wire::PGP_BEGIN_MESSAGE) {
         check_unambiguous(message.root_part(), Format::OpenPgp)?;
         let coverage = coverage_of(before, after);
         return Ok(Some(match decrypt(block, keys, limits) {
@@ -900,7 +896,7 @@ fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Optio
             },
         }));
     }
-    let Some((before, block, after)) = armored_block(&text, BEGIN_SIGNED) else {
+    let Some((before, block, after)) = armored_block(&text, wire::PGP_BEGIN_SIGNED_MESSAGE) else {
         return Ok(None);
     };
     check_unambiguous(message.root_part(), Format::OpenPgp)?;
@@ -942,7 +938,7 @@ fn inline(message: MessageRef<'_>, keys: &Keys, limits: &Limits) -> Result<Optio
 /// block through its `-----END PGP …-----` line, and the text after.
 fn armored_block<'a>(text: &'a [u8], begin: &[u8]) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
     let start = find(text, begin)?;
-    let end_marker = start + find(text.get(start..)?, b"-----END PGP ")?;
+    let end_marker = start + find(text.get(start..)?, wire::PGP_END)?;
     let end = text
         .get(end_marker..)?
         .iter()
@@ -961,9 +957,5 @@ fn coverage_of(before: &[u8], after: &[u8]) -> Coverage {
 
 /// A plain-text entity holding `text`.
 fn plain_text(text: &[u8]) -> Vec<u8> {
-    [
-        &b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"[..],
-        text,
-    ]
-    .concat()
+    [wire::PLAIN_TEXT_HEAD.as_bytes(), text].concat()
 }

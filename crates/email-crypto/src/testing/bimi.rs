@@ -24,9 +24,8 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::{Time, Validity};
 
 pub const MARK_PURPOSE: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.31");
-pub const SERVER_AUTH: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
+    crate::vmc::ID_KP_BRAND_INDICATOR_FOR_MESSAGE_IDENTIFICATION;
+pub const SERVER_AUTH: const_oid::ObjectIdentifier = const_oid::db::rfc5280::ID_KP_SERVER_AUTH;
 
 /// A small SVG Tiny PS logo: a filled square and a circle, no text, nothing external.
 pub const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><title>Brand</title><rect width="64" height="64" fill="#1a73e8"/><circle cx="32" cy="32" r="16" fill="#ffffff"/></svg>"##;
@@ -189,8 +188,7 @@ pub fn pem(by: &Authority, mark: &Mark<'_>) -> Vec<u8> {
 struct Logotype(Vec<u8>);
 
 impl const_oid::AssociatedOid for Logotype {
-    const OID: const_oid::ObjectIdentifier =
-        const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.12");
+    const OID: const_oid::ObjectIdentifier = crate::vmc::ID_PE_LOGOTYPE;
 }
 
 impl Encode for Logotype {

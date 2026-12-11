@@ -10,7 +10,7 @@ use email_crypto::openpgp::{
     self, Encryption, Keys, Options, PublicKey, SecretKey, Transferable, Unlocking, Verification,
     wkd,
 };
-use email_crypto::{Coverage, ErrorKind, Result, Rng};
+use email_crypto::{Coverage, ErrorKind, Limits, Result, Rng};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::time::SystemTime;
@@ -124,7 +124,10 @@ fn a_generated_key_exports_and_imports_as_itself() {
 
     let armored = public.to_armored_string().unwrap();
     assert!(armored.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
-    match openpgp::read_keys(armored.as_bytes()).unwrap().as_slice() {
+    match openpgp::read_keys(armored.as_bytes(), &Limits::default())
+        .unwrap()
+        .as_slice()
+    {
         [Transferable::Public(back)] => assert_eq!(back.fingerprint(), mine.fingerprint()),
         other => panic!("{other:?}"),
     }
@@ -152,7 +155,7 @@ fn a_keyring_file_of_several_blocks_reads_every_key() {
         a.public().to_armored_string().unwrap(),
         b.to_armored_string().unwrap().as_str()
     );
-    let keys = openpgp::read_keys(file.as_bytes()).unwrap();
+    let keys = openpgp::read_keys(file.as_bytes(), &Limits::default()).unwrap();
     assert_eq!(keys.len(), 2);
     assert!(matches!(&keys[0], Transferable::Public(k) if k.fingerprint() == a.fingerprint()));
     assert!(matches!(&keys[1], Transferable::Secret(k) if k.fingerprint() == b.fingerprint()));
@@ -162,8 +165,13 @@ fn a_keyring_file_of_several_blocks_reads_every_key() {
         b.public().to_bytes().unwrap(),
     ]
     .concat();
-    assert_eq!(openpgp::read_keys(&binary).unwrap().len(), 2);
-    assert!(openpgp::read_keys(b"not a key").is_err());
+    assert_eq!(
+        openpgp::read_keys(&binary, &Limits::default())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(openpgp::read_keys(b"not a key", &Limits::default()).is_err());
 }
 
 #[test]
@@ -614,14 +622,22 @@ fn a_directory_answer_yields_only_the_key_for_the_address_asked() {
         joe.public().to_bytes().unwrap(),
     ]
     .concat();
-    let found = wkd::key_for_address(&answer, "Joe@Example.TEST").unwrap();
+    let found = wkd::key_for_address(&answer, "Joe@Example.TEST", &Limits::default()).unwrap();
     assert_eq!(found.fingerprint(), joe.fingerprint());
     assert_eq!(
-        wkd::key_for_address(&other.public().to_bytes().unwrap(), "joe@example.test"),
+        wkd::key_for_address(
+            &other.public().to_bytes().unwrap(),
+            "joe@example.test",
+            &Limits::default()
+        ),
         None
     );
     assert_eq!(
-        wkd::key_for_address(b"<html>not found</html>", "joe@example.test"),
+        wkd::key_for_address(
+            b"<html>not found</html>",
+            "joe@example.test",
+            &Limits::default()
+        ),
         None
     );
 }

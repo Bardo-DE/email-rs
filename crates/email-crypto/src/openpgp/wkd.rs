@@ -7,7 +7,7 @@
 //! encoding of the SHA-1 of the address's local part, lower-cased. The fetching is
 //! the caller's; this is only where to fetch from, and what the answer means.
 
-use super::keys::{PublicKey, Transferable, read_keys_with};
+use super::keys::{PublicKey, Transferable, read_keys};
 use crate::{Error, Limits};
 use sha1::{Digest, Sha1};
 use std::str::FromStr;
@@ -109,17 +109,11 @@ fn is_domain(name: &str) -> bool {
 ///
 /// The answer is binary and may hold several keys; only one with a user id for `address` is
 /// the address's (the draft's §3.1 says the reader must check). `None` when none is. Within
-/// [`Limits::default`]; see [`key_for_address_with`].
+/// `limits`: the answer comes from a stranger's web server.
 #[must_use]
-pub fn key_for_address(body: &[u8], address: &str) -> Option<PublicKey> {
-    key_for_address_with(body, address, &Limits::default())
-}
-
-/// As [`key_for_address`], within `limits`: the answer comes from a stranger's web server.
-#[must_use]
-pub fn key_for_address_with(body: &[u8], address: &str, limits: &Limits) -> Option<PublicKey> {
+pub fn key_for_address(body: &[u8], address: &str, limits: &Limits) -> Option<PublicKey> {
     let address = address.trim().to_ascii_lowercase();
-    read_keys_with(body, limits)
+    read_keys(body, limits)
         .ok()?
         .into_iter()
         .map(|key| match key {

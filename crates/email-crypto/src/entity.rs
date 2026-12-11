@@ -9,6 +9,7 @@
 //! delimiter (RFC 1847 section 2.1, RFC 3156 section 5). New bytes, the decrypted plaintext and
 //! the content of a signed part, are read with the one [`parser`] this crate configures.
 
+use crate::wire::{AUTOCRYPT_GOSSIP, CRLF, MIME_VERSION_FIELD, PLAIN, PROTOCOL, TEXT};
 use crate::{Error, Format, Limit, Limits, Result};
 use mail_parser::{HeaderName, Headers, MessageParser, MessagePart, MessageRef, PartFlags};
 
@@ -62,7 +63,7 @@ pub(crate) fn check_parts(message: MessageRef<'_>, limits: &Limits) -> Result<()
 pub(crate) fn is_type(part: MessagePart<'_>, kind: &str, subtype: &str) -> bool {
     match part.content_type() {
         Some(_) => part.is_content_type(kind, subtype),
-        None => kind == "text" && subtype == "plain",
+        None => kind == TEXT && subtype == PLAIN,
     }
 }
 
@@ -70,7 +71,7 @@ pub(crate) fn is_type(part: MessagePart<'_>, kind: &str, subtype: &str) -> bool 
 /// to case.
 pub(crate) fn has_protocol(part: MessagePart<'_>, protocol: &str) -> bool {
     part.content_type()
-        .and_then(|kind| kind.attribute("protocol"))
+        .and_then(|kind| kind.attribute(PROTOCOL))
         .is_some_and(|found| found.eq_ignore_ascii_case(protocol))
 }
 
@@ -123,7 +124,13 @@ pub(crate) struct Field<'a> {
 
 impl Field<'_> {
     /// Whether the field is named `name`, compared whole and without regard to case.
-    pub fn is_named(&self, name: &str) -> bool {
+    pub fn is_named(&self, name: &HeaderName<'_>) -> bool {
+        self.is_called(name.as_str())
+    }
+
+    /// Whether the field's name is `name` as text, for a name `mail-parser` has no variant for
+    /// or one a caller chose, compared whole and without regard to case.
+    pub fn is_called(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
     }
 
@@ -140,7 +147,7 @@ impl Field<'_> {
             && name
                 .get(..8)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"content-"))
-            || self.is_named("MIME-Version")
+            || self.is_named(&HeaderName::MimeVersion)
     }
 
     /// The value, continuation lines joined and trimmed; bytes that are not UTF-8 are replaced.
@@ -224,7 +231,7 @@ pub(crate) fn entity<'a>(bytes: &'a [u8], limits: &Limits) -> Entity<'a> {
         0
     } else if bytes
         .get(..body_at)
-        .is_some_and(|head| head.ends_with(b"\r\n"))
+        .is_some_and(|head| head.ends_with(CRLF.as_bytes()))
     {
         2
     } else {
@@ -273,10 +280,11 @@ pub(crate) fn shown(
     let inner_fields: Vec<&Field<'_>> = inner
         .fields
         .iter()
-        .filter(|field| !field.is_named("Autocrypt-Gossip"))
+        .filter(|field| !field.is_called(AUTOCRYPT_GOSSIP))
         .collect();
-    let replaces =
-        |field: &Field<'_>| field.is_content() || authenticated || field.is_named("Subject");
+    let replaces = |field: &Field<'_>| {
+        field.is_content() || authenticated || field.is_named(&HeaderName::Subject)
+    };
     let carried: Vec<&str> = inner_fields
         .iter()
         .copied()
@@ -296,9 +304,9 @@ pub(crate) fn shown(
         .filter(|&field| replaces(field))
         .map(|field| field.bytes);
     let message = kept
-        .chain([&b"MIME-Version: 1.0\r\n"[..]])
+        .chain([MIME_VERSION_FIELD.as_bytes()])
         .chain(replacing)
-        .chain([&b"\r\n"[..], inner.body])
+        .chain([CRLF.as_bytes(), inner.body])
         .collect::<Vec<&[u8]>>()
         .concat();
     let protected = inner_fields
@@ -327,6 +335,7 @@ pub(crate) fn crlf(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire;
 
     /// A `multipart/signed` message, `boundary=b`, around `body`.
     fn signed_around(body: &str, eol: &str) -> Vec<u8> {
@@ -384,9 +393,9 @@ mod tests {
         let raw = b"Content-Type: Multipart/Signed; micalg=pgp-sha256;\r\n PROTOCOL=\"application/pgp-signature\"; boundary=\"a;b\"\r\n\r\n--a;b--\r\n";
         let parsed = parser(&Limits::default()).parse(raw).unwrap();
         let part = parsed.root().root_part();
-        assert!(is_type(part, "multipart", "signed"));
+        assert!(is_type(part, wire::MULTIPART, wire::SIGNED));
         assert!(has_protocol(part, "Application/PGP-Signature"));
-        assert!(!has_protocol(part, "application/pkcs7-signature"));
+        assert!(!has_protocol(part, wire::PKCS7_SIGNATURE));
         assert_eq!(
             part.content_type()
                 .and_then(|kind| kind.attribute("boundary")),
@@ -400,8 +409,8 @@ mod tests {
             .parse(b"Subject: x\r\n\r\nbody")
             .unwrap();
         let part = parsed.root().root_part();
-        assert!(is_type(part, "text", "plain"));
-        assert!(!is_type(part, "text", "html"));
+        assert!(is_type(part, wire::TEXT, wire::PLAIN));
+        assert!(!is_type(part, wire::TEXT, "html"));
     }
 
     #[test]

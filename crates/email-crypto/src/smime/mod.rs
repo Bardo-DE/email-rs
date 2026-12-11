@@ -47,7 +47,7 @@ mod verdict;
 mod verify;
 
 #[cfg(feature = "smime")]
-pub use cert::{Certificate, read_certs, read_certs_with};
+pub use cert::{Certificate, read_certs};
 #[cfg(feature = "vmc")]
 pub(crate) use chain::chain_to_anchor;
 pub use fingerprint::Fingerprint;

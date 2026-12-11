@@ -10,6 +10,7 @@ use super::standing;
 use super::{Fingerprint, KeyId};
 use crate::common::distinct;
 use crate::time::{from_unix_secs, unix_secs};
+use crate::wire;
 use crate::{Error, Limits, Passphrase, Result, Rng};
 use pgp::composed::{
     ArmorOptions, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder, SignedPublicKey,
@@ -152,8 +153,8 @@ impl PublicKey {
 
     /// The first key in `bytes`, armored or binary, within `limits`. A secret key gives its
     /// public half.
-    pub fn from_bytes_with(bytes: &[u8], limits: &Limits) -> Result<PublicKey> {
-        match read_keys_with(bytes, limits)?.into_iter().next() {
+    pub fn from_bytes(bytes: &[u8], limits: &Limits) -> Result<PublicKey> {
+        match read_keys(bytes, limits)?.into_iter().next() {
             Some(Transferable::Public(key)) => Ok(*key),
             Some(Transferable::Secret(secret)) => Ok(secret.public()),
             None => Err(Error::openpgp("no key in the bytes")),
@@ -165,10 +166,9 @@ impl TryFrom<&[u8]> for PublicKey {
     type Error = Error;
 
     /// The first key in `bytes`, armored or binary: what a key store holds. A secret key
-    /// gives its public half. At most [`Limits::default`]'s size; see
-    /// [`PublicKey::from_bytes_with`].
+    /// gives its public half. Within [`Limits::default`]; see [`PublicKey::from_bytes`].
     fn try_from(bytes: &[u8]) -> Result<PublicKey> {
-        PublicKey::from_bytes_with(bytes, &Limits::default())
+        PublicKey::from_bytes(bytes, &Limits::default())
     }
 }
 
@@ -261,8 +261,8 @@ impl SecretKey {
     }
 
     /// Read back what [`SecretKey::to_armored_string`] wrote, within `limits`.
-    pub fn from_armored_str_with(text: &str, limits: &Limits) -> Result<SecretKey> {
-        match read_keys_with(text.as_bytes(), limits)?.into_iter().next() {
+    pub fn from_armored_str(text: &str, limits: &Limits) -> Result<SecretKey> {
+        match read_keys(text.as_bytes(), limits)?.into_iter().next() {
             Some(Transferable::Secret(secret)) => Ok(*secret),
             Some(Transferable::Public(_)) | None => {
                 Err(Error::openpgp("there is no secret key in it"))
@@ -276,7 +276,7 @@ impl FromStr for SecretKey {
 
     /// Read back what [`SecretKey::to_armored_string`] wrote, within [`Limits::default`].
     fn from_str(text: &str) -> Result<SecretKey> {
-        SecretKey::from_armored_str_with(text, &Limits::default())
+        SecretKey::from_armored_str(text, &Limits::default())
     }
 }
 
@@ -286,14 +286,9 @@ impl FromStr for SecretKey {
 /// own signature is refused, named by its fingerprint, rather than imported half-trusted. So is a
 /// key whose fingerprint this crate cannot represent (a version 3 key, whose MD5 fingerprint is
 /// neither of the two lengths a [`Fingerprint`] has).
-/// At most [`Limits::default`]'s input size and key count; see [`read_keys_with`].
-pub fn read_keys(bytes: &[u8]) -> Result<Vec<Transferable>> {
-    read_keys_with(bytes, &Limits::default())
-}
-
-/// As [`read_keys`], within `limits`: [`Limits::max_input`] bytes and [`Limits::max_items`]
-/// keys.
-pub fn read_keys_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
+///
+/// Within `limits`: [`Limits::max_input`] bytes and [`Limits::max_items`] keys.
+pub fn read_keys(bytes: &[u8], limits: &Limits) -> Result<Vec<Transferable>> {
     limits.check_input(bytes.len())?;
     // With no armor in it, the whole input is one binary keyring.
     let blocks = armor_blocks(bytes);
@@ -345,10 +340,8 @@ fn armor_blocks(bytes: &[u8]) -> Vec<&[u8]> {
 /// The first armored block in `rest`, and what follows it. `None` when there is none, or it never
 /// ends.
 fn next_armor(rest: &[u8]) -> Option<(&[u8], &[u8])> {
-    let after = rest
-        .get(find(rest, b"-----BEGIN PGP ")?..)
-        .unwrap_or_default();
-    let end_marker = find(after, b"-----END PGP ")?;
+    let after = rest.get(find(rest, wire::PGP_BEGIN)?..).unwrap_or_default();
+    let end_marker = find(after, wire::PGP_END)?;
     // To the end of the END line.
     let line_end = after
         .get(end_marker..)

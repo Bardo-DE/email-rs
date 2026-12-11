@@ -3,9 +3,9 @@ use crate::{Error, Limit, Result};
 /// How much of an untrusted input this crate reads before refusing it.
 ///
 /// The defaults are generous for real mail and cheap to hold against a hostile sender. The
-/// functions that read a message, [`openpgp::open`](crate::openpgp::open) and
-/// [`smime::open`](crate::smime::open) among them, take one; the key and certificate readers that
-/// take none use [`Limits::default`], and those named `*_with` take one. The type is
+/// functions that read a message, a key or a certificate,
+/// [`openpgp::open`](crate::openpgp::open) and [`smime::read_certs`](crate::smime::read_certs)
+/// among them, take one; the trait impls (`TryFrom`, `FromStr`) use [`Limits::default`]. The type is
 /// `#[non_exhaustive]`, so a program builds one from [`Limits::default`] with the `with_*`
 /// methods.
 ///

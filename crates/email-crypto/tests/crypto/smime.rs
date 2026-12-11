@@ -18,7 +18,7 @@ use email_crypto::smime::{
     BadSignature, CertificateProblem, Encryption, UnreadableReason, Verification,
 };
 use email_crypto::testing::smime::*;
-use email_crypto::{Coverage, ErrorKind};
+use email_crypto::{Coverage, ErrorKind, Limits};
 use spki::AlgorithmIdentifierOwned;
 use std::time::SystemTime;
 
@@ -776,7 +776,7 @@ fn auth_enveloped_aes_gcm_opens_and_a_tampered_one_does_not() {
 fn an_identity_round_trips_through_pkcs12_and_a_wrong_password_is_named() {
     let me = alice();
     let file = me.to_pkcs12("correct horse", &mut rng(3)).unwrap();
-    let back = Identity::from_pkcs12(&file, "correct horse").unwrap();
+    let back = Identity::from_pkcs12(&file, "correct horse", &Limits::default()).unwrap();
     assert_eq!(back, me);
     assert_eq!(
         back.chain()[0],
@@ -784,14 +784,19 @@ fn an_identity_round_trips_through_pkcs12_and_a_wrong_password_is_named() {
         "nearest issuer first"
     );
     assert_eq!(
-        Identity::from_pkcs12(&file, "wrong").unwrap_err().kind(),
+        Identity::from_pkcs12(&file, "wrong", &Limits::default())
+            .unwrap_err()
+            .kind(),
         ErrorKind::WrongPassword
     );
-    assert!(Identity::from_pkcs12(b"not a pfx", "x").is_err());
+    assert!(Identity::from_pkcs12(b"not a pfx", "x", &Limits::default()).is_err());
     // What the keyring keeps reads back as the same key.
     let pem = me.key().to_pkcs8_pem().unwrap();
     assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"));
-    assert_eq!(smime::PrivateKey::from_pkcs8_pem(&pem).unwrap(), *me.key());
+    assert_eq!(
+        smime::PrivateKey::from_pkcs8_pem(&pem, &Limits::default()).unwrap(),
+        *me.key()
+    );
     assert!(!format!("{:?}", me.key()).contains(&pem[30..60]));
 }
 
@@ -808,10 +813,10 @@ fn certificates_read_from_pem_and_der_alike() {
         alice().cert().clone().to_pem().unwrap(),
         pki().root.cert.to_pem().unwrap()
     );
-    let read = smime::read_certs(pem.as_bytes()).unwrap();
+    let read = smime::read_certs(pem.as_bytes(), &Limits::default()).unwrap();
     assert_eq!(read, vec![alice().cert().clone(), pki().root.cert.clone()]);
     assert_eq!(
-        smime::read_certs(alice().cert().clone().as_der()).unwrap(),
+        smime::read_certs(alice().cert().clone().as_der(), &Limits::default()).unwrap(),
         vec![alice().cert().clone()]
     );
 }

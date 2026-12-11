@@ -22,9 +22,8 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::{Time, Validity};
 
 pub const EMAIL_PROTECTION: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
-pub const SERVER_AUTH: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
+    const_oid::db::rfc5280::ID_KP_EMAIL_PROTECTION;
+pub const SERVER_AUTH: const_oid::ObjectIdentifier = const_oid::db::rfc5280::ID_KP_SERVER_AUTH;
 
 /// Noon UTC on that date.
 pub fn at(y: i16, m: i8, d: i8) -> SystemTime {

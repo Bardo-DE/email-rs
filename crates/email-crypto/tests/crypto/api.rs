@@ -108,16 +108,16 @@ fn secrets_print_nothing_of_themselves() {
 fn a_pkcs12_file_asking_for_too_much_work_is_refused_before_the_work() {
     let file = alice().to_pkcs12("pw", &mut rng(3)).unwrap();
     // The file asks for 100,000 iterations of key derivation, which the default allows.
-    assert!(Identity::from_pkcs12(&file, "pw").is_ok());
+    assert!(Identity::from_pkcs12(&file, "pw", &Limits::default()).is_ok());
     let mut limits = Limits::default();
     limits.max_kdf_iterations = 50_000;
-    let refused = Identity::from_pkcs12_with(&file, "pw", &limits).unwrap_err();
+    let refused = Identity::from_pkcs12(&file, "pw", &limits).unwrap_err();
     assert_eq!(
         refused.kind(),
         ErrorKind::LimitExceeded(Limit::KdfIterations)
     );
     // Not the password's fault: the same refusal for a wrong password, since no key was derived.
-    let refused = Identity::from_pkcs12_with(&file, "wrong", &limits).unwrap_err();
+    let refused = Identity::from_pkcs12(&file, "wrong", &limits).unwrap_err();
     assert_eq!(
         refused.kind(),
         ErrorKind::LimitExceeded(Limit::KdfIterations)
@@ -197,25 +197,23 @@ fn inputs_past_a_limit_are_refused_not_read() {
     let mut one_item = Limits::default();
     one_item.max_items = 1;
     assert_eq!(
-        openpgp::read_keys_with(&pair, &Limits::default())
-            .unwrap()
-            .len(),
+        openpgp::read_keys(&pair, &Limits::default()).unwrap().len(),
         2
     );
-    let refused = openpgp::read_keys_with(&pair, &one_item).unwrap_err();
+    let refused = openpgp::read_keys(&pair, &one_item).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
     let pem = format!(
         "{}{}",
         alice().cert().to_pem().unwrap(),
         pki().root.cert.to_pem().unwrap()
     );
-    let refused = smime::read_certs_with(pem.as_bytes(), &one_item).unwrap_err();
+    let refused = smime::read_certs(pem.as_bytes(), &one_item).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::Items));
     // An RSA key outside the allowed sizes is refused when the certificate is read.
     let mut big_only = Limits::default();
     big_only.rsa_bits = (4096, 8192);
     let refused =
-        smime::read_certs_with(alice().cert().to_pem().unwrap().as_bytes(), &big_only).unwrap_err();
+        smime::read_certs(alice().cert().to_pem().unwrap().as_bytes(), &big_only).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::LimitExceeded(Limit::RsaBits));
 }
 

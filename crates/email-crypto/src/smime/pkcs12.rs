@@ -69,14 +69,9 @@ impl Identity {
     /// [`ErrorKind::WrongPassword`] when the password does not open it;
     /// [`ErrorKind::Unsupported`] naming the algorithm when it is one this crate does not read;
     /// [`ErrorKind::LimitExceeded`] when the file asks for more key-derivation work, all of it
-    /// together, than [`Limits::default`] allows. See [`Identity::from_pkcs12_with`].
-    pub fn from_pkcs12(bytes: &[u8], password: impl Into<Passphrase>) -> Result<Identity> {
-        Identity::from_pkcs12_with(bytes, password, &Limits::default())
-    }
-
-    /// As [`Identity::from_pkcs12`], within `limits`: [`Limits::max_input`] bytes,
-    /// [`Limits::max_items`] bags and certificates, [`Limits::max_kdf_iterations`] of work.
-    pub fn from_pkcs12_with(
+    /// together, than `limits` allows ([`Limits::max_kdf_iterations`]); the file may hold at most
+    /// [`Limits::max_input`] bytes and [`Limits::max_items`] bags and certificates.
+    pub fn from_pkcs12(
         bytes: &[u8],
         password: impl Into<Passphrase>,
         limits: &Limits,
@@ -224,17 +219,13 @@ fn read_bag(
                 password,
                 work,
             )?;
-            Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der_with(
-                &clear, limits,
-            )?)))
+            Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der(&clear, limits)?)))
         }
-        asn1::KEY_BAG => Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der_with(
-            &value, limits,
-        )?))),
+        asn1::KEY_BAG => Ok(Some(Kept::Key(PrivateKey::from_pkcs8_der(&value, limits)?))),
         asn1::CERT_BAG => {
             let bag = CertBag::from_der(&value).map_err(|e| pkcs12_error("a PKCS#12 bag", e))?;
             (bag.cert_id == asn1::X509_CERTIFICATE)
-                .then(|| Certificate::from_der_with(bag.cert_value.as_bytes(), limits))
+                .then(|| Certificate::from_der(bag.cert_value.as_bytes(), limits))
                 .transpose()
                 .map(|cert| cert.map(|cert| Kept::Cert(Box::new(cert))))
         }

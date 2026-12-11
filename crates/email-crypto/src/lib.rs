@@ -42,9 +42,15 @@ mod time;
 #[cfg(feature = "vmc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vmc")))]
 pub mod vmc;
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+mod wire;
 
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 pub use common::Rng;
+// `Rng` is rand 0.8's `CryptoRng + RngCore`, because rPGP takes that generation; a caller names
+// that version of `rand` through this re-export.
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+pub use rand;
 // The messages [`openpgp::open`], [`smime::open`] and the Autocrypt reader take are `mail-parser`
 // views, so a program names the version this crate was built against through here.
 pub use coverage::Coverage;

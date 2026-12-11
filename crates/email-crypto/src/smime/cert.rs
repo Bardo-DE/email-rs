@@ -43,15 +43,10 @@ impl std::fmt::Debug for Certificate {
 
 /// Every certificate in `bytes`: one DER certificate, or any number of PEM blocks.
 ///
-/// At most [`Limits::default`]'s input size and certificate count; see [`read_certs_with`]. A
-/// PEM block that is cut short is an error, and so is any one that is not a certificate.
-pub fn read_certs(bytes: &[u8]) -> Result<Vec<Certificate>> {
-    read_certs_with(bytes, &Limits::default())
-}
-
-/// As [`read_certs`], within `limits`: [`Limits::max_input`] bytes, [`Limits::max_items`]
-/// certificates, [`Limits::rsa_bits`] for an RSA key.
-pub fn read_certs_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>> {
+/// Within `limits`: [`Limits::max_input`] bytes, [`Limits::max_items`] certificates,
+/// [`Limits::rsa_bits`] for an RSA key. A PEM block that is cut short is an error, and so is any
+/// one that is not a certificate.
+pub fn read_certs(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>> {
     limits.check_input(bytes.len())?;
     let text = String::from_utf8_lossy(bytes);
     if text.contains(PEM_BEGIN) {
@@ -65,11 +60,11 @@ pub fn read_certs_with(bytes: &[u8], limits: &Limits) -> Result<Vec<Certificate>
             let (block, _) = step?;
             let (_, der) = der::pem::decode_vec(block.as_bytes())
                 .map_err(|e| smime_error("a PEM certificate", e))?;
-            Certificate::from_der_with(&der, limits)
+            Certificate::from_der(&der, limits)
         })
         .collect()
     } else {
-        Ok(vec![Certificate::from_der_with(bytes, limits)?])
+        Ok(vec![Certificate::from_der(bytes, limits)?])
     }
 }
 
@@ -96,16 +91,16 @@ impl TryFrom<&[u8]> for Certificate {
     type Error = Error;
 
     /// A certificate from its DER encoding, within [`Limits::default`]; see
-    /// [`Certificate::from_der_with`].
+    /// [`Certificate::from_der`].
     fn try_from(der: &[u8]) -> Result<Certificate> {
-        Certificate::from_der_with(der, &Limits::default())
+        Certificate::from_der(der, &Limits::default())
     }
 }
 
 impl Certificate {
     /// A certificate from its DER encoding, within `limits`: [`Limits::max_input`] bytes, and
     /// [`Limits::rsa_bits`] for an RSA key.
-    pub fn from_der_with(der: &[u8], limits: &Limits) -> Result<Certificate> {
+    pub fn from_der(der: &[u8], limits: &Limits) -> Result<Certificate> {
         limits.check_input(der.len())?;
         let inner = X509::from_der(der).map_err(|e| smime_error("a certificate", e))?;
         let certificate = Certificate::from_parsed(inner)

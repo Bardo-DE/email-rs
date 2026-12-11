@@ -20,6 +20,7 @@ use super::smime_error;
 use crate::common::random_bytes;
 use crate::entity::{Field, concat, crlf, entity};
 use crate::time::unix_secs;
+use crate::wire::{self, CRLF, MIME_VERSION_FIELD};
 use crate::{Error, ErrorKind, Limits, Recipient, Result, Rng};
 use cms::builder::{
     ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyEncryptionInfo,
@@ -33,6 +34,7 @@ use cms::signed_data::{
 };
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
+use mail_parser::HeaderName;
 use std::time::SystemTime;
 use x509_cert::attr::Attribute;
 
@@ -69,15 +71,22 @@ fn split(message: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         parsed.fields.into_iter().partition(Field::is_content);
     let content: Vec<Field<'_>> = content
         .into_iter()
-        .filter(|field| !field.is_named("MIME-Version"))
+        .filter(|field| !field.is_named(&HeaderName::MimeVersion))
         .collect();
-    let entity = crlf(&[concat(&content), b"\r\n".to_vec(), parsed.body.to_vec()].concat());
+    let entity = crlf(
+        &[
+            concat(&content),
+            CRLF.as_bytes().to_vec(),
+            parsed.body.to_vec(),
+        ]
+        .concat(),
+    );
     Ok((concat(&outer), entity))
 }
 
 /// The outer fields, `MIME-Version`, then the finished entity.
 fn finish(outer: &[u8], entity: &[u8]) -> Vec<u8> {
-    [outer, &b"MIME-Version: 1.0\r\n"[..], entity].concat()
+    [outer, MIME_VERSION_FIELD.as_bytes(), entity].concat()
 }
 
 /// `message` — a whole message as a message builder writes it — as S/MIME `multipart/signed`
@@ -147,7 +156,7 @@ fn base64_lines(bytes: &[u8]) -> Vec<u8> {
     let text = base64::engine::general_purpose::STANDARD.encode(bytes);
     text.as_bytes()
         .chunks(76)
-        .flat_map(|line| [line, &b"\r\n"[..]])
+        .flat_map(|line| [line, CRLF.as_bytes()])
         .collect::<Vec<&[u8]>>()
         .concat()
 }
@@ -163,24 +172,14 @@ fn signed(
     let digest = signer.key().digest();
     let signature = signed_data(entity, signer, digest, now)?;
     let boundary = boundary(boundary_prefix, rng);
-    let opening = format!(
-        "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\";\r\n \
-         micalg={}; boundary=\"{boundary}\"\r\n\r\n\
-         This is an S/MIME signed message\r\n--{boundary}\r\n",
-        digest.micalg()
-    );
-    let signature_part = format!(
-        "\r\n--{boundary}\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
-         Content-Transfer-Encoding: base64\r\n\
-         Content-Disposition: attachment; filename=\"smime.p7s\"\r\n\
-         Content-Description: S/MIME Cryptographic Signature\r\n\r\n"
-    );
+    let opening = wire::smime_signed_opening(digest.micalg(), &boundary);
+    let signature_part = wire::smime_signature_head(&boundary);
     Ok([
         opening.as_bytes(),
         entity,
         signature_part.as_bytes(),
         &base64_lines(&signature)[..],
-        format!("--{boundary}--\r\n").as_bytes(),
+        wire::smime_closing(&boundary).as_bytes(),
     ]
     .concat())
 }
@@ -367,10 +366,7 @@ fn enveloped(
         .map_err(|e| smime_error("encrypting", e))?;
     let der = wrap(asn1::ENVELOPED_DATA, &data)?;
     Ok([
-        &b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data;\r\n \
-          name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\
-          Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
-          Content-Description: S/MIME Encrypted Message\r\n\r\n"[..],
+        wire::SMIME_ENVELOPED_HEAD.as_bytes(),
         &base64_lines(&der)[..],
     ]
     .concat())

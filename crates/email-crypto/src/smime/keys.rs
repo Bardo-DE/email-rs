@@ -101,14 +101,9 @@ impl PrivateKey {
         PrivateKey::new(Repr::Rsa(Box::new(key)))
     }
 
-    /// From PKCS#8 `PrivateKeyInfo`, DER. An RSA key must be within [`Limits::default`]'s
-    /// modulus size.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<PrivateKey> {
-        PrivateKey::from_pkcs8_der_with(der, &Limits::default())
-    }
-
-    /// As [`PrivateKey::from_pkcs8_der`], within `limits`.
-    pub fn from_pkcs8_der_with(der: &[u8], limits: &Limits) -> Result<PrivateKey> {
+    /// From PKCS#8 `PrivateKeyInfo`, DER, within `limits`: an RSA key must be within
+    /// [`Limits::rsa_bits`].
+    pub fn from_pkcs8_der(der: &[u8], limits: &Limits) -> Result<PrivateKey> {
         use pkcs8::DecodePrivateKey;
         use rsa::traits::PublicKeyParts as _;
         limits.check_input(der.len())?;
@@ -146,13 +141,8 @@ impl PrivateKey {
         ))
     }
 
-    /// From a PKCS#8 PEM block (`BEGIN PRIVATE KEY`), as a key store holds it.
-    pub fn from_pkcs8_pem(pem: &str) -> Result<PrivateKey> {
-        PrivateKey::from_pkcs8_pem_with(pem, &Limits::default())
-    }
-
-    /// As [`PrivateKey::from_pkcs8_pem`], within `limits`.
-    pub fn from_pkcs8_pem_with(pem: &str, limits: &Limits) -> Result<PrivateKey> {
+    /// From a PKCS#8 PEM block (`BEGIN PRIVATE KEY`), as a key store holds it, within `limits`.
+    pub fn from_pkcs8_pem(pem: &str, limits: &Limits) -> Result<PrivateKey> {
         limits.check_input(pem.len())?;
         let (label, der) =
             der::pem::decode_vec(pem.as_bytes()).map_err(|e| smime_error("a PEM key", e))?;
@@ -163,7 +153,7 @@ impl PrivateKey {
                 format!("a PEM block labelled {label:?} is not a PKCS#8 private key"),
             ));
         }
-        PrivateKey::from_pkcs8_der_with(&der, limits)
+        PrivateKey::from_pkcs8_der(&der, limits)
     }
 
     /// PKCS#8 `PrivateKeyInfo`, DER.
