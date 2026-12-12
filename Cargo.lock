@@ -104,7 +104,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bimi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "http",
  "thiserror",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "email-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "email-headers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "email-quote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "toml",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "email-sanitize"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ammonia",
  "cssparser",

@@ -6,6 +6,12 @@ All notable changes to `email-sanitize` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Changed
+
+- Each dependency requirement is the oldest version that works, not the newest when 0.1.0 was written, so the crate can be built next to whatever a program has already locked or pinned. A floor is higher only for a security fix it names or for what the crate's other dependencies already require; CI builds with every floor.
+
 ## [0.1.0]
 
 The first release.
@@ -22,5 +28,6 @@ The first release.
 - `ammonia` is held to `>=4.2.6, <4.3` and `html5ever` to `>=0.40.1, <0.41`, one parser generation.
 - `Limits` on input, output, depth and CSS nesting; no I/O, no panics on any input.
 
-[Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-sanitize-v0.1.0...HEAD
+[Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-sanitize-v0.1.1...HEAD
+[0.1.1]: https://github.com/Bardo-DE/email-rs/compare/email-sanitize-v0.1.0...email-sanitize-v0.1.1
 [0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/email-sanitize-v0.1.0

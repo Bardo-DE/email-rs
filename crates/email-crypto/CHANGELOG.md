@@ -6,13 +6,11 @@ All notable changes to `email-crypto` are recorded here. The format follows
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.1] - 2026-12-12
 
-- A key revoked only by its designated revoker (a Revocation Key subpacket, RFC 4880 section 5.2.3.15) read as not revoked. Its key revocation is now kept when the key names the issuer: `open` checks it against `Keys::public`, and `PublicKey::with_revokers` does it for a key to encrypt to. One that verifies revokes the key, a forged one is dropped, and one whose revoker's key is not held makes `PublicKey::revocation_unverified` true, refuses encrypting to the key, and sets `KeyStatus::revocation_unverified` on a good signature. A subkey revocation (0x28) by a designated revoker is read the same way and refuses that subkey alone. The revoker's own standing is not checked, and a Revocation Key subpacket on a version 6 key is not read (RFC 9580 forbids it there).
+### Changed
 
-### Added
-
-- `PublicKey::with_revokers`, `PublicKey::revocation_unverified`, `KeyStatus::revocation_unverified`.
+- Each dependency requirement is the oldest version that works, not the newest when 0.1.0 was written, so the crate can be built next to whatever a program has already locked or pinned. A floor is higher only for a security fix it names or for what the crate's other dependencies already require; CI builds with every floor.
 
 ## [0.1.0]
 
@@ -28,6 +26,8 @@ The first release.
 - Refuses OpenPGP data without integrity protection, PKCS#12 without a MAC, CBC inside authenticated-enveloped data, and RSA keys outside `Limits::rsa_bits` (2048 to 4096 bits; a signer past it is `Unsupported`, not forged).
 - `Limits` on every reader, with private fields, getters and `with_*` setters, and a bound on the signatures and on the certificates a message carries (`max_signatures`, `max_items`) so that what a message can make a check cost is bounded; no I/O, no panics on any input, `#![forbid(unsafe_code)]`; a `testing` feature with throwaway keys, outside semver.
 - One reason (`UnreadableReason::Damaged`) for every failure to decrypt once the content key is looked for, so the reason is no padding oracle. A wrapped key that does not unwrap, or is the wrong size, is rejected implicitly: a stand-in key derived from the private key and the wrapped bytes goes through the same content decryption, so the failure takes the same path to the same reason (the only timing left is the `rsa` crate's own, RUSTSEC-2023-0071).
+- Designated revokers (a Revocation Key subpacket, RFC 4880 section 5.2.3.15): a key revocation by a key the key names is kept: `open` checks it against `Keys::public`, and `PublicKey::with_revokers` does it for a key to encrypt to. One that verifies revokes the key, a forged one is dropped, and one whose revoker's key is not held makes `PublicKey::revocation_unverified` true, refuses encrypting to the key, and sets `KeyStatus::revocation_unverified` on a good signature. A subkey revocation (0x28) by a designated revoker is read the same way and refuses that subkey alone. The revoker's own standing is not checked, and a Revocation Key subpacket on a version 6 key is not read (RFC 9580 forbids it there).
 
-[Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-crypto-v0.1.0...HEAD
+[Unreleased]: https://github.com/Bardo-DE/email-rs/compare/email-crypto-v0.1.1...HEAD
+[0.1.1]: https://github.com/Bardo-DE/email-rs/compare/email-crypto-v0.1.0...email-crypto-v0.1.1
 [0.1.0]: https://github.com/Bardo-DE/email-rs/releases/tag/email-crypto-v0.1.0
