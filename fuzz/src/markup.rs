@@ -187,64 +187,53 @@ const PLACED: &[&str] = &[
     "revert-layer",
 ];
 
-/// `css` without its strings (each becomes `""`) and without each backslash escape: what is
-/// left is the CSS that is not text, which is where a function or a keyword is written.
-pub fn without_strings(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut chars = css.chars();
-    let mut quote = None;
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (_, '\\') => {
-                chars.next();
-            }
-            (Some(q), c) if c == q => {
-                quote = None;
-                out.push('"');
-                out.push('"');
-            }
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, c) => out.push(c),
+/// What a browser's tokenizer finds in `css` that the scrub must not leave: each fetching
+/// function or `url()` by name, each at-rule by name, each comment's text, each `<`, and the
+/// deepest nesting of blocks. Read with `cssparser`, as the scrub reads and as CSS Syntax says,
+/// so a name spelled with escapes is found, and text that only looks like a call (`#url(` is a
+/// hash and a `(`; a `url(` with a space or a control character in it is a bad URL, which a
+/// browser drops) is not.
+#[derive(Default)]
+struct Tokens {
+    calls: Vec<String>,
+    at_rules: Vec<String>,
+    comments: Vec<String>,
+    less_than: bool,
+    depth: usize,
+}
+
+fn css_tokens(css: &str) -> Tokens {
+    let mut found = Tokens::default();
+    read_tokens(&mut cssparser::Parser::new(css), 0, &mut found);
+    found
+}
+
+fn read_tokens(parser: &mut cssparser::Parser<'_>, depth: usize, found: &mut Tokens) {
+    use cssparser::Token;
+    found.depth = found.depth.max(depth);
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        let token = token.clone();
+        match &token {
+            Token::Function(name) => found.calls.push(name.to_ascii_lowercase()),
+            Token::UnquotedUrl(_) => found.calls.push("url".to_owned()),
+            Token::AtKeyword(name) => found.at_rules.push(name.to_ascii_lowercase()),
+            Token::Comment(text) => found.comments.push((*text).to_owned()),
+            Token::Delim('<') | Token::CDO => found.less_than = true,
+            _ => {}
+        }
+        if matches!(
+            token,
+            Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+        ) {
+            let _ = parser.parse_nested_block(|inner| {
+                read_tokens(inner, depth + 1, found);
+                Ok::<(), cssparser::ParseError<()>>(())
+            });
         }
     }
-    out
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || !byte.is_ascii()
-}
-
-/// Whether `rest` (lower case, no strings) calls a function `name`: `name(`, not as the end of
-/// a longer name.
-fn calls(rest: &str, name: &str) -> bool {
-    let call = format!("{name}(");
-    rest.match_indices(&call).any(|(at, _)| {
-        at.checked_sub(1)
-            .and_then(|before| rest.as_bytes().get(before))
-            .is_none_or(|&byte| !is_ident_byte(byte))
-    })
-}
-
-/// Whether `rest` has the at-rule `@name`, not as the start of a longer name.
-fn has_at_rule(rest: &str, name: &str) -> bool {
-    let at_rule = format!("@{name}");
-    rest.match_indices(&at_rule).any(|(at, _)| {
-        rest.as_bytes()
-            .get(at + at_rule.len())
-            .is_none_or(|&byte| !is_ident_byte(byte))
-    })
-}
-
-/// The deepest nesting of brackets in `rest`.
-fn depth(rest: &str) -> usize {
-    rest.chars()
-        .fold((0usize, 0usize), |(now, deepest), c| match c {
-            '(' | '[' | '{' => (now + 1, deepest.max(now + 1)),
-            ')' | ']' | '}' => (now.saturating_sub(1), deepest),
-            _ => (now, deepest),
-        })
-        .1
 }
 
 /// The declarations in `css` as a browser reads them, with `cssparser` (the tokenizer the
@@ -345,27 +334,30 @@ fn read_declarations(
 /// `declarations_only` is for the text of a `style` attribute, where a `{` is not a rule's block
 /// and `position` is looked at only outside one.
 pub fn assert_scrubbed(css: &str, max_depth: usize, declarations_only: bool) {
-    let rest = without_strings(css).to_ascii_lowercase();
+    let tokens = css_tokens(css);
     for name in FETCHING {
         assert!(
-            !calls(&rest, name),
+            !tokens.calls.iter().any(|call| call == name),
             "{name}( survived the CSS scrub: {css:?}"
         );
     }
-    assert!(!has_at_rule(&rest, "import"), "@import survived: {css:?}");
+    assert!(
+        !tokens.at_rules.iter().any(|name| name == "import"),
+        "@import survived: {css:?}"
+    );
     // The scrub writes an empty `/**/` where it took something out, so that the tokens on
     // either side cannot run together; any other comment is one it let through.
     assert!(
-        !rest.replace("/**/", " ").contains("/*"),
+        tokens.comments.iter().all(String::is_empty),
         "a comment survived: {css:?}"
     );
-    assert!(!rest.contains('<'), "a bare < survived: {css:?}");
+    assert!(!tokens.less_than, "a bare < survived: {css:?}");
     // The walk enters at most `max_depth` levels; one more is slack for how a rule's block
     // is counted.
     assert!(
-        depth(&rest) <= max_depth + 1,
+        tokens.depth <= max_depth + 1,
         "nesting {} past {max_depth}: {css:?}",
-        depth(&rest)
+        tokens.depth
     );
     for (property, value) in css_declarations(css, declarations_only) {
         assert!(
@@ -439,5 +431,23 @@ mod tests {
             names("a{position:x{color:red}y:z}", false),
             ["color:red", "y:z"]
         );
+    }
+
+    /// The token oracle finds what a browser would fetch or run, and not what only looks like it.
+    #[test]
+    fn the_oracle_reads_calls_as_a_browser_does() {
+        let calls = |css: &str| super::css_tokens(css).calls;
+        assert_eq!(calls("a{b:url(x)}"), ["url"]);
+        assert_eq!(calls("a{b:URL( 'x' )}"), ["url"]);
+        assert_eq!(calls("a{b:\\75 rl(x)}"), ["url"]);
+        assert_eq!(calls("a{b:image-set(x 1x)}"), ["image-set"]);
+        // A hash and a parenthesis, not a call.
+        assert!(calls("a{b:#url(x)}").is_empty());
+        // A bad URL: a browser drops it.
+        assert!(calls("a{b:url(x y)}").is_empty());
+        assert!(calls("a{b:'url(x)'}").is_empty());
+        assert_eq!(super::css_tokens("@IMPORT x;").at_rules, ["import"]);
+        assert_eq!(super::css_tokens("a/**/b/*c*/").comments, ["", "c"]);
+        assert_eq!(super::css_tokens("a{b{c(d)}}").depth, 3);
     }
 }
