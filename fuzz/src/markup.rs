@@ -248,6 +248,34 @@ fn css_declarations(css: &str, declarations_only: bool) -> Vec<(String, String)>
     found
 }
 
+/// Whether the block of the at-rule `name` holds declarations (`Some(true)`), rules
+/// (`Some(false)`), or nothing a browser reads (`None`, an at-rule it does not know), as CSS
+/// Syntax and each at-rule's spec say. `in_style_rule` is whether the at-rule sits inside a style
+/// rule's block, where a conditional group rule (`@media`, `@supports`, ...) holds declarations
+/// as its parent does; at a sheet's top level it holds rules.
+fn at_rule_holds(name: &str, in_style_rule: bool) -> Option<bool> {
+    let name = ["-webkit-", "-moz-", "-ms-", "-o-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    match name {
+        // A keyframe's selectors (`from`, `50%`), each with a block of declarations.
+        "keyframes" => Some(false),
+        "media" | "supports" | "container" | "layer" | "scope" | "starting-style" | "document" => {
+            Some(in_style_rule)
+        }
+        "font-face"
+        | "page"
+        | "counter-style"
+        | "property"
+        | "font-palette-values"
+        | "viewport"
+        | "position-try"
+        | "view-transition" => Some(true),
+        _ => None,
+    }
+}
+
 fn read_declarations(
     parser: &mut cssparser::Parser<'_>,
     in_list: bool,
@@ -257,6 +285,8 @@ fn read_declarations(
     let mut at_start = in_list;
     let mut property: Option<String> = None;
     let mut value_from = None;
+    // The at-rule whose prelude is being read, if any: what its block holds depends on it.
+    let mut at_rule: Option<String> = None;
     let finish = |parser: &cssparser::Parser<'_>,
                   property: &mut Option<String>,
                   value_from: &mut Option<cssparser::SourcePosition>,
@@ -276,7 +306,13 @@ fn read_declarations(
             Token::WhiteSpace(_) | Token::Comment(_) => {}
             Token::Semicolon => {
                 finish(parser, &mut property, &mut value_from, found);
+                at_rule = None;
                 at_start = in_list;
+            }
+            Token::AtKeyword(name) if value_from.is_none() => {
+                at_rule = Some(name.to_ascii_lowercase());
+                property = None;
+                at_start = false;
             }
             Token::Ident(name) if at_start && property.is_none() => {
                 property = Some(name.to_ascii_lowercase());
@@ -298,9 +334,16 @@ fn read_declarations(
                     property = None;
                     value_from = None;
                 }
+                // A style rule's block holds declarations; an at-rule's holds what that at-rule
+                // takes, or nothing a browser reads when it does not know the at-rule.
+                let holds = match at_rule.take() {
+                    _ if custom_value => None,
+                    None => Some(true),
+                    Some(name) => at_rule_holds(&name, in_list),
+                };
                 let _ = parser.parse_nested_block(|inner| {
-                    if !custom_value {
-                        read_declarations(inner, true, found);
+                    if let Some(declarations) = holds {
+                        read_declarations(inner, declarations, found);
                     }
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
@@ -430,7 +473,19 @@ mod tests {
         assert_eq!(
             names("a{position:x{color:red}y:z}", false),
             ["color:red", "y:z"]
+        ); // An at-rule's block holds what that at-rule takes.
+        assert!(names("@keyframes a{position:fixed}", false).is_empty());
+        assert_eq!(names("@keyframes a{from{top:0}}", false), ["top:0"]);
+        assert_eq!(
+            names("@media x{a{position:fixed}}", false),
+            ["position:fixed"]
         );
+        assert_eq!(
+            names("a{@media x{position:fixed}}", false),
+            ["position:fixed"]
+        );
+        assert_eq!(names("@font-face{src:x}", false), ["src:x"]);
+        assert!(names("@unknown{position:fixed}", false).is_empty());
     }
 
     /// The token oracle finds what a browser would fetch or run, and not what only looks like it.
