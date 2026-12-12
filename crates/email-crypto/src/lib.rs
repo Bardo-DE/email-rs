@@ -270,6 +270,16 @@
     )
 )]
 #![warn(missing_docs)]
+// This page, the manual and each format's module describe every format, and link to what each
+// feature adds; with a format off, those items are not there to link to. The docs are read as
+// docs.rs builds them, with every format on, and CI fails on any broken link in that build.
+#![cfg_attr(
+    not(all(feature = "openpgp", feature = "smime", feature = "vmc")),
+    allow(
+        rustdoc::broken_intra_doc_links,
+        reason = "links to the items of the formats, which are features"
+    )
+)]
 
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 mod common;

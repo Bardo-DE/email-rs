@@ -5,7 +5,7 @@
 //! signed-data, enveloped-data or authEnveloped-data — the `x-` spellings of both included, and
 //! the CMS read whether it arrives as DER or as the BER streaming encoders write. The message is
 //! read as the caller's own `mail-parser` read it: [`open`] and [`recipients`] take its
-//! [`MessageRef`](mail_parser::MessageRef). What comes back is a whole message again, ready for a
+//! [`MessageRef`]. What comes back is a whole message again, ready for a
 //! message parser: the decrypted or signed content under the original header.
 //!
 //! A signature is judged at the caller's clock, [`Keys::now`]: the certificate chain, its dates

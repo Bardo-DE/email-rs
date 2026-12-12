@@ -6,9 +6,9 @@
 //! here reads a keyring, a store or a socket. The caller decides which keys to hand in
 //! and fetches from Web Key Directories.
 //!
-//! Sending is [`sign`], [`encrypt`] and [`sign_and_encrypt`]; reading is [`open`], which takes
+//! Sending is [`sign`], [`encrypt`] and [`sign_and_encrypt`]; reading is [`open`](fn@open), which takes
 //! a received message apart, and [`recipients`], which says whom it is encrypted to. Decrypted
-//! content only ever leaves this module as the return value of [`open`] — it is the caller's to
+//! content only ever leaves this module as the return value of [`open`](fn@open) — it is the caller's to
 //! show and not to keep.
 
 // The names and the Autocrypt preference are plain values, there with no format on. Everything

@@ -57,7 +57,7 @@ impl Limits {
     /// Read from the tree html5ever's own tree builder builds, the one ammonia cleans, so it is
     /// the real depth, repairs and implied elements (a table's `tbody`) included, and not an
     /// estimate from the tags. The markup is parsed once before ammonia sees it, in chunks, and
-    /// refused as soon as a chunk takes the tree past this (with [`Limit::Elements`](crate::Limit::Elements)
+    /// refused as soon as a chunk takes the tree past this (with [`Limit::Elements`]
     /// bounding what a parser's repair can build in the meantime: more elements than four for
     /// each byte of the markup). It is read again on the markup each cleaning pass wrote. The markup returned
     /// is never deeper than this.

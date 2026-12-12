@@ -83,7 +83,7 @@ const URL_ATTRIBUTES: &[&str] = &["href", "src", "background", "poster"];
 /// Attributes a browser fetches from when the page is drawn.
 const FETCH_ATTRIBUTES: &[&str] = &["src", "srcset", "background", "poster"];
 
-/// HTML text through every sanitizer of [`setups`].
+/// HTML text through every sanitizer of `setups`.
 ///
 /// Asserts, of what comes out: it is within `max_output`; no element that is removed, no `on*`
 /// attribute, no URL that is not `http`, `https`, `mailto` or `cid`; under `Css::Removed` no

@@ -4,7 +4,7 @@
 //! A signature covers exact bytes, so everything that is signed, verified or put back together
 //! is a slice of the message as it came, never a re-folded or normalized copy. The structure
 //! comes from `mail-parser`: the caller parses a message once and hands over a
-//! [`MessageRef`](mail_parser::MessageRef), and the bytes a `multipart/signed` covers are
+//! [`MessageRef`], and the bytes a `multipart/signed` covers are
 //! [`MessagePart::raw`]: the part's headers and body without the line break before the next
 //! delimiter (RFC 1847 section 2.1, RFC 3156 section 5). New bytes, the decrypted plaintext and
 //! the content of a signed part, are read with the one [`parser`] this crate configures.

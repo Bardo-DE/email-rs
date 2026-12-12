@@ -163,7 +163,7 @@ impl PublicKey {
     /// A revocation by a key among `held` that the key names and that verifies counts, as the key's
     /// own does ([`PublicKey::is_revoked`], and encrypting to it is refused); one that does not
     /// verify is dropped; one whose revoker is not among `held` stays unchecked
-    /// ([`PublicKey::revocation_unverified`]). [`open`](super::open) does this against
+    /// ([`PublicKey::revocation_unverified`]). [`open`](fn@super::open) does this against
     /// [`Keys::public`](super::Keys::public); a caller of [`encrypt`](super::encrypt) does it to
     /// each recipient first, with its keyring.
     #[must_use]

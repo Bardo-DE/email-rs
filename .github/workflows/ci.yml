@@ -153,10 +153,24 @@ jobs:
           crate: cargo-docs-rs
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: for p in email-headers email-crypto email-sanitize email-quote bimi; do cargo docs-rs -p "$p"; done
-      # A broken link or a bad doc comment fails the build.
+      # A broken link or a bad doc comment fails the build, in every way the docs are built:
+      # as docs.rs does, as a dependent with no feature or one feature does, with the private
+      # items, and the fuzz crate's.
       - run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: for f in openpgp smime vmc; do cargo doc -p email-crypto --no-deps --no-default-features --features "$f" --locked; done
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --workspace --no-deps --all-features --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --manifest-path fuzz/Cargo.toml --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   deny:
     runs-on: ubuntu-latest

@@ -1,4 +1,4 @@
-//! What [`open`](super::open) is given: the keys it may use, and the passphrases to try on them.
+//! What [`open`](fn@super::open) is given: the keys it may use, and the passphrases to try on them.
 
 use super::{PublicKey, SecretKey};
 use crate::Passphrase;
@@ -7,7 +7,7 @@ use std::time::SystemTime;
 /// A secret key offered for signing or decryption, with the passphrase to try on it.
 ///
 /// The passphrase is empty for a key that has none, and for one whose passphrase has not been
-/// asked for yet — which [`open`](super::open) reports as
+/// asked for yet — which [`open`](fn@super::open) reports as
 /// [`Encryption::Locked`](super::Encryption::Locked). `Debug` prints the key's fingerprint and
 /// nothing secret.
 #[derive(Debug, Clone)]
@@ -38,7 +38,7 @@ impl Unlocking {
     }
 }
 
-/// The keys [`open`](super::open) may use, and when it is.
+/// The keys [`open`](fn@super::open) may use, and when it is.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Keys {

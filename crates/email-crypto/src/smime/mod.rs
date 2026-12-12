@@ -7,9 +7,9 @@
 //! socket. The caller decides which certificates and keys to hand in, and reads the
 //! keyring and the system's trust anchors.
 //!
-//! Sending is [`sign`], [`encrypt`] and [`sign_and_encrypt`]; reading is [`open`]; identities
+//! Sending is [`sign`](fn@sign), [`encrypt`] and [`sign_and_encrypt`]; reading is [`open`](fn@open); identities
 //! come from [`Identity::from_pkcs12`]. Decrypted content only ever leaves this module as the
-//! return value of [`open`] — it is the caller's to show and not to keep.
+//! return value of [`open`](fn@open) — it is the caller's to show and not to keep.
 //!
 //! Several signers on one message: the best verdict is the message's, and the signer who earned
 //! it is [`Opened::signer`]. More than [`Limits::max_signatures`](crate::Limits::max_signatures)

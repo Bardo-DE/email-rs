@@ -93,7 +93,7 @@ impl Limits {
     }
 
     /// The most ASN.1 elements read from one BER structure when it is rewritten as DER. A
-    /// structure with more is refused with [`Limit::Nodes`](crate::Limit::Nodes). Default
+    /// structure with more is refused with [`Limit::Nodes`]. Default
     /// 100,000.
     #[must_use]
     pub fn max_nodes(&self) -> usize {
